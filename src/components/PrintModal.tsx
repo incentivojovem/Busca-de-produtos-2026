@@ -61,7 +61,7 @@ export const PrintModal: React.FC<PrintModalProps> = ({
 
   return (
     <div id="printModal" className="modal">
-      <div className="modal-card">
+      <div className="modal-card print-modal-card">
         <div className="modal-head">
           <b>Prévia da Ficha de Identificação</b>
           <button id="closeModal" className="close" onClick={handleClose} type="button">
