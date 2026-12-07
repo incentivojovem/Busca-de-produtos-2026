@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { Sun, Moon } from 'lucide-react';
 import { initializeApp, deleteApp } from 'firebase/app';
 import { auth, db, firebaseConfig } from '../firebase';
 import {
@@ -26,6 +27,8 @@ interface LoginViewProps {
   onLoginSuccess: (user: { uid: string; email: string }) => void;
   showAppLoader: (title: string, text: string) => void;
   hideAppLoader: () => void;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
 }
 
 type AuthMode = 'login' | 'signup' | 'recover' | 'oobReset';
@@ -37,7 +40,9 @@ const OWNER_EMAIL = 'juniorfran777@gmail.com';
 export const LoginView: React.FC<LoginViewProps> = ({
   onLoginSuccess,
   showAppLoader,
-  hideAppLoader
+  hideAppLoader,
+  theme,
+  onToggleTheme
 }) => {
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
@@ -414,14 +419,25 @@ export const LoginView: React.FC<LoginViewProps> = ({
   return (
     <div id="loginView" className="login-shell">
       <div className="login-card">
-        <div className="brand">
-          <div className="brand-mark">PS</div>
-          <div>
-            <h1 id="authTitle">{titleText}</h1>
-            <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
-              Busca de Produtos e Clientes
+        <div className="brand justify-between">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="brand-mark shrink-0">PS</div>
+            <div className="min-w-0">
+              <h1 id="authTitle">{titleText}</h1>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                Busca de Produtos e Clientes
+              </div>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            title={theme === 'dark' ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+            aria-label={theme === 'dark' ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+            className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-slate-700 transition shrink-0 cursor-pointer"
+          >
+            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
         </div>
 
         <p id="authSubtitle">{subtitleText}</p>
@@ -561,22 +577,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
               </form>
             ) : (
               <div>
-                <div
-                  style={{
-                    marginTop: '10px',
-                    marginBottom: '12px',
-                    padding: '9px 12px',
-                    borderRadius: '10px',
-                    background: '#f8fafc',
-                    border: '1px solid #e2e8f0',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '8px',
-                    fontSize: '12px'
-                  }}
-                >
-                  <span style={{ fontWeight: 700, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                <div className="mt-2.5 mb-3 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
                     {verifiedEmail}
                   </span>
                   <button
@@ -652,8 +654,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     </button>
                   </form>
                 ) : (
-                  <div style={{ marginTop: '6px' }}>
-                    <div style={{ fontSize: '12px', color: '#475569', lineHeight: 1.5, marginBottom: '10px' }}>
+                  <div className="mt-1.5">
+                    <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-2.5">
                       Caso tenha esquecido sua senha atual, enviaremos um link seguro de redefinição para{' '}
                       <b>{verifiedEmail}</b>.
                     </div>

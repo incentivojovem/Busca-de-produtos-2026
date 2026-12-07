@@ -327,7 +327,7 @@ export const RecordModal: React.FC<RecordModalProps> = ({
           <button id="resetRecordBtn" className="secondary" type="button" onClick={resetForm}>
             Limpar formulário
           </button>
-          <span id="recordMode" style={{ fontSize: '11px', color: '#64748b' }}>
+          <span id="recordMode" className="text-[11px] text-slate-500 dark:text-slate-400">
             {editingDocId ? (
               <>
                 Editando cadastro existente <span className="mode-badge">Edição</span>
@@ -352,7 +352,7 @@ export const RecordModal: React.FC<RecordModalProps> = ({
           </div>
           <div id="lookupResult" className="lookup-result">
             {lookupQuery.trim() && lookupResults.length === 0 && (
-              <div style={{ fontSize: '11px', color: '#64748b' }}>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 Nenhum cadastro encontrado. Você pode criar um novo registro.
               </div>
             )}

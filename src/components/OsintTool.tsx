@@ -468,7 +468,7 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
               <input
                 type="text"
                 placeholder="Ex: Carlos Alberto da Silva"
-                className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
                 value={nome}
                 onChange={e => setNome(e.target.value)}
               />
@@ -484,7 +484,7 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
             <input
               type="text"
               placeholder="00.000.000/0000-00"
-              className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
+              className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
               value={cnpj}
               onChange={e => handleCnpjChange(e.target.value)}
             />
@@ -498,7 +498,7 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
             <input
               type="email"
               placeholder="socio@empresa.com.br"
-              className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+              className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
               value={email}
               onChange={e => setEmail(e.target.value)}
             />
@@ -514,7 +514,7 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
             <input
               type="text"
               placeholder="(11) 98765-4321"
-              className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
+              className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
               value={telefone}
               onChange={e => handleTelefoneChange(e.target.value)}
             />
@@ -529,7 +529,7 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
             <input
               type="text"
               placeholder="00000-000"
-              className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
+              className="w-full h-11 px-3.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-medium text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 font-mono"
               value={cep}
               onChange={e => handleCepChange(e.target.value)}
             />
@@ -539,11 +539,11 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
         {/* Address preview if CEP resolved */}
         {(logradouro || cidade) && (
           <div className="mt-3.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-3 text-xs">
-            <span className="font-black text-slate-500 uppercase flex items-center gap-1">
+            <span className="font-black text-slate-500 dark:text-slate-400 uppercase flex items-center gap-1">
               <MapPin className="w-3.5 h-3.5 text-blue-500" />
               Endereço Mapeado:
             </span>
-            <span className="font-semibold">{logradouro || 'Logradouro'} · {bairro || 'Bairro'} · {cidade}/{uf}</span>
+            <span className="font-semibold text-slate-800 dark:text-slate-200">{logradouro || 'Logradouro'} · {bairro || 'Bairro'} · {cidade}/{uf}</span>
           </div>
         )}
 
@@ -574,7 +574,7 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
               <div className="flex items-center gap-2.5 mb-2">
                 <span
                   className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black uppercase tracking-wider border ${
-                    statusConfig[dossier.status]?.bg || 'bg-slate-100 text-slate-800'
+                    statusConfig[dossier.status]?.bg || 'bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700'
                   }`}
                 >
                   {statusConfig[dossier.status]?.icon}
@@ -661,7 +661,7 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
                         </span>
                       </td>
                       <td className="p-3.5 font-bold">{emp.uf}</td>
-                      <td className="p-3.5 text-slate-500 max-w-xs truncate" title={emp.cnae}>
+                      <td className="p-3.5 text-slate-500 dark:text-slate-400 max-w-xs truncate" title={emp.cnae}>
                         {emp.cnae}
                       </td>
                     </tr>
@@ -706,13 +706,13 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
                   <div className="flex flex-wrap gap-2">
                     {dossier.telefonesConsolidados.length > 0 ? (
                       dossier.telefonesConsolidados.map((t, i) => (
-                        <span key={i} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 font-mono font-bold">
+                        <span key={i} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-800 dark:text-slate-100 font-mono font-bold">
                           <Phone className="w-3 h-3 text-slate-400" />
                           {t}
                         </span>
                       ))
                     ) : (
-                      <span className="text-slate-400 italic">Nenhum telefone público consolidado</span>
+                      <span className="text-slate-400 dark:text-slate-500 italic">Nenhum telefone público consolidado</span>
                     )}
                   </div>
                 </div>
@@ -724,13 +724,13 @@ ${dossier.conexoesSocietarias.map(c => `• ${c}`).join('\n')}
                   <div className="flex flex-wrap gap-2">
                     {dossier.emailsConsolidados.length > 0 ? (
                       dossier.emailsConsolidados.map((em, i) => (
-                        <span key={i} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 font-bold">
+                        <span key={i} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-800 dark:text-slate-100 font-bold">
                           <Mail className="w-3 h-3 text-slate-400" />
                           {em}
                         </span>
                       ))
                     ) : (
-                      <span className="text-slate-400 italic">Nenhum e-mail público mapeado</span>
+                      <span className="text-slate-400 dark:text-slate-500 italic">Nenhum e-mail público mapeado</span>
                     )}
                   </div>
                 </div>

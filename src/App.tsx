@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { DataRow, CategoryType, SearchResultItem, ClientPrintFields, RecordCategory } from './types';
 import {
   scoreRow,
@@ -28,6 +28,18 @@ import { OsintTool } from './components/OsintTool';
 import { IdentificacaoView } from './components/IdentificacaoView';
 
 export default function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = localStorage.getItem('sf_theme_mode');
+      if (saved === 'dark' || saved === 'light') return saved;
+      if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+        return 'dark';
+      }
+    } catch {
+      // ignore storage access issues
+    }
+    return 'light';
+  });
   const [currentUser, setCurrentUser] = useState<{ uid: string; email: string } | null>(null);
   const [activeNavTab, setActiveNavTab] = useState<MainNavTab>('search');
   const [products, setProducts] = useState<DataRow[]>([]);
@@ -75,6 +87,27 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => {
       setToastMessage(null);
     }, 1800);
+  }, []);
+
+  // Sync theme class with <html> & localStorage
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+      root.style.colorScheme = 'dark';
+    } else {
+      root.classList.remove('dark');
+      root.style.colorScheme = 'light';
+    }
+    try {
+      localStorage.setItem('sf_theme_mode', theme);
+    } catch {
+      // ignore storage write issues
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
   // Sync to window.__CADASTRO_DATA for backwards-compatibility
@@ -311,10 +344,33 @@ export default function App() {
     setCurrentPrint(fieldsData);
   };
 
-  const handleOpenPrintClient = (client: DataRow) => {
-    const fieldsData = clientFields({ record: client }, clientHeaders);
-    setCurrentPrint(fieldsData);
-  };
+  // Clientes data formatted for IdentificacaoView (Puxar Clientes)
+  const clientesData = useMemo(() => {
+    if (!clients || clients.length === 0) return undefined;
+    const rawHeaders = clientHeaders.length > 0 ? clientHeaders : buildHeaders(clients);
+    const nameHeader =
+      rawHeaders.find(h =>
+        ['razão social', 'razao social', 'cliente', 'nome', 'nome fantasia', 'empresa'].includes(
+          h.trim().toLowerCase()
+        )
+      ) || rawHeaders[0];
+    const orderedHeaders = nameHeader
+      ? [nameHeader, ...rawHeaders.filter(h => h !== nameHeader)]
+      : rawHeaders;
+
+    const stringRows: Record<string, string>[] = clients.map(row => {
+      const obj: Record<string, string> = {};
+      orderedHeaders.forEach(h => {
+        obj[h] = String(row[h] ?? '');
+      });
+      return obj;
+    });
+
+    return {
+      headers: orderedHeaders,
+      rows: stringRows
+    };
+  }, [clients, clientHeaders]);
 
   // Automatic return to Smart Search after printing a client complete
   const handlePrintSuccess = useCallback(() => {
@@ -444,6 +500,8 @@ export default function App() {
           onLoginSuccess={handleLoginSuccess}
           showAppLoader={showAppLoader}
           hideAppLoader={hideAppLoader}
+          theme={theme}
+          onToggleTheme={toggleTheme}
         />
       ) : (
         <div id="appView">
@@ -453,6 +511,8 @@ export default function App() {
             onTabChange={setActiveNavTab}
             onOpenRecordModal={() => setShowRecordModal(true)}
             onLogout={handleLogout}
+            theme={theme}
+            onToggleTheme={toggleTheme}
           />
 
           {activeNavTab === 'search' && (
@@ -693,18 +753,13 @@ export default function App() {
           )}
 
           {activeNavTab === 'identificacao' && (
-            <main className="main">
+            <main className="w-full max-w-[1160px] mx-auto px-3 sm:px-5 py-5 sm:py-7 print:p-0 print:m-0 print:max-w-none">
               <IdentificacaoView
-                products={products}
-                clients={clients}
-                onToast={showToast}
-                showAppLoader={showAppLoader}
-                hideAppLoader={hideAppLoader}
-                onOpenPrintClient={handleOpenPrintClient}
-                onReturnToSearch={() => {
+                onBack={() => {
                   setActiveNavTab('search');
                   setTimeout(() => searchInputRef.current?.focus(), 150);
                 }}
+                clientesData={clientesData}
               />
             </main>
           )}

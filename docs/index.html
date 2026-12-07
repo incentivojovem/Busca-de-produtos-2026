@@ -20,8 +20,23 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
-    <script type="module" crossorigin src="./assets/index-BWRxL1PE.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-Bc2XRkmU.css">
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('sf_theme_mode');
+          var isDark = saved ? saved === 'dark' : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          if (isDark) {
+            document.documentElement.classList.add('dark');
+            document.documentElement.style.colorScheme = 'dark';
+          } else {
+            document.documentElement.classList.remove('dark');
+            document.documentElement.style.colorScheme = 'light';
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="./assets/index-B1jyMgTH.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-C3iG7sDW.css">
   </head>
   <body>
     <div id="root"></div>
