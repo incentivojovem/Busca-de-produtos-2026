@@ -196,8 +196,26 @@ export const OsintTool: React.FC<OsintToolProps> = ({
         if (cnpjPublicData.razao_social || cnpjPublicData.nome) {
           main.razaoSocial = cnpjPublicData.razao_social || cnpjPublicData.nome;
         }
+        if (cnpjPublicData.nome_fantasia || cnpjPublicData.fantasia) {
+          main.nomeFantasia = cnpjPublicData.nome_fantasia || cnpjPublicData.fantasia;
+        }
+        if (cnpjPublicData.uf) {
+          main.uf = cnpjPublicData.uf;
+        }
+        if (cnpjPublicData.descricao_situacao_cadastral || cnpjPublicData.situacao) {
+          const sit = String(cnpjPublicData.descricao_situacao_cadastral || cnpjPublicData.situacao).toUpperCase();
+          if (sit.includes('ATIVA')) main.situacaoFazenda = 'Ativa';
+          else if (sit.includes('BAIXADA')) main.situacaoFazenda = 'Baixada';
+          else if (sit.includes('SUSPENSA')) main.situacaoFazenda = 'Suspensa';
+        }
         if (cnpjPublicData.cnae_fiscal_descricao || cnpjPublicData.atividade_principal?.[0]?.text) {
           main.cnae = cnpjPublicData.cnae_fiscal_descricao || cnpjPublicData.atividade_principal[0].text;
+        }
+        if (Array.isArray(cnpjPublicData.qsa) && cnpjPublicData.qsa.length > 0) {
+          const qsaLines = cnpjPublicData.qsa
+            .slice(0, 6)
+            .map((s: any) => `${s.nome_socio || s.nome} (${s.qualificacao_socio || s.qual || 'Sócio'})`);
+          result.conexoesSocietarias = Array.from(new Set([...qsaLines, ...(result.conexoesSocietarias || [])]));
         }
       }
 
