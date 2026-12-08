@@ -131,7 +131,8 @@ export async function requestOsintInvestigation(payload: {
     });
 
     if (res.ok) {
-      const data = await res.json();
+      const json = await res.json();
+      const data = json && typeof json === 'object' && 'data' in json ? json.data : json;
       data.dataConsulta = new Date().toLocaleString('pt-BR');
       return data;
     }

@@ -508,7 +508,12 @@ export default function App() {
           <Header
             userEmail={currentUser.email}
             activeTab={activeNavTab}
-            onTabChange={setActiveNavTab}
+            onTabChange={tab => {
+              setActiveNavTab(tab);
+              if (tab === 'search') {
+                setTimeout(() => searchInputRef.current?.focus(), 100);
+              }
+            }}
             onOpenRecordModal={() => setShowRecordModal(true)}
             onLogout={handleLogout}
             theme={theme}
@@ -742,12 +747,14 @@ export default function App() {
           )}
 
           {activeNavTab === 'osint' && (
-            <main className="main">
+            <main className="w-full min-h-[calc(100vh-4rem)] print:min-h-0 print:p-0 print:m-0">
               <OsintTool
-                clients={clients}
+                onClose={() => {
+                  setActiveNavTab('search');
+                  setTimeout(() => searchInputRef.current?.focus(), 100);
+                }}
+                clientesData={clients}
                 onToast={showToast}
-                showAppLoader={showAppLoader}
-                hideAppLoader={hideAppLoader}
               />
             </main>
           )}

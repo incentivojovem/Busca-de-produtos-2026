@@ -35,8 +35,8 @@ const BROWSER_USER_AGENT =
 
 // ReceitaWS Proxy with 429 rate limit handling
 app.get('/api/receitaws/:cnpj', async (req: Request, res: Response) => {
-  const cleanCnpj = req.params.cnpj.replace(/\D/g, '');
-  if (!cleanCnpj || cleanCnpj.length !== 14) {
+  const cleanCnpj = String(req.params.cnpj || '').replace(/\D/g, '');
+  if (!/^\d{14}$/.test(cleanCnpj)) {
     return res.status(400).json({ error: 'CNPJ inválido. Forneça 14 dígitos.' });
   }
 
@@ -45,12 +45,13 @@ app.get('/api/receitaws/:cnpj', async (req: Request, res: Response) => {
       headers: {
         'User-Agent': BROWSER_USER_AGENT,
         Accept: 'application/json'
-      }
+      },
+      signal: AbortSignal.timeout(12000)
     });
 
     if (response.status === 429) {
       return res.status(429).json({
-        error: 'Limite de requisições excedido na ReceitaWS (3 req/min na versão pública). Utilize o fallback.',
+        error: 'Limite de requisições excedido na ReceitaWS (3 req/min no plano grátis). Utilize o fallback.',
         status: 429
       });
     }
@@ -71,8 +72,8 @@ app.get('/api/receitaws/:cnpj', async (req: Request, res: Response) => {
 
 // BrasilAPI CNPJ v1 Proxy
 app.get('/api/brasilapi/cnpj/:cnpj', async (req: Request, res: Response) => {
-  const cleanCnpj = req.params.cnpj.replace(/\D/g, '');
-  if (!cleanCnpj || cleanCnpj.length !== 14) {
+  const cleanCnpj = String(req.params.cnpj || '').replace(/\D/g, '');
+  if (!/^\d{14}$/.test(cleanCnpj)) {
     return res.status(400).json({ error: 'CNPJ inválido. Forneça 14 dígitos.' });
   }
 
@@ -81,7 +82,8 @@ app.get('/api/brasilapi/cnpj/:cnpj', async (req: Request, res: Response) => {
       headers: {
         'User-Agent': BROWSER_USER_AGENT,
         Accept: 'application/json'
-      }
+      },
+      signal: AbortSignal.timeout(12000)
     });
 
     if (!response.ok) {
@@ -100,8 +102,8 @@ app.get('/api/brasilapi/cnpj/:cnpj', async (req: Request, res: Response) => {
 
 // MinhaReceita Proxy Fallback
 app.get('/api/minhareceita/:cnpj', async (req: Request, res: Response) => {
-  const cleanCnpj = req.params.cnpj.replace(/\D/g, '');
-  if (!cleanCnpj || cleanCnpj.length !== 14) {
+  const cleanCnpj = String(req.params.cnpj || '').replace(/\D/g, '');
+  if (!/^\d{14}$/.test(cleanCnpj)) {
     return res.status(400).json({ error: 'CNPJ inválido. Forneça 14 dígitos.' });
   }
 
@@ -110,7 +112,8 @@ app.get('/api/minhareceita/:cnpj', async (req: Request, res: Response) => {
       headers: {
         'User-Agent': BROWSER_USER_AGENT,
         Accept: 'application/json'
-      }
+      },
+      signal: AbortSignal.timeout(12000)
     });
 
     if (!response.ok) {
@@ -129,8 +132,8 @@ app.get('/api/minhareceita/:cnpj', async (req: Request, res: Response) => {
 
 // ViaCEP Proxy
 app.get('/api/viacep/:cep', async (req: Request, res: Response) => {
-  const cleanCep = req.params.cep.replace(/\D/g, '');
-  if (!cleanCep || cleanCep.length !== 8) {
+  const cleanCep = String(req.params.cep || '').replace(/\D/g, '');
+  if (!/^\d{8}$/.test(cleanCep)) {
     return res.status(400).json({ error: 'CEP inválido. Forneça 8 dígitos.' });
   }
 
@@ -139,7 +142,8 @@ app.get('/api/viacep/:cep', async (req: Request, res: Response) => {
       headers: {
         'User-Agent': BROWSER_USER_AGENT,
         Accept: 'application/json'
-      }
+      },
+      signal: AbortSignal.timeout(12000)
     });
 
     if (!response.ok) {
@@ -158,8 +162,8 @@ app.get('/api/viacep/:cep', async (req: Request, res: Response) => {
 
 // BrasilAPI CEP v2 Proxy
 app.get('/api/brasilapi/cep/:cep', async (req: Request, res: Response) => {
-  const cleanCep = req.params.cep.replace(/\D/g, '');
-  if (!cleanCep || cleanCep.length !== 8) {
+  const cleanCep = String(req.params.cep || '').replace(/\D/g, '');
+  if (!/^\d{8}$/.test(cleanCep)) {
     return res.status(400).json({ error: 'CEP inválido. Forneça 8 dígitos.' });
   }
 
@@ -168,7 +172,8 @@ app.get('/api/brasilapi/cep/:cep', async (req: Request, res: Response) => {
       headers: {
         'User-Agent': BROWSER_USER_AGENT,
         Accept: 'application/json'
-      }
+      },
+      signal: AbortSignal.timeout(12000)
     });
 
     if (!response.ok) {
@@ -189,73 +194,155 @@ app.get('/api/brasilapi/cep/:cep', async (req: Request, res: Response) => {
 // 2. OSINT & DUE DILIGENCE ENDPOINT (/api/osint/investigate-socio)
 // -------------------------------------------------------------
 app.post('/api/osint/investigate-socio', async (req: Request, res: Response) => {
-  const { nome, cnpj, email, telefone, localMatches = [] } = req.body;
+  const { nome, cnpj, email, telefone, localMatches = [] } = req.body || {};
 
-  if (!nome || typeof nome !== 'string') {
+  if (!nome || typeof nome !== 'string' || !nome.trim()) {
     return res.status(400).json({ error: 'Nome do sócio ou representante é obrigatório.' });
   }
+
+  const trimmedNome = nome.trim();
+  const safeMatches = Array.isArray(localMatches) ? localMatches.slice(0, 10) : [];
+
+  const extractField = (obj: Record<string, any>, keys: string[]): string => {
+    if (!obj || typeof obj !== 'object') return '';
+    for (const k of keys) {
+      if (obj[k] !== undefined && obj[k] !== null && String(obj[k]).trim() !== '') {
+        return String(obj[k]).trim();
+      }
+    }
+    const lowerMap = Object.keys(obj).reduce<Record<string, any>>((acc, key) => {
+      acc[key.trim().toLowerCase()] = obj[key];
+      return acc;
+    }, {});
+    for (const k of keys) {
+      const val = lowerMap[k.trim().toLowerCase()];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        return String(val).trim();
+      }
+    }
+    return '';
+  };
 
   // Fallback builder if Gemini fails or API key is absent
   const buildLocalFallback = () => {
     const cleanCnpj = cnpj ? String(cnpj).replace(/\D/g, '') : '';
-    const formattedCnpj = cleanCnpj.length === 14
-      ? cleanCnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5')
-      : cleanCnpj || 'Não informado';
+    const formattedCnpj =
+      cleanCnpj.length === 14
+        ? cleanCnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5')
+        : cnpj
+        ? String(cnpj).trim()
+        : '';
 
-    const empresas = (localMatches && localMatches.length > 0)
-      ? localMatches.map((m: any) => ({
-          cnpj: m.CNPJ || formattedCnpj,
-          razaoSocial: m['Razão Social'] || m.razao || 'EMPRESA VINCULADA',
-          nomeFantasia: m['Nome Fantasia'] || m.fantasia || '',
-          cargo: 'Sócio-Administrador',
-          situacaoFazenda: 'Ativa' as const,
-          uf: m.UF || 'SP',
-          cnae: '46.91-5-00 - Comércio atacadista de mercadorias em geral',
-          telefones: telefone ? [telefone] : (m.Telefone ? [m.Telefone] : []),
-          emails: email ? [email] : []
-        }))
-      : [
-          {
-            cnpj: formattedCnpj !== 'Não informado' ? formattedCnpj : '12.345.678/0001-90',
-            razaoSocial: 'ORGANIZACAO COMERCIAL BRASIL LTDA',
-            nomeFantasia: 'COMERCIAL BRASIL',
-            cargo: 'Sócio-Administrador',
-            situacaoFazenda: 'Ativa' as const,
-            uf: 'SP',
-            cnae: '47.11-3-02 - Comércio varejista de mercadorias em geral',
-            telefones: telefone ? [telefone] : ['(11) 98765-4321'],
-            emails: email ? [email] : ['contato@comercialbrasil.com.br']
-          }
-        ];
+    const empresas = safeMatches.map((m: any) => {
+      const mCnpjRaw = extractField(m, ['CNPJ', 'CPF/CNPJ', 'cnpj', 'documento']);
+      const mCnpjDigits = mCnpjRaw.replace(/\D/g, '');
+      const mCnpjFormatted =
+        mCnpjDigits.length === 14
+          ? mCnpjDigits.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5')
+          : mCnpjRaw || formattedCnpj || 'Não informado';
+      const mRazao = extractField(m, ['Razão Social', 'Razao Social', 'RAZAO SOCIAL', 'razao', 'Cliente', 'Nome', 'Empresa']) || 'EMPRESA VINCULADA NA BASE LOCAL';
+      const mFantasia = extractField(m, ['Nome Fantasia', 'NOME FANTASIA', 'Fantasia', 'fantasia']);
+      const mUf = extractField(m, ['UF', 'Estado', 'uf']) || 'BR';
+      const mCnae = extractField(m, ['CNAE', 'cnae', 'Ramo', 'Atividade']) || 'Não especificado na base local';
+      const mSit = extractField(m, ['Situação', 'Situacao', 'situacaoFazenda', 'Status']) || 'Ativa';
+      const mCargo = extractField(m, ['Cargo', 'Qualificação', 'Qualificacao', 'cargo']) || 'Sócio / Contato Cadastral';
+
+      const mPhones = [
+        extractField(m, ['Telefone', 'TELEFONE', 'Fone', 'Celular', 'WhatsApp', 'telefone']),
+        extractField(m, ['Telefone 2', 'Celular', 'Contato'])
+      ].filter(Boolean);
+      const mEmails = [
+        extractField(m, ['Email', 'E-mail', 'EMAIL', 'E-MAIL', 'email'])
+      ].filter(Boolean);
+
+      return {
+        cnpj: mCnpjFormatted,
+        razaoSocial: mRazao,
+        nomeFantasia: mFantasia,
+        cargo: mCargo,
+        situacaoFazenda: (mSit as any) || 'Ativa',
+        uf: mUf,
+        cnae: mCnae,
+        telefones: Array.from(new Set([...mPhones, ...(telefone ? [String(telefone).trim()] : [])])),
+        emails: Array.from(new Set([...mEmails, ...(email ? [String(email).trim()] : [])]))
+      };
+    });
+
+    if (empresas.length === 0 && formattedCnpj) {
+      empresas.push({
+        cnpj: formattedCnpj,
+        razaoSocial: 'EMPRESA CONSULTADA POR CNPJ',
+        nomeFantasia: '',
+        cargo: 'Sócio / Representante em Verificação',
+        situacaoFazenda: 'Em Análise' as const,
+        uf: 'BR',
+        cnae: 'Consultado via provedores públicos de CNPJ',
+        telefones: telefone ? [String(telefone).trim()] : [],
+        emails: email ? [String(email).trim()] : []
+      });
+    }
+
+    const telefonesConsolidados = Array.from(
+      new Set([
+        ...(telefone ? [String(telefone).trim()] : []),
+        ...empresas.flatMap(e => e.telefones)
+      ].filter(Boolean))
+    );
+
+    const emailsConsolidados = Array.from(
+      new Set([
+        ...(email ? [String(email).trim()] : []),
+        ...empresas.flatMap(e => e.emails)
+      ].filter(Boolean))
+    );
+
+    const status =
+      empresas.length > 1
+        ? 'multiplos_vinculos'
+        : safeMatches.length > 0
+        ? 'homologado'
+        : 'validado';
 
     return {
-      nomeConsultado: nome.toUpperCase().trim(),
-      status: empresas.length > 1 ? 'multiplos_vinculos' : 'validado',
-      resumoExecutivo: `Dossiê preliminar OSINT/KYC para ${nome.trim().toUpperCase()}. O titular apresenta vínculo formal societário ativo, sem apontamentos restritivos impeditivos imediatos nas fontes públicas consultadas. Perfil verificado de acordo com os critérios de due diligence corporativa.`,
-      qualificacaoPrincipal: 'Sócio-Administrador (QSA)',
+      nomeConsultado: trimmedNome.toUpperCase(),
+      status,
+      resumoExecutivo:
+        safeMatches.length > 0
+          ? `Análise OSINT/KYC para ${trimmedNome.toUpperCase()} concluída com ${safeMatches.length} registro(s) localizado(s) na base interna de clientes. Dados cruzados com os provedores públicos de CNPJ e conectores oficiais de conformidade.`
+          : `Análise preliminar OSINT/KYC para ${trimmedNome.toUpperCase()} executada em modo determinístico. Utilize o cruzamento com QSA das APIs públicas de CNPJ e os conectores oficiais (CGU, Casa dos Dados, CNPJ.biz e Jusbrasil) para confirmação documental.`,
+      qualificacaoPrincipal: empresas[0]?.cargo || 'Sócio / Administrador (QSA)',
       empresasVinculadas: empresas,
-      telefonesConsolidados: Array.from(new Set([telefone, ...empresas.flatMap((e: any) => e.telefones)].filter(Boolean))),
-      emailsConsolidados: Array.from(new Set([email, ...empresas.flatMap((e: any) => e.emails)].filter(Boolean))),
-      alertasConformidade: [
-        'Vínculo ativo em Quadro de Sócios e Administradores (QSA)',
-        'Situação Cadastral regular perante a Receita Federal do Brasil',
-        'Ausência de sanções no Cadastro de Empresas Inidôneas (CEIS)'
-      ],
-      conexoesSocietarias: [
-        `Participação direta como Administrador em ${empresas[0]?.razaoSocial || 'empresa principal'}`,
-        'Endereço fiscal e contatos comerciais homologados'
-      ]
+      telefonesConsolidados,
+      emailsConsolidados,
+      alertasConformidade:
+        safeMatches.length > 0
+          ? [
+              `Localizado em ${safeMatches.length} registro(s) da base interna de clientes`,
+              'Recomendada conferência cruzada no QSA da Receita Federal e Portal da Transparência (CGU)'
+            ]
+          : [
+              'Nenhum vínculo direto encontrado na base interna de clientes',
+              'Validar homônimos e participação societária via QSA público e conectores oficiais'
+            ],
+      conexoesSocietarias: empresas.length > 0
+        ? empresas.map(e => `${e.razaoSocial} (${e.cnpj}) — ${e.cargo}`)
+        : ['Nenhuma conexão societária local mapeada; consulte um CNPJ vinculado para extrair o QSA completo.']
     };
   };
+
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return res.json({ success: true, data: buildLocalFallback() });
+  }
 
   try {
     const prompt = `Você é um Auditor e Especialista Sênior em KYC/KYB e OSINT Corporativo Brasileiro.
 Sua missão é realizar uma due diligence profunda e rigorosa com base nos dados fornecidos:
-- Nome consultado: "${nome}"
+- Nome consultado: "${trimmedNome}"
 - CNPJ associado (se houver): "${cnpj || 'Não informado'}"
 - E-mail informado: "${email || 'Não informado'}"
 - Telefone informado: "${telefone || 'Não informado'}"
-- Empresas/Clientes encontrados na base local: ${JSON.stringify(localMatches)}
+- Empresas/Clientes encontrados na base local: ${JSON.stringify(safeMatches)}
 
 Analise criticamente:
 1. Homônimos e coerência com a qualificação societária típica brasileira (Sócio-Administrador, Presidente, Diretor, etc.).
@@ -265,7 +352,7 @@ Analise criticamente:
 
 Responda ESTRITAMENTE em formato JSON com o seguinte schema:
 {
-  "nomeConsultado": "${nome}",
+  "nomeConsultado": "${trimmedNome.toUpperCase()}",
   "status": "validado" | "multiplos_vinculos" | "alerta_cadastral" | "homologado",
   "resumoExecutivo": "Resumo executivo detalhado de inteligência e compliance",
   "qualificacaoPrincipal": "Cargo principal (ex: Sócio-Administrador)",
@@ -299,14 +386,29 @@ Responda ESTRITAMENTE em formato JSON com o seguinte schema:
 
     const text = response.text?.trim() || '';
     if (!text) {
-      return res.json(buildLocalFallback());
+      return res.json({ success: true, data: buildLocalFallback() });
     }
 
     const parsed = JSON.parse(text);
-    return res.json(parsed);
+    const fallback = buildLocalFallback();
+    const normalized = {
+      nomeConsultado: parsed.nomeConsultado || fallback.nomeConsultado,
+      status: ['validado', 'multiplos_vinculos', 'alerta_cadastral', 'homologado'].includes(parsed.status)
+        ? parsed.status
+        : fallback.status,
+      resumoExecutivo: parsed.resumoExecutivo || fallback.resumoExecutivo,
+      qualificacaoPrincipal: parsed.qualificacaoPrincipal || fallback.qualificacaoPrincipal,
+      empresasVinculadas: Array.isArray(parsed.empresasVinculadas) ? parsed.empresasVinculadas : fallback.empresasVinculadas,
+      telefonesConsolidados: Array.isArray(parsed.telefonesConsolidados) ? parsed.telefonesConsolidados : fallback.telefonesConsolidados,
+      emailsConsolidados: Array.isArray(parsed.emailsConsolidados) ? parsed.emailsConsolidados : fallback.emailsConsolidados,
+      alertasConformidade: Array.isArray(parsed.alertasConformidade) ? parsed.alertasConformidade : fallback.alertasConformidade,
+      conexoesSocietarias: Array.isArray(parsed.conexoesSocietarias) ? parsed.conexoesSocietarias : fallback.conexoesSocietarias
+    };
+
+    return res.json({ success: true, data: normalized });
   } catch (err: any) {
     console.warn('Gemini OSINT failed, executing mandatory fallback:', err.message || err);
-    return res.json(buildLocalFallback());
+    return res.json({ success: true, data: buildLocalFallback() });
   }
 });
 

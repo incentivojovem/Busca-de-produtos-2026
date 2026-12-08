@@ -1,0 +1,43 @@
+@page {
+  size: A4 portrait;
+  margin: 12mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body:has(#osint-print-container) * {
+    visibility: hidden !important;
+  }
+
+  #osint-print-container,
+  #osint-print-container * {
+    visibility: visible !important;
+  }
+
+  #osint-print-container {
+    display: block !important;
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    font-family: Inter, Arial, Helvetica, sans-serif !important;
+  }
+
+  .osint-print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
