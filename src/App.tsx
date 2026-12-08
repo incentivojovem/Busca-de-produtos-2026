@@ -55,6 +55,28 @@ export default function App() {
   const [results, setResults] = useState<SearchResultItem[]>([]);
   const [focusedIndex, setFocusedIndex] = useState(-1);
   const [showDropdown, setShowDropdown] = useState(false);
+  const [recentClients, setRecentClients] = useState<
+    Array<{
+      key: string;
+      code: string;
+      name: string;
+      fantasia?: string;
+      cnpj?: string;
+      bairro?: string;
+      record: DataRow;
+    }>
+  >(() => {
+    try {
+      const saved = localStorage.getItem('sf_recent_client_searches');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed.slice(0, 5);
+      }
+    } catch {
+      // ignore storage read issues
+    }
+    return [];
+  });
 
   // Modals & Overlays
   const [currentPrint, setCurrentPrint] = useState<ClientPrintFields | null>(null);
@@ -67,6 +89,7 @@ export default function App() {
   });
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchWrapRef = useRef<HTMLDivElement>(null);
   const toastTimerRef = useRef<any>(null);
 
   // Loader triggers
@@ -108,6 +131,62 @@ export default function App() {
 
   const toggleTheme = useCallback(() => {
     setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  // Close search dropdown when clicking outside search-wrap
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (searchWrapRef.current && !searchWrapRef.current.contains(e.target as Node)) {
+        setShowDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  const saveRecentClient = useCallback(
+    (record: DataRow) => {
+      const code = getClientCode(record, clientHeaders);
+      const name = getName({ category: 'clientes', record }, prodHeaders, clientHeaders);
+      const extras = clientExtras(record);
+      const key = String(record._docId || code || name).trim();
+      if (!key) return;
+
+      setRecentClients(prev => {
+        const filtered = prev.filter(
+          item => item.key !== key && !(code && item.code && item.code === code)
+        );
+        const next = [
+          {
+            key,
+            code,
+            name,
+            fantasia: extras.fantasia,
+            cnpj: extras.cnpj,
+            bairro: extras.bairro,
+            record
+          },
+          ...filtered
+        ].slice(0, 5);
+        try {
+          localStorage.setItem('sf_recent_client_searches', JSON.stringify(next));
+        } catch {
+          // ignore storage write issues
+        }
+        return next;
+      });
+    },
+    [clientHeaders, prodHeaders]
+  );
+
+  const clearRecentClients = useCallback(() => {
+    setRecentClients([]);
+    setShowDropdown(false);
+    try {
+      localStorage.removeItem('sf_recent_client_searches');
+    } catch {
+      // ignore storage remove issues
+    }
   }, []);
 
   // Sync to window.__CADASTRO_DATA for backwards-compatibility
@@ -291,6 +370,10 @@ export default function App() {
         ? getProductCode(item.record, prodHeaders)
         : getClientCode(item.record, clientHeaders);
 
+    if (item.category === 'clientes') {
+      saveRecentClient(item.record);
+    }
+
     if (navigator.clipboard) {
       navigator.clipboard
         .writeText(code)
@@ -340,6 +423,7 @@ export default function App() {
 
   // Open print modal
   const openPrint = (item: { record: DataRow }) => {
+    saveRecentClient(item.record);
     const fieldsData = clientFields(item, clientHeaders);
     setCurrentPrint(fieldsData);
   };
@@ -389,18 +473,34 @@ export default function App() {
 
   // Keyboard navigation
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const showingRecent = !searchQuery.trim() && showDropdown && recentClients.length > 0;
     const top = results.slice(0, 6);
+    const listLen = showingRecent ? recentClients.length : top.length;
 
-    if (e.key === 'ArrowDown' && top.length) {
+    if (e.key === 'ArrowDown' && listLen) {
       e.preventDefault();
-      setFocusedIndex(prev => (prev + 1) % top.length);
-    } else if (e.key === 'ArrowUp' && top.length) {
+      setFocusedIndex(prev => (prev + 1) % listLen);
+    } else if (e.key === 'ArrowUp' && listLen) {
       e.preventDefault();
-      setFocusedIndex(prev => (prev <= 0 ? top.length - 1 : prev - 1));
+      setFocusedIndex(prev => (prev <= 0 ? listLen - 1 : prev - 1));
     } else if (e.key === 'Escape') {
       setShowDropdown(false);
     } else if (e.key === 'Enter') {
       e.preventDefault();
+      if (showingRecent) {
+        const picked = recentClients[focusedIndex >= 0 ? focusedIndex : 0];
+        if (picked) {
+          const liveRecord =
+            clients.find(
+              c =>
+                (picked.record._docId && String(c._docId) === String(picked.record._docId)) ||
+                (picked.code && getClientCode(c, clientHeaders) === picked.code)
+            ) || picked.record;
+          openPrint({ record: liveRecord });
+        }
+        return;
+      }
+
       const digits = searchQuery.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
 
       // Check exact client code or CNPJ
@@ -463,6 +563,15 @@ export default function App() {
       setProducts(prev => prev.filter(r => String(r._docId) !== String(docId)));
     } else {
       setClients(prev => prev.filter(r => String(r._docId) !== String(docId)));
+      setRecentClients(prev => {
+        const next = prev.filter(rc => String(rc.record._docId) !== String(docId));
+        try {
+          localStorage.setItem('sf_recent_client_searches', JSON.stringify(next));
+        } catch {
+          // ignore storage write issues
+        }
+        return next;
+      });
     }
     setResults(prev => prev.filter(x => String(x.record._docId) !== String(docId)));
   };
@@ -527,7 +636,7 @@ export default function App() {
                 <p>Digite para localizar produtos e clientes por aproximação, código, CNPJ ou texto.</p>
               </section>
 
-              <div className="search-wrap">
+              <div className="search-wrap" ref={searchWrapRef}>
                 <div className="search-box">
                   <span className="search-icon">⌕</span>
                   <input
@@ -539,6 +648,14 @@ export default function App() {
                     value={searchQuery}
                     onChange={e => handleSearchChange(e.target.value)}
                     onKeyDown={handleKeyDown}
+                    onClick={() => {
+                      if (searchQuery.trim()) {
+                        setShowDropdown(true);
+                      } else if (recentClients.length > 0) {
+                        setFocusedIndex(-1);
+                        setShowDropdown(true);
+                      }
+                    }}
                     onFocus={() => {
                       if (searchQuery.trim() && results.length) setShowDropdown(true);
                     }}
@@ -554,6 +671,116 @@ export default function App() {
                     </button>
                   )}
                 </div>
+
+                {showDropdown && !searchQuery.trim() && recentClients.length > 0 && (
+                  <div id="dropdown" className="dropdown">
+                    <div className="dropdown-head">
+                      <span>Últimas 5 Pesquisas de Clientes</span>
+                      <button
+                        type="button"
+                        onClick={clearRecentClients}
+                        className="text-[10px] font-extrabold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer uppercase tracking-wider"
+                      >
+                        Limpar Histórico
+                      </button>
+                    </div>
+                    <div id="suggestions" className="suggestions">
+                      {recentClients.map((rc, i) => {
+                        const liveRecord =
+                          clients.find(
+                            c =>
+                              (rc.record._docId && String(c._docId) === String(rc.record._docId)) ||
+                              (rc.code && getClientCode(c, clientHeaders) === rc.code)
+                          ) || rc.record;
+                        const itemObj: SearchResultItem = {
+                          category: 'clientes',
+                          record: liveRecord,
+                          score: 100,
+                          quantidade: null,
+                          matchedFields: []
+                        };
+
+                        return (
+                          <div
+                            key={rc.key || i}
+                            className={`suggestion ${focusedIndex === i ? 'focused' : ''}`}
+                            data-index={i}
+                            onClick={e => {
+                              if ((e.target as HTMLElement).closest('button')) return;
+                              openPrint({ record: liveRecord });
+                            }}
+                          >
+                            <div className="s-top">
+                              <div className="left-tags">
+                                <span className="type client">Cliente recente</span>
+                                {rc.code && <span className="code">{rc.code}</span>}
+                              </div>
+                              <div className="s-actions">
+                                <button
+                                  className="small"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    copyCode(itemObj);
+                                  }}
+                                  title="Copiar código do cadastro"
+                                  type="button"
+                                >
+                                  Copiar
+                                </button>
+                                <button
+                                  className="small cnpj"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    saveRecentClient(liveRecord);
+                                    copyCnpj(rc.cnpj || String(liveRecord['CNPJ'] || liveRecord['CPF/CNPJ'] || ''));
+                                  }}
+                                  title="Copiar apenas o CNPJ do cliente"
+                                  type="button"
+                                >
+                                  Copiar CNPJ
+                                </button>
+                                <button
+                                  className="small print"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    openPrint({ record: liveRecord });
+                                  }}
+                                  type="button"
+                                >
+                                  🖨 Imprimir
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="name-label">Cliente</div>
+                            <div className="name">{rc.name}</div>
+
+                            {(rc.fantasia || rc.cnpj || rc.bairro) && (
+                              <div className="client-extra">
+                                {rc.fantasia && <span>Fantasia: {rc.fantasia}</span>}
+                                {rc.cnpj && (
+                                  <span
+                                    className="cnpj-tag-btn"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      saveRecentClient(liveRecord);
+                                      copyCnpj(rc.cnpj);
+                                    }}
+                                    title="Clique para copiar este CNPJ"
+                                  >
+                                    CNPJ: {rc.cnpj}
+                                    <span className="opacity-70 text-[9px] ml-0.5">📋</span>
+                                  </span>
+                                )}
+                                {rc.bairro && <span>Bairro: {rc.bairro}</span>}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {showDropdown && searchQuery.trim() && (
                   <div id="dropdown" className="dropdown">
@@ -618,6 +845,7 @@ export default function App() {
                                       className="small cnpj"
                                       onClick={e => {
                                         e.stopPropagation();
+                                        saveRecentClient(it.record);
                                         copyCnpj(ex?.cnpj || String(it.record['CNPJ'] || it.record['CPF/CNPJ'] || ''));
                                       }}
                                       title="Copiar apenas o CNPJ do cliente"
@@ -667,6 +895,7 @@ export default function App() {
                                       className="cnpj-tag-btn"
                                       onClick={e => {
                                         e.stopPropagation();
+                                        saveRecentClient(it.record);
                                         copyCnpj(ex.cnpj);
                                       }}
                                       title="Clique para copiar este CNPJ"
