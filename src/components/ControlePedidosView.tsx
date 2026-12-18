@@ -1031,39 +1031,36 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
                                   placeholder=""
                                   className={`w-full h-10 pl-3 ${
-                                    hasVerifiedSeparator ? 'pr-14' : hasRowContent ? 'pr-9' : 'pr-3'
+                                    hasVerifiedSeparator ? 'pr-15' : hasRowContent ? 'pr-9' : 'pr-3'
                                   } bg-transparent text-xs sm:text-[13px] font-bold uppercase text-slate-900 dark:text-slate-100 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
                                 />
-                                {hasVerifiedSeparator && (
-                                  <div
-                                    aria-hidden="true"
-                                    className="pointer-events-none absolute inset-y-0 left-0 right-9 flex items-center gap-1.5 pl-3 pr-1 overflow-hidden"
-                                  >
-                                    <span className="invisible whitespace-pre truncate text-xs sm:text-[13px] font-bold uppercase">
-                                      {row.cliente}
-                                    </span>
-                                    <span
-                                      title={`Separador: ${row.separador}`}
-                                      className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0 shadow-xs"
-                                    >
-                                      <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                    </span>
+                                {(hasVerifiedSeparator || hasRowContent) && (
+                                  <div className="absolute right-1.5 flex items-center gap-1">
+                                    {hasVerifiedSeparator && (
+                                      <span
+                                        title={`Separador: ${row.separador}`}
+                                        aria-label="Separador verificado"
+                                        className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0 shadow-xs pointer-events-none"
+                                      >
+                                        <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                      </span>
+                                    )}
+                                    {hasRowContent && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleClearRow(index)}
+                                        title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
+                                        aria-label={`Limpar linha ${row.pedido}`}
+                                        className="h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                   </div>
-                                )}
-                                {hasRowContent && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleClearRow(index)}
-                                    title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
-                                    aria-label={`Limpar linha ${row.pedido}`}
-                                    className="absolute right-1.5 h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
                                 )}
                               </div>
                             ) : (
-                              <div className="h-10 px-3 flex items-center gap-1.5 min-w-0 text-xs sm:text-[13px] font-bold uppercase text-slate-900 dark:text-slate-100">
+                              <div className="h-10 px-3 flex items-center justify-between gap-2 min-w-0 text-xs sm:text-[13px] font-bold uppercase text-slate-900 dark:text-slate-100">
                                 <span className="truncate">{row.cliente}</span>
                                 {hasVerifiedSeparator && (
                                   <span
