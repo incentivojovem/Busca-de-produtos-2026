@@ -1315,6 +1315,7 @@ interface ServerOrderHistoryEntry extends ServerOrderDay {
 interface OrderControlStore {
   current: ServerOrderDay;
   history: ServerOrderHistoryEntry[];
+  separators: string[];
 }
 
 function getSaoPauloDateKey(date = new Date()): string {
@@ -1366,6 +1367,28 @@ function sanitizeOrderRows(rawRows: any): ServerOrderRow[] {
         .trimStart()
     };
   });
+}
+
+function normalizeSeparatorName(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+    .toUpperCase();
+}
+
+function sanitizeSeparatorsList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    const clean = normalizeSeparatorName(item);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    result.push(clean);
+    if (result.length >= 200) break;
+  }
+  return result.sort((a, b) => a.localeCompare(b, 'pt-BR'));
 }
 
 function hasOrderDayContent(day: ServerOrderDay): boolean {
@@ -1430,7 +1453,8 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
           };
         })
       : [];
-    return { current, history };
+    const separators = sanitizeSeparatorsList(parsed?.separators);
+    return { current, history, separators };
   } catch {
     return {
       current: {
@@ -1440,7 +1464,8 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
         rows: createEmptyOrderRows(60),
         updatedAt: new Date().toISOString()
       },
-      history: []
+      history: [],
+      separators: []
     };
   }
 }
@@ -1656,10 +1681,95 @@ app.get('/api/order-control', async (_req: Request, res: Response) => {
     return res.json({
       success: true,
       data: result.store.current,
+      separators: result.store.separators,
       rolledOverFrom: result.rolledOverFrom
     });
   } catch (err: any) {
     return res.status(500).json({ error: 'Falha ao carregar Controle de Pedidos.' });
+  }
+});
+
+// Read saved separator names
+app.get('/api/order-control/separators', async (_req: Request, res: Response) => {
+  try {
+    const result = await runWithOrderControlLock(() => ensureOrderRollover());
+    return res.json({
+      success: true,
+      separators: result.store.separators
+    });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao carregar separadores.' });
+  }
+});
+
+// ADM-only add a saved separator name
+app.post('/api/order-control/separators', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  const cleanName = normalizeSeparatorName(req.body?.name);
+  if (!cleanName) {
+    return res.status(400).json({ error: 'Informe o nome do separador.' });
+  }
+
+  try {
+    const separators = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      store.separators = sanitizeSeparatorsList([...store.separators, cleanName]);
+      await writeOrderStore(store);
+      return store.separators;
+    });
+    return res.json({ success: true, separators, added: cleanName });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao salvar separador.' });
+  }
+});
+
+// ADM-only replace saved separators list
+app.put('/api/order-control/separators', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  try {
+    const separators = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      store.separators = sanitizeSeparatorsList(req.body?.separators);
+      await writeOrderStore(store);
+      return store.separators;
+    });
+    return res.json({ success: true, separators });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao atualizar lista de separadores.' });
+  }
+});
+
+// ADM-only remove a saved separator name
+app.delete('/api/order-control/separators', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  const rawName = req.query?.name ?? req.body?.name;
+  const cleanName = normalizeSeparatorName(rawName);
+  if (!cleanName) {
+    return res.status(400).json({ error: 'Nome do separador é obrigatório.' });
+  }
+
+  try {
+    const separators = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      store.separators = store.separators.filter(s => normalizeSeparatorName(s) !== cleanName);
+      await writeOrderStore(store);
+      return store.separators;
+    });
+    return res.json({ success: true, separators });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao remover separador.' });
   }
 });
 

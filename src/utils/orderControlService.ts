@@ -15,9 +15,11 @@ import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '.
 
 const CURRENT_DOC_COLLECTION = 'orderControlDaily';
 const CURRENT_DOC_ID = 'current';
+const SEPARATORS_DOC_ID = 'separators';
 const HISTORY_COLLECTION = 'orderControlHistory';
 const LOCAL_CACHE_KEY = 'sf_order_control_current_v1';
 const LOCAL_HISTORY_KEY = 'sf_order_control_history_v1';
+const LOCAL_SEPARATORS_KEY = 'sf_order_control_separators_v1';
 
 export function getSaoPauloDateKey(date = new Date()): string {
   try {
@@ -147,6 +149,46 @@ function readLocalHistory(): DailyOrderHistoryRecord[] {
   }
 }
 
+export function normalizeSeparatorName(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+    .toUpperCase();
+}
+
+export function sanitizeSeparatorsList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    const clean = normalizeSeparatorName(item);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    result.push(clean);
+    if (result.length >= 200) break;
+  }
+  return result.sort((a, b) => a.localeCompare(b, 'pt-BR'));
+}
+
+function saveLocalSeparators(list: string[]): void {
+  try {
+    localStorage.setItem(LOCAL_SEPARATORS_KEY, JSON.stringify(sanitizeSeparatorsList(list)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readLocalSeparators(): string[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_SEPARATORS_KEY);
+    if (!raw) return [];
+    return sanitizeSeparatorsList(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
 async function getIdTokenOrNull(): Promise<string | null> {
   try {
     if (!auth.currentUser) return null;
@@ -201,7 +243,7 @@ async function syncRolloverToFirestoreIfAdmin(
 
 export async function fetchCurrentOrderControl(options?: {
   isAdmin?: boolean;
-}): Promise<{ data: DailyOrderControlData; rolledOverFrom: string | null }> {
+}): Promise<{ data: DailyOrderControlData; rolledOverFrom: string | null; separators?: string[] }> {
   const todayKey = getSaoPauloDateKey();
   let rolledOverFrom: string | null = null;
 
@@ -225,11 +267,17 @@ export async function fetchCurrentOrderControl(options?: {
         rolledOverFrom = json.rolledOverFrom || null;
         saveLocalCurrent(normalized);
 
+        let separators: string[] | undefined;
+        if (Array.isArray(json.separators)) {
+          separators = sanitizeSeparatorsList(json.separators);
+          saveLocalSeparators(separators);
+        }
+
         // Keep Firestore mirror synced on rollover when ADM opens/logs in
         const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
         if (!rolledOverFrom && fsRolled) rolledOverFrom = fsRolled;
 
-        return { data: normalized, rolledOverFrom };
+        return { data: normalized, rolledOverFrom, separators };
       }
     }
   } catch {
@@ -688,4 +736,150 @@ export async function registerClientInOrderControl(payload: {
     assignedPedido: slotIdx + 1,
     clienteText: fallbackClienteText
   };
+}
+
+export async function fetchSavedSeparators(): Promise<string[]> {
+  // 1. Server API
+  try {
+    const res = await tryProxyFetch('/api/order-control/separators', {
+      method: 'GET',
+      cache: 'no-store'
+    });
+    if (res?.ok) {
+      const json = await res.json();
+      if (Array.isArray(json?.separators)) {
+        const clean = sanitizeSeparatorsList(json.separators);
+        saveLocalSeparators(clean);
+        if (clean.length > 0) return clean;
+      }
+    }
+  } catch {
+    // fallback to Firestore / local cache
+  }
+
+  // 2. Firestore mirror (orderControlDaily/separators)
+  try {
+    const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID));
+    if (snap.exists()) {
+      const raw = snap.data() as { names?: unknown };
+      const clean = sanitizeSeparatorsList(raw?.names);
+      if (clean.length > 0) {
+        saveLocalSeparators(clean);
+        return clean;
+      }
+    }
+  } catch {
+    // non-blocking fallback
+  }
+
+  // 3. Local cache fallback
+  return readLocalSeparators();
+}
+
+export async function addSavedSeparator(name: string): Promise<{ separators: string[]; added: string }> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para cadastrar separador.');
+  }
+
+  const cleanName = normalizeSeparatorName(name);
+  if (!cleanName) {
+    throw new Error('Informe o nome do separador.');
+  }
+
+  let serverList: string[] | null = null;
+  try {
+    const res = await tryProxyFetch('/api/order-control/separators', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ name: cleanName })
+    });
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Erro ao salvar separador.');
+      }
+      if (Array.isArray(json?.separators)) {
+        serverList = sanitizeSeparatorsList(json.separators);
+      }
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('administradores') || msg.includes('Sessão') || msg.includes('Informe')) {
+      throw err;
+    }
+  }
+
+  const nextList = serverList ?? sanitizeSeparatorsList([...readLocalSeparators(), cleanName]);
+  saveLocalSeparators(nextList);
+
+  try {
+    await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
+      names: nextList,
+      updatedAt: new Date().toISOString(),
+      ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+    });
+  } catch {
+    // non-blocking Firestore mirror
+  }
+
+  return { separators: nextList, added: cleanName };
+}
+
+export async function removeSavedSeparator(name: string): Promise<string[]> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para remover separador.');
+  }
+
+  const cleanName = normalizeSeparatorName(name);
+  if (!cleanName) {
+    throw new Error('Nome do separador inválido.');
+  }
+
+  let serverList: string[] | null = null;
+  try {
+    const res = await tryProxyFetch(
+      `/api/order-control/separators?name=${encodeURIComponent(cleanName)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`
+        }
+      }
+    );
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Erro ao remover separador.');
+      }
+      if (Array.isArray(json?.separators)) {
+        serverList = sanitizeSeparatorsList(json.separators);
+      }
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('administradores') || msg.includes('Sessão')) {
+      throw err;
+    }
+  }
+
+  const nextList =
+    serverList ?? readLocalSeparators().filter(s => normalizeSeparatorName(s) !== cleanName);
+  saveLocalSeparators(nextList);
+
+  try {
+    await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
+      names: nextList,
+      updatedAt: new Date().toISOString(),
+      ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+    });
+  } catch {
+    // non-blocking Firestore mirror
+  }
+
+  return nextList;
 }

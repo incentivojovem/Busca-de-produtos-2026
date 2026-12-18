@@ -1,9 +1,11 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { ClipboardList, X, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { ClipboardList, X, CheckCircle2, AlertCircle, Loader2, ChevronDown, Check } from 'lucide-react';
 import { DailyOrderControlData } from '../types';
 import {
   fetchCurrentOrderControl,
-  registerClientInOrderControl
+  fetchSavedSeparators,
+  registerClientInOrderControl,
+  normalizeSeparatorName
 } from '../utils/orderControlService';
 
 export interface RegisterClientTarget {
@@ -25,13 +27,19 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
   const [loadingList, setLoadingList] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [currentData, setCurrentData] = useState<DailyOrderControlData | null>(null);
+  const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
+  const [showSepDropdown, setShowSepDropdown] = useState(false);
+  const [sepFilterActive, setSepFilterActive] = useState(false);
   const [separador, setSeparador] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const sepWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!target) return;
     let active = true;
     setSeparador('');
+    setShowSepDropdown(false);
+    setSepFilterActive(false);
     setError(null);
     setLoadingList(true);
 
@@ -39,6 +47,15 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
       .then(res => {
         if (!active) return;
         setCurrentData(res.data);
+        if (Array.isArray(res.separators) && res.separators.length > 0) {
+          setSavedSeparators(res.separators);
+        } else {
+          fetchSavedSeparators()
+            .then(list => {
+              if (active) setSavedSeparators(list);
+            })
+            .catch(() => undefined);
+        }
       })
       .catch(err => {
         if (!active) return;
@@ -52,6 +69,17 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
       active = false;
     };
   }, [target]);
+
+  useEffect(() => {
+    if (!showSepDropdown) return;
+    const onOutside = (e: MouseEvent) => {
+      if (sepWrapRef.current && !sepWrapRef.current.contains(e.target as Node)) {
+        setShowSepDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [showSepDropdown]);
 
   const formattedEntry = useMemo(() => {
     if (!target) return '';
@@ -85,14 +113,10 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
   }, [currentData, target]);
 
   const separatorOptions = useMemo(() => {
-    if (!currentData) return [];
-    const set = new Set<string>();
-    currentData.rows.forEach(r => {
-      const s = r.separador.trim().toUpperCase();
-      if (s) set.add(s);
-    });
-    return Array.from(set).sort();
-  }, [currentData]);
+    const cleanTyped = normalizeSeparatorName(separador);
+    if (!sepFilterActive || !cleanTyped) return savedSeparators;
+    return savedSeparators.filter(s => s.includes(cleanTyped));
+  }, [savedSeparators, separador, sepFilterActive]);
 
   if (!target) return null;
 
@@ -187,29 +211,95 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
             </div>
           )}
 
-          {/* Optional Separator input */}
-          <div className="space-y-1.5">
+          {/* Optional Separator input with saved options dropdown */}
+          <div className="space-y-1.5" ref={sepWrapRef}>
             <label
               htmlFor="registerSeparadorInput"
               className="block text-xs font-bold text-slate-700 dark:text-slate-300"
             >
               Separador (opcional)
             </label>
-            <input
-              id="registerSeparadorInput"
-              type="text"
-              list="register-separador-suggestions"
-              placeholder="Ex: MAY, MARCOS (pode deixar em branco)"
-              value={separador}
-              onChange={e => setSeparador(e.target.value.toUpperCase())}
-              maxLength={80}
-              className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:border-blue-500 transition"
-            />
-            <datalist id="register-separador-suggestions">
-              {separatorOptions.map((sep, idx) => (
-                <option key={idx} value={sep} />
-              ))}
-            </datalist>
+            <div className="relative">
+              <input
+                id="registerSeparadorInput"
+                type="text"
+                autoComplete="off"
+                placeholder="Clique para escolher ou digite um nome"
+                value={separador}
+                onFocus={() => {
+                  setSepFilterActive(false);
+                  setShowSepDropdown(true);
+                }}
+                onClick={() => {
+                  setSepFilterActive(false);
+                  setShowSepDropdown(true);
+                }}
+                onChange={e => {
+                  setSeparador(e.target.value.toUpperCase());
+                  setSepFilterActive(true);
+                  setShowSepDropdown(true);
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Escape') setShowSepDropdown(false);
+                }}
+                maxLength={80}
+                className="w-full h-10 pl-3 pr-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:border-blue-500 transition"
+              />
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label="Mostrar separadores salvos"
+                onClick={() => {
+                  setSepFilterActive(false);
+                  setShowSepDropdown(prev => !prev);
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <ChevronDown
+                  className={`w-4 h-4 transition-transform ${showSepDropdown ? 'rotate-180' : ''}`}
+                />
+              </button>
+
+              {showSepDropdown && savedSeparators.length > 0 && (
+                <div
+                  role="listbox"
+                  aria-label="Separadores salvos"
+                  className="absolute left-0 right-0 top-full mt-1 z-20 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl max-h-44 overflow-y-auto py-1"
+                >
+                  {separatorOptions.length === 0 ? (
+                    <div className="px-3 py-2 text-xs text-slate-500 dark:text-slate-400">
+                      Nenhum nome salvo corresponde à busca.
+                    </div>
+                  ) : (
+                    separatorOptions.map(sep => {
+                      const isSelected = normalizeSeparatorName(separador) === sep;
+                      return (
+                        <button
+                          key={sep}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={() => {
+                            setSeparador(sep);
+                            setSepFilterActive(false);
+                            setShowSepDropdown(false);
+                          }}
+                          className={`w-full px-3 py-2 text-left text-xs font-semibold uppercase flex items-center justify-between gap-2 cursor-pointer transition ${
+                            isSelected
+                              ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                              : 'text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span className="truncate">{sep}</span>
+                          {isSelected && <Check className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {error && (

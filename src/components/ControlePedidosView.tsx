@@ -19,7 +19,10 @@ import {
   X,
   ChevronDown,
   ChevronUp,
-  RotateCcw
+  RotateCcw,
+  Plus,
+  UserPlus,
+  Loader2
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
@@ -33,7 +36,11 @@ import {
   getSaoPauloDateKey,
   createBlankDailyOrderData,
   countFilledDailyOrderRows,
-  hasDailyOrderContent
+  hasDailyOrderContent,
+  fetchSavedSeparators,
+  addSavedSeparator,
+  removeSavedSeparator,
+  normalizeSeparatorName
 } from '../utils/orderControlService';
 
 interface ControlePedidosViewProps {
@@ -86,12 +93,30 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
   const [confirmDeleteHistoryId, setConfirmDeleteHistoryId] = useState<string | null>(null);
 
+  // Saved separators (ADM manages list; shown on click in SEPARADOR column)
+  const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
+  const [showSeparatorsModal, setShowSeparatorsModal] = useState(false);
+  const [targetRowForModal, setTargetRowForModal] = useState<number | null>(null);
+  const [newSeparatorInput, setNewSeparatorInput] = useState('');
+  const [separatorBusy, setSeparatorBusy] = useState(false);
+  const [removingSeparator, setRemovingSeparator] = useState<string | null>(null);
+  const [separatorModalError, setSeparatorModalError] = useState<string | null>(null);
+  const [openSepPicker, setOpenSepPicker] = useState<{
+    index: number;
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+  } | null>(null);
+  const [sepFilterActive, setSepFilterActive] = useState(false);
+
   const dirtyRef = useRef(false);
   const latestDataRef = useRef<DailyOrderControlData>(orderData);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clientInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const sepInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const obsInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const sepDropdownRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     latestDataRef.current = orderData;
@@ -109,6 +134,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           setOrderData(res.data);
           dirtyRef.current = false;
           setSaveState('saved');
+        }
+        if (isAdmin) {
+          if (Array.isArray(res.separators) && res.separators.length > 0) {
+            setSavedSeparators(res.separators);
+          } else {
+            fetchSavedSeparators()
+              .then(list => setSavedSeparators(list))
+              .catch(() => undefined);
+          }
         }
         if (res.rolledOverFrom) {
           const [y, m, d] = res.rolledOverFrom.split('-');
@@ -171,6 +205,39 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     };
   }, []);
+
+  // Close separator picker on outside click, scroll or resize
+  useEffect(() => {
+    if (!openSepPicker) return;
+
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (sepDropdownRef.current?.contains(target)) return;
+      const activeInput = sepInputRefs.current[openSepPicker.index];
+      if (activeInput?.contains(target)) return;
+      const toggleBtn = (target as HTMLElement)?.closest?.(`[data-sep-toggle="${openSepPicker.index}"]`);
+      if (toggleBtn) return;
+      setOpenSepPicker(null);
+    };
+
+    const handleScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && sepDropdownRef.current?.contains(target)) return;
+      setOpenSepPicker(null);
+    };
+
+    const handleResize = () => setOpenSepPicker(null);
+
+    document.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [openSepPicker]);
 
   const persistNow = useCallback(
     async (dataToSave: DailyOrderControlData, showToastOnSuccess = false) => {
@@ -278,13 +345,131 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     });
   };
 
+  const openSeparatorDropdown = useCallback((index: number, el: HTMLInputElement | null) => {
+    if (!isAdmin || !el) return;
+    const rect = el.getBoundingClientRect();
+    const width = Math.max(rect.width, 224);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    if (spaceBelow < 240 && spaceAbove > spaceBelow) {
+      setOpenSepPicker({
+        index,
+        bottom: window.innerHeight - rect.top + 4,
+        left,
+        width
+      });
+    } else {
+      setOpenSepPicker({
+        index,
+        top: rect.bottom + 4,
+        left,
+        width
+      });
+    }
+    setSepFilterActive(false);
+  }, [isAdmin]);
+
+  const handleSelectSavedSeparator = useCallback(
+    (index: number, value: string) => {
+      if (!isAdmin) return;
+      const nextRows = [...latestDataRef.current.rows];
+      if (!nextRows[index]) return;
+      nextRows[index] = {
+        ...nextRows[index],
+        separador: value.toUpperCase()
+      };
+      const updated: DailyOrderControlData = {
+        ...latestDataRef.current,
+        rows: nextRows
+      };
+      setOrderData(updated);
+      scheduleAutoSave(updated);
+      setOpenSepPicker(null);
+      setSepFilterActive(false);
+    },
+    [isAdmin, scheduleAutoSave]
+  );
+
+  const handleOpenSeparatorsModal = useCallback((rowIdx: number | null = null) => {
+    setOpenSepPicker(null);
+    setTargetRowForModal(rowIdx);
+    setSeparatorModalError(null);
+    setNewSeparatorInput('');
+    setShowSeparatorsModal(true);
+  }, []);
+
+  const handleCreateSeparator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin || separatorBusy) return;
+    const clean = normalizeSeparatorName(newSeparatorInput);
+    if (!clean) {
+      setSeparatorModalError('Digite o nome do separador.');
+      return;
+    }
+    setSeparatorBusy(true);
+    setSeparatorModalError(null);
+    try {
+      const res = await addSavedSeparator(clean);
+      setSavedSeparators(res.separators);
+      setNewSeparatorInput('');
+      onToast?.(`Separador "${res.added}" salvo!`);
+    } catch (err: any) {
+      setSeparatorModalError(err?.message || 'Não foi possível salvar o separador.');
+    } finally {
+      setSeparatorBusy(false);
+    }
+  };
+
+  const handleQuickSaveSeparator = async (name: string, rowIdx: number) => {
+    if (!isAdmin || separatorBusy) return;
+    const clean = normalizeSeparatorName(name);
+    if (!clean) return;
+    setSeparatorBusy(true);
+    try {
+      const res = await addSavedSeparator(clean);
+      setSavedSeparators(res.separators);
+      handleSelectSavedSeparator(rowIdx, res.added);
+      onToast?.(`Separador "${res.added}" salvo e aplicado!`);
+    } catch (err: any) {
+      onToast?.(err?.message || 'Não foi possível salvar o separador.');
+    } finally {
+      setSeparatorBusy(false);
+    }
+  };
+
+  const handleDeleteSeparator = async (name: string) => {
+    if (!isAdmin || removingSeparator) return;
+    setRemovingSeparator(name);
+    setSeparatorModalError(null);
+    try {
+      const next = await removeSavedSeparator(name);
+      setSavedSeparators(next);
+      onToast?.(`Separador "${name}" removido.`);
+    } catch (err: any) {
+      setSeparatorModalError(err?.message || 'Não foi possível remover o separador.');
+    } finally {
+      setRemovingSeparator(null);
+    }
+  };
+
   const handleCellKeyDown = (
     e: React.KeyboardEvent<HTMLInputElement>,
     rowIdx: number,
     col: 'cliente' | 'separador' | 'obs'
   ) => {
+    if (col === 'separador' && e.key === 'Escape') {
+      e.preventDefault();
+      setOpenSepPicker(null);
+      return;
+    }
+    if (col === 'separador' && e.key === 'Tab') {
+      setOpenSepPicker(null);
+      return;
+    }
     if (e.key === 'Enter' || e.key === 'ArrowDown') {
       e.preventDefault();
+      if (col === 'separador') setOpenSepPicker(null);
       const targetRefs =
         col === 'cliente'
           ? clientInputRefs.current
@@ -301,6 +486,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
+      if (col === 'separador') setOpenSepPicker(null);
       const targetRefs =
         col === 'cliente'
           ? clientInputRefs.current
@@ -503,14 +689,22 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     [orderData.rows]
   );
 
-  const separatorSuggestions = useMemo(() => {
-    const set = new Set<string>();
-    orderData.rows.forEach(r => {
-      const s = r.separador.trim();
-      if (s) set.add(s);
-    });
-    return Array.from(set).sort();
-  }, [orderData.rows]);
+  const activePickerValue = useMemo(() => {
+    if (!openSepPicker) return '';
+    return normalizeSeparatorName(orderData.rows[openSepPicker.index]?.separador ?? '');
+  }, [openSepPicker, orderData.rows]);
+
+  const pickerOptions = useMemo(() => {
+    if (!openSepPicker) return [];
+    if (!sepFilterActive || !activePickerValue) return savedSeparators;
+    const filtered = savedSeparators.filter(s => s.includes(activePickerValue));
+    return filtered;
+  }, [openSepPicker, sepFilterActive, activePickerValue, savedSeparators]);
+
+  const canQuickSaveTyped = useMemo(() => {
+    if (!openSepPicker || !activePickerValue) return false;
+    return !savedSeparators.includes(activePickerValue);
+  }, [openSepPicker, activePickerValue, savedSeparators]);
 
   const filteredRows = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -933,18 +1127,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
             </div>
 
             {isAdmin && (
-              <>
-                <datalist id="controle-pedidos-clientes-list">
-                  {clientSuggestions.slice(0, 400).map((name, i) => (
-                    <option key={i} value={name} />
-                  ))}
-                </datalist>
-                <datalist id="controle-pedidos-separadores-list">
-                  {separatorSuggestions.map((sep, i) => (
-                    <option key={i} value={sep} />
-                  ))}
-                </datalist>
-              </>
+              <datalist id="controle-pedidos-clientes-list">
+                {clientSuggestions.slice(0, 400).map((name, i) => (
+                  <option key={i} value={name} />
+                ))}
+              </datalist>
             )}
 
             {/* Table Grid (4 Columns: PEDIDO | CLIENTE: | SEPARADOR: | OBS:) */}
@@ -991,7 +1178,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         CLIENTE:
                       </th>
                       <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
-                        SEPARADOR:
+                        <div className="flex items-center justify-between gap-2">
+                          <span>SEPARADOR:</span>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenSeparatorsModal(null)}
+                              title="Criar ou gerenciar nomes de separadores"
+                              aria-label="Criar ou gerenciar separadores"
+                              className="h-6 px-1.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-[10px] font-bold normal-case tracking-normal inline-flex items-center gap-0.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3 stroke-[2.5]" />
+                              <span className="hidden sm:inline">Novo</span>
+                            </button>
+                          )}
+                        </div>
                       </th>
                       <th className="py-2.5 px-3">OBS:</th>
                     </tr>
@@ -1077,19 +1278,60 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
                           <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
                             {isAdmin ? (
-                              <input
-                                ref={el => {
-                                  sepInputRefs.current[index] = el;
-                                }}
-                                type="text"
-                                list="controle-pedidos-separadores-list"
-                                aria-label={`Separador pedido ${row.pedido}`}
-                                value={row.separador}
-                                onChange={e => handleRowFieldChange(index, 'separador', e.target.value)}
-                                onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
-                                placeholder=""
-                                className="w-full h-10 px-3 bg-transparent text-xs sm:text-[13px] font-semibold uppercase text-slate-800 dark:text-slate-200 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
-                              />
+                              <div className="relative flex items-center h-10 w-full group/sep">
+                                <input
+                                  ref={el => {
+                                    sepInputRefs.current[index] = el;
+                                  }}
+                                  type="text"
+                                  autoComplete="off"
+                                  aria-label={`Separador pedido ${row.pedido}`}
+                                  value={row.separador}
+                                  onClick={e => openSeparatorDropdown(index, e.currentTarget)}
+                                  onFocus={e => openSeparatorDropdown(index, e.currentTarget)}
+                                  onChange={e => {
+                                    handleRowFieldChange(index, 'separador', e.target.value);
+                                    setSepFilterActive(true);
+                                    if (!openSepPicker || openSepPicker.index !== index) {
+                                      openSeparatorDropdown(index, e.currentTarget);
+                                      setSepFilterActive(true);
+                                    }
+                                  }}
+                                  onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
+                                  placeholder=""
+                                  className="w-full h-10 pl-3 pr-7 bg-transparent text-xs sm:text-[13px] font-semibold uppercase text-slate-800 dark:text-slate-200 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
+                                />
+                                <button
+                                  type="button"
+                                  tabIndex={-1}
+                                  data-sep-toggle={index}
+                                  aria-label={`Exibir opções de separador pedido ${row.pedido}`}
+                                  title="Exibir separadores salvos"
+                                  onMouseDown={e => e.preventDefault()}
+                                  onClick={() => {
+                                    if (openSepPicker?.index === index) {
+                                      setOpenSepPicker(null);
+                                    } else {
+                                      const el = sepInputRefs.current[index];
+                                      if (el) {
+                                        el.focus();
+                                        openSeparatorDropdown(index, el);
+                                      }
+                                    }
+                                  }}
+                                  className={`absolute right-1 h-7 w-6 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
+                                    openSepPicker?.index === index
+                                      ? 'opacity-100 text-blue-600 dark:text-blue-400'
+                                      : 'opacity-45 group-hover/sep:opacity-100 focus:opacity-100'
+                                  }`}
+                                >
+                                  <ChevronDown
+                                    className={`w-3.5 h-3.5 transition-transform ${
+                                      openSepPicker?.index === index ? 'rotate-180' : ''
+                                    }`}
+                                  />
+                                </button>
+                              </div>
                             ) : (
                               <div className="h-10 px-3 flex items-center text-xs sm:text-[13px] font-semibold uppercase text-slate-700 dark:text-slate-300 truncate">
                                 {row.separador}
@@ -1399,6 +1641,258 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   <ExternalLink className="w-3.5 h-3.5" />
                   <span>Abrir Lista</span>
                 </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Floating Separator Options Dropdown (ADM) */}
+      {isAdmin && openSepPicker && (
+        <div
+          ref={sepDropdownRef}
+          role="listbox"
+          aria-label="Separadores salvos"
+          style={{
+            position: 'fixed',
+            left: `${openSepPicker.left}px`,
+            width: `${openSepPicker.width}px`,
+            ...(openSepPicker.top !== undefined
+              ? { top: `${openSepPicker.top}px` }
+              : { bottom: `${openSepPicker.bottom}px` })
+          }}
+          className="z-50 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-72"
+        >
+          <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Separadores salvos ({savedSeparators.length})
+            </span>
+            {activePickerValue && (
+              <button
+                type="button"
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => handleSelectSavedSeparator(openSepPicker.index, '')}
+                className="text-[10px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+              >
+                Limpar
+              </button>
+            )}
+          </div>
+
+          {canQuickSaveTyped && (
+            <button
+              type="button"
+              disabled={separatorBusy}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => handleQuickSaveSeparator(activePickerValue, openSepPicker.index)}
+              className="w-full px-3 py-2 text-left text-xs font-bold text-blue-700 dark:text-blue-300 bg-blue-50/80 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/50 border-b border-blue-100 dark:border-blue-900/60 flex items-center gap-1.5 transition cursor-pointer"
+            >
+              {separatorBusy ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="truncate">Salvar &ldquo;{activePickerValue}&rdquo; na lista</span>
+            </button>
+          )}
+
+          <div className="overflow-y-auto py-1 flex-1">
+            {pickerOptions.length === 0 ? (
+              <div className="px-3 py-3 text-xs text-slate-500 dark:text-slate-400 text-center">
+                {savedSeparators.length === 0
+                  ? 'Nenhum nome cadastrado ainda.'
+                  : 'Nenhum nome salvo corresponde à busca.'}
+              </div>
+            ) : (
+              pickerOptions.map(name => {
+                const isSelected = activePickerValue === name;
+                return (
+                  <button
+                    key={name}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    onMouseDown={e => e.preventDefault()}
+                    onClick={() => handleSelectSavedSeparator(openSepPicker.index, name)}
+                    className={`w-full px-3 py-2 text-left text-xs font-semibold uppercase flex items-center justify-between gap-2 transition cursor-pointer ${
+                      isSelected
+                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                        : 'text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="truncate">{name}</span>
+                    {isSelected && <Check className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />}
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="border-t border-slate-100 dark:border-slate-800 p-1.5 bg-slate-50/70 dark:bg-slate-950/40">
+            <button
+              type="button"
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => handleOpenSeparatorsModal(openSepPicker.index)}
+              className="w-full h-8 px-2.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-blue-700 hover:text-blue-700 dark:hover:text-blue-300 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>Criar / Gerenciar nomes</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Manage Saved Separators Modal (ADM) */}
+      {isAdmin && showSeparatorsModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget && !separatorBusy) {
+              setShowSeparatorsModal(false);
+              setTargetRowForModal(null);
+            }
+          }}
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <UserPlus className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white leading-tight truncate">
+                    Separadores Salvos
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {targetRowForModal !== null
+                      ? `Ao selecionar, será preenchido no Pedido Nº ${orderData.rows[targetRowForModal]?.pedido}`
+                      : 'Exibidos como opções ao clicar na coluna SEPARADOR'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSeparatorsModal(false);
+                  setTargetRowForModal(null);
+                }}
+                aria-label="Fechar"
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 overflow-y-auto">
+              <form onSubmit={handleCreateSeparator} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  autoFocus
+                  value={newSeparatorInput}
+                  onChange={e => {
+                    setNewSeparatorInput(e.target.value.toUpperCase());
+                    if (separatorModalError) setSeparatorModalError(null);
+                  }}
+                  maxLength={80}
+                  placeholder="Nome do separador (ex: MARCOS)"
+                  className="flex-1 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition"
+                />
+                <button
+                  type="submit"
+                  disabled={separatorBusy}
+                  className="h-10 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition"
+                >
+                  {separatorBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  <span>Salvar</span>
+                </button>
+              </form>
+
+              {separatorModalError && (
+                <div className="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                  {separatorModalError}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Nomes cadastrados ({savedSeparators.length})
+                </div>
+
+                {savedSeparators.length === 0 ? (
+                  <div className="py-8 px-4 rounded-xl border border-dashed border-slate-200 dark:border-slate-800 text-center space-y-1">
+                    <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Nenhum separador cadastrado ainda
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Digite um nome acima e clique em Salvar para aparecer nas opções.
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                    {savedSeparators.map(name => (
+                      <li
+                        key={name}
+                        className="px-3 py-2.5 flex items-center justify-between gap-2 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (targetRowForModal !== null) {
+                              handleSelectSavedSeparator(targetRowForModal, name);
+                              setShowSeparatorsModal(false);
+                              setTargetRowForModal(null);
+                            }
+                          }}
+                          className={`flex-1 min-w-0 text-left text-xs font-bold uppercase truncate ${
+                            targetRowForModal !== null
+                              ? 'text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer'
+                              : 'text-slate-800 dark:text-slate-200 cursor-default'
+                          }`}
+                          title={
+                            targetRowForModal !== null
+                              ? `Usar ${name} no Pedido Nº ${orderData.rows[targetRowForModal]?.pedido}`
+                              : name
+                          }
+                        >
+                          {name}
+                        </button>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {targetRowForModal !== null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                handleSelectSavedSeparator(targetRowForModal, name);
+                                setShowSeparatorsModal(false);
+                                setTargetRowForModal(null);
+                              }}
+                              className="h-7 px-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-[11px] font-bold cursor-pointer"
+                            >
+                              Usar
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSeparator(name)}
+                            disabled={removingSeparator === name}
+                            title={`Remover ${name}`}
+                            aria-label={`Remover separador ${name}`}
+                            className="h-7 w-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer disabled:opacity-50"
+                          >
+                            {removingSeparator === name ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
           </div>
