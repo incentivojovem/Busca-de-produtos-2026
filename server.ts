@@ -71,7 +71,7 @@ app.get('/api/receitaws/:cnpj', async (req: Request, res: Response) => {
   }
 });
 
-// BrasilAPI CNPJ v1 Proxy
+// BrasilAPI CNPJ v1 Proxy (with server-side fallback on block/429/5xx)
 app.get('/api/brasilapi/cnpj/:cnpj', async (req: Request, res: Response) => {
   const cleanCnpj = String(req.params.cnpj || '').replace(/\D/g, '');
   if (!/^\d{14}$/.test(cleanCnpj)) {
@@ -87,16 +87,40 @@ app.get('/api/brasilapi/cnpj/:cnpj', async (req: Request, res: Response) => {
       signal: AbortSignal.timeout(12000)
     });
 
-    if (!response.ok) {
-      return res.status(response.status).json({
-        error: `Erro BrasilAPI: HTTP ${response.status}`,
-        status: response.status
-      });
+    if (response.ok) {
+      const data = await response.json();
+      return res.json(data);
     }
 
-    const data = await response.json();
-    return res.json(data);
+    // Fallback to MinhaReceita if BrasilAPI returns 403/429/5xx
+    if (response.status !== 400 && response.status !== 404) {
+      const mrRes = await fetch(`https://minhareceita.org/${cleanCnpj}`, {
+        headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(12000)
+      });
+      if (mrRes.ok) {
+        const mrData = await mrRes.json();
+        return res.json(mrData);
+      }
+    }
+
+    return res.status(response.status).json({
+      error: `Erro BrasilAPI: HTTP ${response.status}`,
+      status: response.status
+    });
   } catch (err: any) {
+    try {
+      const mrRes = await fetch(`https://minhareceita.org/${cleanCnpj}`, {
+        headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+        signal: AbortSignal.timeout(12000)
+      });
+      if (mrRes.ok) {
+        const mrData = await mrRes.json();
+        return res.json(mrData);
+      }
+    } catch {
+      // ignore fallback failure
+    }
     return res.status(500).json({ error: 'Falha ao consultar BrasilAPI: ' + (err.message || err) });
   }
 });

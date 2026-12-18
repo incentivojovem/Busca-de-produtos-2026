@@ -1,7 +1,15 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import { DataRow, OsintEmpresa } from '../types';
-import { formatCnpj, formatCep, cleanDigits } from '../utils/apiClient';
+import {
+  formatCnpj,
+  formatCep,
+  cleanDigits,
+  tryProxyFetch,
+  fetchCnpjDirectFallback,
+  fetchReceitaWsJsonp,
+  normalizeCnpjWsToStandard
+} from '../utils/apiClient';
 import {
   ArrowLeft,
   X,
@@ -621,7 +629,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
           run: async () => {
             const t0 = performance.now();
             try {
-              const res = await fetch('/api/osint/investigate-socio', {
+              const res = await tryProxyFetch('/api/osint/investigate-socio', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -632,7 +640,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                   localMatches: localMatches.slice(0, 10)
                 })
               });
-              if (res.ok) {
+              if (res?.ok) {
                 const payload = await res.json().catch(() => ({}));
                 const data = payload && typeof payload === 'object' && 'data' in payload ? payload.data : payload;
                 updateTabMatrixStatus(tabId, 'socio_qsa', 'success', 'Dossiê societário processado');
@@ -646,7 +654,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                   data
                 };
               }
-              if (res.status !== 404 && res.status !== 405) {
+              if (res && res.status !== 404 && res.status !== 405) {
                 const errBody = await res.json().catch(() => ({}));
                 throw new Error(errBody?.error || `HTTP ${res.status}`);
               }
@@ -748,25 +756,35 @@ export const OsintTool: React.FC<OsintToolProps> = ({
             run: async () => {
               const t0 = performance.now();
               try {
-                let res = await fetch(`/api/brasilapi/cnpj/${cleanCnpj}`);
-                let usedDirect = false;
-                if (res.status === 404 || res.status === 405) {
-                  res = await fetch(`https://brasilapi.com.br/api/cnpj/v1/${cleanCnpj}`);
-                  usedDirect = true;
+                const proxyRes = await tryProxyFetch(`/api/brasilapi/cnpj/${cleanCnpj}`);
+                if (proxyRes) {
+                  const data = await proxyRes.json().catch(() => ({}));
+                  if (proxyRes.ok) {
+                    updateTabMatrixStatus(tabId, 'brasilapi_cnpj', 'success', data.razao_social || 'Dados obtidos');
+                    return {
+                      id: 'brasilapi_cnpj',
+                      name: 'BrasilAPI (CNPJ)',
+                      category: 'CNPJ',
+                      status: 'success',
+                      tag: 'Via Proxy',
+                      durationMs: Math.round(performance.now() - t0),
+                      data
+                    };
+                  }
                 }
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                  throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
-                }
-                updateTabMatrixStatus(tabId, 'brasilapi_cnpj', 'success', data.razao_social || 'Dados obtidos');
+
+                // Static host or proxy fallback: use CORS-safe public CNPJ mirrors (OpenCNPJ / CNPJ.ws / MinhaReceita)
+                // instead of hitting brasilapi.com.br directly from github.io where Cloudflare/CORS blocks requests.
+                const direct = await fetchCnpjDirectFallback(cleanCnpj);
+                updateTabMatrixStatus(tabId, 'brasilapi_cnpj', 'success', direct.data?.razao_social || 'Dados obtidos');
                 return {
                   id: 'brasilapi_cnpj',
                   name: 'BrasilAPI (CNPJ)',
                   category: 'CNPJ',
                   status: 'success',
-                  tag: usedDirect ? 'Direto' : 'Via Proxy',
+                  tag: 'Direto',
                   durationMs: Math.round(performance.now() - t0),
-                  data
+                  data: direct.data
                 };
               } catch (err: any) {
                 const msg = err?.message || 'Erro BrasilAPI CNPJ';
@@ -791,9 +809,9 @@ export const OsintTool: React.FC<OsintToolProps> = ({
             run: async () => {
               const t0 = performance.now();
               try {
-                let res = await fetch(`/api/minhareceita/${cleanCnpj}`);
+                let res = await tryProxyFetch(`/api/minhareceita/${cleanCnpj}`);
                 let usedDirect = false;
-                if (res.status === 404 || res.status === 405) {
+                if (!res) {
                   res = await fetch(`https://minhareceita.org/${cleanCnpj}`);
                   usedDirect = true;
                 }
@@ -834,23 +852,52 @@ export const OsintTool: React.FC<OsintToolProps> = ({
             run: async () => {
               const t0 = performance.now();
               try {
-                const res = await fetch(`/api/receitaws/${cleanCnpj}`);
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                  throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
+                const proxyRes = await tryProxyFetch(`/api/receitaws/${cleanCnpj}`);
+                if (proxyRes) {
+                  const data = await proxyRes.json().catch(() => ({}));
+                  if (!proxyRes.ok) {
+                    throw new Error(data?.error || data?.message || `HTTP ${proxyRes.status}`);
+                  }
+                  if (data?.status === 'ERROR') {
+                    throw new Error(data?.message || 'ReceitaWS retornou erro na consulta');
+                  }
+                  updateTabMatrixStatus(tabId, 'receitaws_cnpj', 'success', data.nome || 'Dados obtidos');
+                  return {
+                    id: 'receitaws_cnpj',
+                    name: 'ReceitaWS (CNPJ)',
+                    category: 'CNPJ',
+                    status: 'success',
+                    tag: 'Via Proxy',
+                    durationMs: Math.round(performance.now() - t0),
+                    data
+                  };
                 }
-                if (data?.status === 'ERROR') {
-                  throw new Error(data?.message || 'ReceitaWS retornou erro na consulta');
+
+                // Static host fallback: ReceitaWS JSONP (no CORS block), with CNPJ.ws fallback on rate limit
+                let directData: any = null;
+                try {
+                  directData = await fetchReceitaWsJsonp(cleanCnpj);
+                } catch {
+                  const wsRes = await fetch(`https://publica.cnpj.ws/cnpj/${cleanCnpj}`);
+                  if (!wsRes.ok) throw new Error(`HTTP ${wsRes.status}`);
+                  const rawWs = await wsRes.json();
+                  directData = normalizeCnpjWsToStandard(rawWs);
                 }
-                updateTabMatrixStatus(tabId, 'receitaws_cnpj', 'success', data.nome || 'Dados obtidos');
+
+                updateTabMatrixStatus(
+                  tabId,
+                  'receitaws_cnpj',
+                  'success',
+                  directData?.nome || directData?.razao_social || 'Dados obtidos'
+                );
                 return {
                   id: 'receitaws_cnpj',
                   name: 'ReceitaWS (CNPJ)',
                   category: 'CNPJ',
                   status: 'success',
-                  tag: 'Via Proxy',
+                  tag: 'Direto',
                   durationMs: Math.round(performance.now() - t0),
-                  data
+                  data: directData
                 };
               } catch (err: any) {
                 const msg = err?.message || 'Erro ReceitaWS';
@@ -880,9 +927,9 @@ export const OsintTool: React.FC<OsintToolProps> = ({
             run: async () => {
               const t0 = performance.now();
               try {
-                let res = await fetch(`/api/viacep/${cleanCep}`);
+                let res = await tryProxyFetch(`/api/viacep/${cleanCep}`);
                 let usedDirect = false;
-                if (res.status === 404 || res.status === 405) {
+                if (!res) {
                   res = await fetch(`https://viacep.com.br/ws/${cleanCep}/json/`);
                   usedDirect = true;
                 }
@@ -926,9 +973,9 @@ export const OsintTool: React.FC<OsintToolProps> = ({
             run: async () => {
               const t0 = performance.now();
               try {
-                let res = await fetch(`/api/brasilapi/cep/${cleanCep}`);
+                let res = await tryProxyFetch(`/api/brasilapi/cep/${cleanCep}`);
                 let usedDirect = false;
-                if (res.status === 404 || res.status === 405) {
+                if (!res) {
                   res = await fetch(`https://brasilapi.com.br/api/cep/v2/${cleanCep}`);
                   usedDirect = true;
                 }
@@ -973,13 +1020,13 @@ export const OsintTool: React.FC<OsintToolProps> = ({
           run: async () => {
             const t0 = performance.now();
             try {
-              const res = await fetch('/api/osint/email-aggregate', {
+              const res = await tryProxyFetch('/api/osint/email-aggregate', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ email: cleanEmail })
               });
 
-              if (res.ok) {
+              if (res?.ok) {
                 const payload = await res.json().catch(() => ({}));
                 const aggData: EmailAggregateData = payload?.data || payload;
                 const breachCount = aggData?.breaches?.xposedCount || 0;
@@ -1003,7 +1050,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 };
               }
 
-              if (res.status !== 404 && res.status !== 405) {
+              if (res && res.status !== 404 && res.status !== 405) {
                 const errBody = await res.json().catch(() => ({}));
                 throw new Error(errBody?.error || `HTTP ${res.status}`);
               }
@@ -1203,7 +1250,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
             run: async () => {
               const t0 = performance.now();
               try {
-                const res = await fetch('/api/osint/phone-aggregate', {
+                const res = await tryProxyFetch('/api/osint/phone-aggregate', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
@@ -1214,7 +1261,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                     type: parsedType
                   })
                 });
-                if (res.ok) {
+                if (res?.ok) {
                   const payload = await res.json().catch(() => ({}));
                   const aggData: PhoneAggregateData = payload?.data || payload;
                   const stateSummary = aggData?.dddInfo?.state
@@ -1231,7 +1278,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                     data: aggData
                   };
                 }
-                if (res.status !== 404 && res.status !== 405) {
+                if (res && res.status !== 404 && res.status !== 405) {
                   const errBody = await res.json().catch(() => ({}));
                   throw new Error(errBody?.error || `HTTP ${res.status}`);
                 }
@@ -1608,7 +1655,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       );
 
       try {
-        const res = await fetch('/api/osint/paid-investigate', {
+        const res = await tryProxyFetch('/api/osint/paid-investigate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1620,7 +1667,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
           })
         });
 
-        if (res.ok) {
+        if (res?.ok) {
           const payload = await res.json().catch(() => ({}));
           const report: PaidOsintReport = payload?.data || payload;
           setOpenTabs(prev =>
@@ -1630,7 +1677,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
           return;
         }
 
-        if (res.status !== 404 && res.status !== 405) {
+        if (res && res.status !== 404 && res.status !== 405) {
           const errBody = await res.json().catch(() => ({}));
           throw new Error(errBody?.error || `HTTP ${res.status}`);
         }
@@ -1894,34 +1941,34 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     }
 
     const primary = mr || ba;
-    const sourceName = mr ? 'Minha Receita' : ba ? 'BrasilAPI' : 'ReceitaWS';
+    const sourceName = mr ? 'Minha Receita' : ba ? 'BrasilAPI / Espelho' : 'ReceitaWS';
 
     const rawCnpj = String(primary?.cnpj || rw?.cnpj || activeResultTab.fields.cnpj || '');
     const formattedCnpj = cleanDigits(rawCnpj).length === 14 ? formatCnpj(rawCnpj) : rawCnpj;
 
     const razaoSocial = String(
-      primary?.razao_social || rw?.nome || extractField(localRecords[0] || {}, ['Razão Social', 'Razao Social']) || 'Não informado'
+      primary?.razao_social || rw?.razao_social || rw?.nome || extractField(localRecords[0] || {}, ['Razão Social', 'Razao Social']) || 'Não informado'
     );
     const nomeFantasia = String(
-      primary?.nome_fantasia || rw?.fantasia || extractField(localRecords[0] || {}, ['Nome Fantasia', 'Fantasia']) || ''
+      primary?.nome_fantasia || rw?.nome_fantasia || rw?.fantasia || extractField(localRecords[0] || {}, ['Nome Fantasia', 'Fantasia']) || ''
     );
     const situacao = String(
-      primary?.descricao_situacao_cadastral || rw?.situacao || 'Não informado'
+      primary?.descricao_situacao_cadastral || rw?.descricao_situacao_cadastral || rw?.situacao || 'Não informado'
     );
     const porte = String(primary?.porte || primary?.descricao_porte || rw?.porte || 'Não informado');
 
     const cnaeCodigo = String(
-      primary?.cnae_fiscal || rw?.atividade_principal?.[0]?.code || ''
+      primary?.cnae_fiscal || rw?.cnae_fiscal || rw?.atividade_principal?.[0]?.code || ''
     );
     const cnaeDescricao = String(
-      primary?.cnae_fiscal_descricao || rw?.atividade_principal?.[0]?.text || 'Não informado'
+      primary?.cnae_fiscal_descricao || rw?.cnae_fiscal_descricao || rw?.atividade_principal?.[0]?.text || 'Não informado'
     );
 
     const capitalSocial =
       parseCurrencyNumber(primary?.capital_social) ?? parseCurrencyNumber(rw?.capital_social);
 
     const dataAbertura = String(
-      primary?.data_inicio_atividade || rw?.abertura || 'Não informado'
+      primary?.data_inicio_atividade || rw?.data_inicio_atividade || rw?.abertura || 'Não informado'
     );
 
     const addrParts = primary
@@ -1934,7 +1981,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
           primary.cep ? `CEP ${formatCep(String(primary.cep))}` : ''
         ]
       : [
-          rw?.logradouro,
+          [rw?.descricao_tipo_de_logradouro, rw?.logradouro].filter(Boolean).join(' '),
           rw?.numero,
           rw?.complemento,
           rw?.bairro,
@@ -1944,7 +1991,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     const enderecoCompleto = addrParts.filter(Boolean).join(', ') || 'Não informado';
 
     const telefoneVal = String(
-      primary?.ddd_telefone_1 || rw?.telefone || extractField(localRecords[0] || {}, ['Telefone', 'Celular']) || ''
+      primary?.ddd_telefone_1 || rw?.ddd_telefone_1 || rw?.telefone || extractField(localRecords[0] || {}, ['Telefone', 'Celular']) || ''
     );
     const emailVal = String(
       primary?.email || rw?.email || extractField(localRecords[0] || {}, ['Email', 'E-mail']) || ''

@@ -17,99 +17,273 @@ export const formatCep = (v: string): string => {
   return `${d.slice(0, 5)}-${d.slice(5)}`;
 };
 
+let backendProxyUnavailable = false;
+
+export function markBackendProxyUnavailable(): void {
+  backendProxyUnavailable = true;
+}
+
+export function shouldTryBackendProxy(): boolean {
+  if (backendProxyUnavailable) return false;
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  const proto = window.location.protocol;
+  // Static hosts like GitHub Pages or local file:// never run the Express /api/* backend
+  if (proto === 'file:' || host.endsWith('.github.io')) {
+    backendProxyUnavailable = true;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Attempts a backend proxy request (/api/*) ONLY when a backend server may exist.
+ * Returns null immediately on static hosts (avoiding 404 console spam) or if the server returns 404/405/HTML.
+ */
+export async function tryProxyFetch(url: string, init?: RequestInit): Promise<Response | null> {
+  if (!shouldTryBackendProxy()) return null;
+  try {
+    const res = await fetch(url, init);
+    const contentType = res.headers.get('content-type') || '';
+    if (res.status === 404 || res.status === 405 || contentType.includes('text/html')) {
+      markBackendProxyUnavailable();
+      return null;
+    }
+    return res;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeOpenCnpjToStandard(raw: any): any {
+  if (!raw || typeof raw !== 'object') return raw;
+  const firstPhone = Array.isArray(raw.telefones) && raw.telefones.length > 0 ? raw.telefones[0] : null;
+  const dddTel = firstPhone ? `${firstPhone.ddd || ''}${firstPhone.numero || ''}` : '';
+  const cnaesList = Array.isArray(raw.cnaes) ? raw.cnaes : [];
+  const mainCnaeObj = cnaesList.find((c: any) => c?.is_principal) || cnaesList[0];
+  const rawCap = typeof raw.capital_social === 'string' ? Number(raw.capital_social.replace(/\./g, '').replace(',', '.')) : raw.capital_social;
+
+  return {
+    cnpj: raw.cnpj || '',
+    razao_social: raw.razao_social || '',
+    nome_fantasia: raw.nome_fantasia || '',
+    descricao_situacao_cadastral: raw.situacao_cadastral || '',
+    porte: raw.porte_empresa || '',
+    cnae_fiscal: raw.cnae_principal || mainCnaeObj?.codigo || '',
+    cnae_fiscal_descricao: mainCnaeObj?.descricao || '',
+    capital_social: Number.isFinite(rawCap) ? rawCap : raw.capital_social || 0,
+    data_inicio_atividade: raw.data_inicio_atividade || '',
+    descricao_tipo_de_logradouro: raw.tipo_logradouro || '',
+    logradouro: raw.logradouro || '',
+    numero: raw.numero || '',
+    complemento: raw.complemento || '',
+    bairro: raw.bairro || '',
+    municipio: raw.municipio || '',
+    uf: raw.uf || '',
+    cep: raw.cep || '',
+    ddd_telefone_1: dddTel,
+    email: raw.email || '',
+    qsa: Array.isArray(raw.QSA)
+      ? raw.QSA.map((s: any) => ({
+          nome_socio: s.nome_socio || '',
+          qualificacao_socio: s.qualificacao_socio || '',
+          data_entrada_sociedade: s.data_entrada_sociedade || '',
+          faixa_etaria: s.faixa_etaria || ''
+        }))
+      : [],
+    _provider: 'opencnpj'
+  };
+}
+
+export function normalizeCnpjWsToStandard(raw: any): any {
+  if (!raw || typeof raw !== 'object') return raw;
+  const est = raw.estabelecimento || {};
+  const dddTel = est.ddd1 && est.telefone1 ? `${est.ddd1}${est.telefone1}` : '';
+  const rawCap = typeof raw.capital_social === 'string' ? Number(raw.capital_social) : raw.capital_social;
+
+  return {
+    cnpj: est.cnpj || raw.cnpj_raiz || '',
+    razao_social: raw.razao_social || '',
+    nome_fantasia: est.nome_fantasia || '',
+    descricao_situacao_cadastral: est.situacao_cadastral || '',
+    porte: raw.porte?.descricao || '',
+    cnae_fiscal: est.atividade_principal?.id || '',
+    cnae_fiscal_descricao: est.atividade_principal?.descricao || '',
+    capital_social: Number.isFinite(rawCap) ? rawCap : raw.capital_social || 0,
+    data_inicio_atividade: est.data_inicio_atividade || '',
+    descricao_tipo_de_logradouro: est.tipo_logradouro || '',
+    logradouro: est.logradouro || '',
+    numero: est.numero || '',
+    complemento: est.complemento || '',
+    bairro: est.bairro || '',
+    municipio: est.cidade?.nome || '',
+    uf: est.estado?.sigla || '',
+    cep: est.cep || '',
+    ddd_telefone_1: dddTel,
+    email: est.email || '',
+    qsa: Array.isArray(raw.socios)
+      ? raw.socios.map((s: any) => ({
+          nome_socio: s.nome || '',
+          qualificacao_socio: s.qualificacao_socio?.descricao?.trim() || 'Sócio',
+          data_entrada_sociedade: s.data_entrada || '',
+          faixa_etaria: s.faixa_etaria || ''
+        }))
+      : [],
+    _provider: 'cnpjws'
+  };
+}
+
+export function fetchReceitaWsJsonp(cleanCnpj: string, timeoutMs = 10000): Promise<any> {
+  return new Promise((resolve, reject) => {
+    if (!/^\d{14}$/.test(cleanCnpj)) {
+      reject(new Error('CNPJ inválido.'));
+      return;
+    }
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      reject(new Error('JSONP disponível apenas no navegador.'));
+      return;
+    }
+
+    const cbName = `__receitaws_cb_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const script = document.createElement('script');
+    let settled = false;
+
+    const cleanup = () => {
+      try {
+        delete (window as any)[cbName];
+      } catch {
+        (window as any)[cbName] = undefined;
+      }
+      if (script.parentNode) {
+        script.parentNode.removeChild(script);
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Tempo limite excedido ao consultar ReceitaWS.'));
+    }, timeoutMs);
+
+    (window as any)[cbName] = (payload: any) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      cleanup();
+      if (!payload || payload.status === 'ERROR') {
+        reject(new Error(payload?.message || 'ReceitaWS retornou erro na consulta.'));
+        return;
+      }
+      resolve(payload);
+    };
+
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      cleanup();
+      reject(new Error('Falha ao carregar ReceitaWS via JSONP.'));
+    };
+
+    script.src = `https://receitaws.com.br/v1/cnpj/${cleanCnpj}?callback=${cbName}`;
+    document.head.appendChild(script);
+  });
+}
+
+/**
+ * Fetches CNPJ directly from CORS-safe Brazilian public APIs without triggering
+ * Cloudflare/CORS failures from BrasilAPI on static origins (e.g. github.io).
+ */
+export async function fetchCnpjDirectFallback(cleanCnpj: string): Promise<{ source: string; data: any }> {
+  try {
+    const res = await fetch(`https://api.opencnpj.org/${cleanCnpj}`);
+    if (res.ok) {
+      const raw = await res.json();
+      if (raw && raw.razao_social) {
+        return { source: 'opencnpj_direct', data: normalizeOpenCnpjToStandard(raw) };
+      }
+    }
+  } catch {
+    // Continue to next mirror
+  }
+
+  try {
+    const res = await fetch(`https://publica.cnpj.ws/cnpj/${cleanCnpj}`);
+    if (res.ok) {
+      const raw = await res.json();
+      if (raw && raw.razao_social) {
+        return { source: 'cnpjws_direct', data: normalizeCnpjWsToStandard(raw) };
+      }
+    }
+  } catch {
+    // Continue to MinhaReceita
+  }
+
+  const mrRes = await fetch(`https://minhareceita.org/${cleanCnpj}`);
+  if (mrRes.ok) {
+    const data = await mrRes.json();
+    return { source: 'minhareceita_direct', data };
+  }
+
+  throw new Error('Não foi possível obter dados do CNPJ nas fontes públicas.');
+}
+
 export async function fetchCnpjData(cnpjRaw: string): Promise<any> {
   const clean = cleanDigits(cnpjRaw);
   if (clean.length !== 14) throw new Error('CNPJ deve conter 14 dígitos.');
 
-  // Try 1: Express ReceitaWS proxy
-  try {
-    const res = await fetch(`/api/receitaws/${clean}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.status !== 'ERROR') return { source: 'receitaws', data };
-    }
-  } catch (e) {
-    // Continue to next fallback
+  // Try Express proxy routes only when backend is available
+  const rwProxy = await tryProxyFetch(`/api/receitaws/${clean}`);
+  if (rwProxy?.ok) {
+    const data = await rwProxy.json();
+    if (data && data.status !== 'ERROR') return { source: 'receitaws', data };
   }
 
-  // Try 2: Express BrasilAPI proxy
-  try {
-    const res = await fetch(`/api/brasilapi/cnpj/${clean}`);
-    if (res.ok) {
-      const data = await res.json();
-      return { source: 'brasilapi', data };
-    }
-  } catch (e) {
-    // Continue to next fallback
+  const baProxy = await tryProxyFetch(`/api/brasilapi/cnpj/${clean}`);
+  if (baProxy?.ok) {
+    const data = await baProxy.json();
+    return { source: 'brasilapi', data };
   }
 
-  // Try 3: Express MinhaReceita proxy
-  try {
-    const res = await fetch(`/api/minhareceita/${clean}`);
-    if (res.ok) {
-      const data = await res.json();
-      return { source: 'minhareceita', data };
-    }
-  } catch (e) {
-    // Continue to direct public API fallback (e.g. when hosted on GitHub Pages)
+  const mrProxy = await tryProxyFetch(`/api/minhareceita/${clean}`);
+  if (mrProxy?.ok) {
+    const data = await mrProxy.json();
+    return { source: 'minhareceita', data };
   }
 
-  // Try 4: Direct BrasilAPI (client-side fallback)
-  try {
-    const res = await fetch(`https://brasilapi.com.br/api/cnpj/v1/${clean}`);
-    if (res.ok) {
-      const data = await res.json();
-      return { source: 'brasilapi_direct', data };
-    }
-  } catch (e) {
-    // Continue
-  }
-
-  // Try 5: Direct MinhaReceita (client-side fallback)
-  const res = await fetch(`https://minhareceita.org/${clean}`);
-  if (!res.ok) throw new Error('Não foi possível obter dados do CNPJ nas fontes públicas.');
-  const data = await res.json();
-  return { source: 'minhareceita_direct', data };
+  // Client-side CORS-safe direct fallbacks (no 404 or brasilapi CORS block)
+  return fetchCnpjDirectFallback(clean);
 }
 
 export async function fetchCepData(cepRaw: string): Promise<any> {
   const clean = cleanDigits(cepRaw);
   if (clean.length !== 8) throw new Error('CEP deve conter 8 dígitos.');
 
-  // Try 1: Express ViaCEP proxy
-  try {
-    const res = await fetch(`/api/viacep/${clean}`);
-    if (res.ok) {
-      const data = await res.json();
-      if (!data.erro) return { source: 'viacep', data };
-    }
-  } catch (e) {
-    // Continue
+  const vcProxy = await tryProxyFetch(`/api/viacep/${clean}`);
+  if (vcProxy?.ok) {
+    const data = await vcProxy.json();
+    if (!data.erro) return { source: 'viacep', data };
   }
 
-  // Try 2: Express BrasilAPI CEP proxy
-  try {
-    const res = await fetch(`/api/brasilapi/cep/${clean}`);
-    if (res.ok) {
-      const data = await res.json();
-      return { source: 'brasilapi', data };
-    }
-  } catch (e) {
-    // Continue
+  const baProxy = await tryProxyFetch(`/api/brasilapi/cep/${clean}`);
+  if (baProxy?.ok) {
+    const data = await baProxy.json();
+    return { source: 'brasilapi', data };
   }
 
-  // Try 3: Direct ViaCEP (client-side)
+  // Direct ViaCEP (CORS-enabled)
   try {
     const res = await fetch(`https://viacep.com.br/ws/${clean}/json/`);
     if (res.ok) {
       const data = await res.json();
       if (!data.erro) return { source: 'viacep_direct', data };
     }
-  } catch (e) {
+  } catch {
     // Continue
   }
 
-  // Try 4: Direct BrasilAPI CEP
+  // Direct BrasilAPI CEP
   const res = await fetch(`https://brasilapi.com.br/api/cep/v2/${clean}`);
   if (!res.ok) throw new Error('CEP não encontrado nas bases públicas.');
   const data = await res.json();
@@ -123,21 +297,17 @@ export async function requestOsintInvestigation(payload: {
   telefone?: string;
   localMatches?: DataRow[];
 }): Promise<OsintDossier> {
-  try {
-    const res = await fetch('/api/osint/investigate-socio', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
+  const res = await tryProxyFetch('/api/osint/investigate-socio', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
 
-    if (res.ok) {
-      const json = await res.json();
-      const data = json && typeof json === 'object' && 'data' in json ? json.data : json;
-      data.dataConsulta = new Date().toLocaleString('pt-BR');
-      return data;
-    }
-  } catch (e) {
-    console.warn('API /api/osint/investigate-socio unavailable, using direct client-side OSINT builder');
+  if (res?.ok) {
+    const json = await res.json();
+    const data = json && typeof json === 'object' && 'data' in json ? json.data : json;
+    data.dataConsulta = new Date().toLocaleString('pt-BR');
+    return data;
   }
 
   // Client-side fallback if server endpoint is unavailable (e.g. static GitHub Pages)
@@ -196,19 +366,15 @@ export async function requestOrderInterpretation(
   textoPedido: string,
   estoque: DataRow[]
 ): Promise<InterpretedOrderItem[]> {
-  try {
-    const res = await fetch('/api/interpret-order', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ textoPedido, estoque })
-    });
+  const res = await tryProxyFetch('/api/interpret-order', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ textoPedido, estoque })
+  });
 
-    if (res.ok) {
-      const data = await res.json();
-      return data;
-    }
-  } catch (e) {
-    console.warn('API /api/interpret-order unavailable, using direct client-side fallback');
+  if (res?.ok) {
+    const data = await res.json();
+    return data;
   }
 
   // Client-side parser fallback
