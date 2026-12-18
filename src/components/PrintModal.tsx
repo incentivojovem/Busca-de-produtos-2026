@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { ClipboardCheck } from 'lucide-react';
 import { ClientPrintFields } from '../types';
 import { qrUrl, triggerPrintCard } from '../utils/searchEngine';
 
@@ -7,13 +8,17 @@ interface PrintModalProps {
   onClose: () => void;
   onToast: (msg: string) => void;
   onPrintComplete?: () => void;
+  canRegisterOrder?: boolean;
+  onPrintAndRegister?: (client: ClientPrintFields) => void;
 }
 
 export const PrintModal: React.FC<PrintModalProps> = ({
   currentPrint,
   onClose,
   onToast,
-  onPrintComplete
+  onPrintComplete,
+  canRegisterOrder = false,
+  onPrintAndRegister
 }) => {
   const [printing, setPrinting] = useState(false);
 
@@ -139,18 +144,31 @@ export const PrintModal: React.FC<PrintModalProps> = ({
         </div>
 
         <div className="modal-foot">
-          <button id="cancelPrint" className="cancel" onClick={handleClose} type="button">
+          <button id="cancelPrint" className="cancel whitespace-nowrap shrink-0" onClick={handleClose} type="button">
             Voltar
           </button>
           <button
             id="printBtn"
-            className="primary print-main"
+            className="primary print-main whitespace-nowrap shrink-0"
             onClick={handlePrint}
             disabled={printing}
             type="button"
           >
-            {printing ? 'Preparando impressão...' : '🖨 Imprimir Ficha'}
+            {printing ? 'Preparando...' : '🖨 Imprimir Ficha'}
           </button>
+          {canRegisterOrder && onPrintAndRegister && (
+            <button
+              id="printAndRegisterBtn"
+              type="button"
+              onClick={() => onPrintAndRegister(currentPrint)}
+              disabled={printing}
+              title="Confirmar registro na planilha de Controle de Pedidos e imprimir a ficha"
+              className="h-9 px-3 sm:px-3.5 rounded-[10px] bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] sm:text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-sm transition cursor-pointer"
+            >
+              <ClipboardCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>Imprimir e Registrar</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -17,12 +17,18 @@ interface RegisterOrderModalProps {
   target: RegisterClientTarget | null;
   onClose: () => void;
   onSuccess: (assignedPedido: number, clienteText: string) => void;
+  title?: string;
+  confirmLabel?: string;
+  submittingLabel?: string;
 }
 
 export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
   target,
   onClose,
-  onSuccess
+  onSuccess,
+  title = 'Registrar no Controle de Pedidos',
+  confirmLabel = 'Confirmar Registro',
+  submittingLabel = 'Registrando...'
 }) => {
   const [loadingList, setLoadingList] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -144,7 +150,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-[60] bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4"
       onMouseDown={e => {
         if (e.target === e.currentTarget && !submitting) onClose();
       }}
@@ -157,7 +163,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
             </div>
             <div className="min-w-0">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white leading-tight truncate">
-                Registrar no Controle de Pedidos
+                {title}
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {currentData?.dateLabel ? `Planilha de ${currentData.dateLabel}` : 'Planilha de hoje'}
@@ -325,12 +331,12 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
               {submitting ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Registrando...</span>
+                  <span>{submittingLabel}</span>
                 </>
               ) : (
                 <>
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  <span>Confirmar Registro</span>
+                  <span>{confirmLabel}</span>
                 </>
               )}
             </button>

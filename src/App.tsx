@@ -24,7 +24,8 @@ import {
   buildUserFolderId,
   isOsintOnlyProfile,
   sampleProducts,
-  sampleClients
+  sampleClients,
+  triggerPrintCard
 } from './utils/searchEngine';
 import { auth, db } from './firebase';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
@@ -144,6 +145,7 @@ export default function App() {
   // Modals & Overlays
   const [currentPrint, setCurrentPrint] = useState<ClientPrintFields | null>(null);
   const [registerTarget, setRegisterTarget] = useState<RegisterClientTarget | null>(null);
+  const [pendingHybridPrint, setPendingHybridPrint] = useState<ClientPrintFields | null>(null);
   const [showRecordModal, setShowRecordModal] = useState(false);
   const [showSupportModal, setShowSupportModal] = useState(false);
   const [supportModalTab, setSupportModalTab] = useState<SupportModalTab>('compose');
@@ -1577,9 +1579,20 @@ export default function App() {
         <PrintModal
           key={currentPrint ? `${currentPrint.code || currentPrint.razao || 'print'}_${currentPrint.date || ''}` : 'no-print'}
           currentPrint={currentPrint}
-          onClose={() => setCurrentPrint(null)}
+          onClose={() => {
+            setCurrentPrint(null);
+            setPendingHybridPrint(null);
+          }}
           onToast={showToast}
           onPrintComplete={handlePrintSuccess}
+          canRegisterOrder={Boolean(currentUser?.isAdmin)}
+          onPrintAndRegister={client => {
+            setPendingHybridPrint(client);
+            setRegisterTarget({
+              code: client.code || '',
+              name: client.razao || 'NÃO INFORMADO'
+            });
+          }}
         />
       )}
 
@@ -1587,10 +1600,33 @@ export default function App() {
       {!isOsintOnly && currentUser?.isAdmin && (
         <RegisterOrderModal
           target={registerTarget}
-          onClose={() => setRegisterTarget(null)}
-          onSuccess={(assignedPedido, clienteText) => {
+          title={pendingHybridPrint ? 'Confirmar Registro e Impressão' : undefined}
+          confirmLabel={pendingHybridPrint ? 'Confirmar e Imprimir' : undefined}
+          submittingLabel={pendingHybridPrint ? 'Registrando...' : undefined}
+          onClose={() => {
             setRegisterTarget(null);
-            showToast(`Pedido Nº ${assignedPedido} registrado: ${clienteText}`);
+            setPendingHybridPrint(null);
+          }}
+          onSuccess={async (assignedPedido, clienteText) => {
+            const cardToPrint = pendingHybridPrint;
+            setRegisterTarget(null);
+            setPendingHybridPrint(null);
+
+            if (cardToPrint) {
+              showToast(`Pedido Nº ${assignedPedido} registrado: ${clienteText}. Abrindo impressão...`);
+              try {
+                const ok = await triggerPrintCard(cardToPrint, () => {
+                  handlePrintSuccess();
+                });
+                if (!ok) {
+                  showToast(`Pedido Nº ${assignedPedido} registrado, mas falhou ao abrir impressão.`);
+                }
+              } catch {
+                showToast(`Pedido Nº ${assignedPedido} registrado, mas falhou ao abrir impressão.`);
+              }
+            } else {
+              showToast(`Pedido Nº ${assignedPedido} registrado: ${clienteText}`);
+            }
           }}
         />
       )}
