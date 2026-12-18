@@ -136,7 +136,9 @@ export function isOsintOnlyProfile(
     data.tipoUso,
     data.role,
     data.accessMode,
-    data.grupo
+    data.grupo,
+    data.setor,
+    data.empresa
   ];
   for (const field of fieldsToCheck) {
     const cleaned = normalize(field).replace(/[^a-z0-9]/g, '');

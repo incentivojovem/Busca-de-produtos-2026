@@ -179,6 +179,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setPassword('');
     setConfirmOsintPassword('');
     setShowPassword(false);
+    setSignupCompany('osint');
     setAuthMode('signupOsint');
   };
 
@@ -230,7 +231,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     try {
       if (isAnySignup) {
         const nome = signupName.trim();
-        const empresa = signupCompany.trim();
+        const empresa = isOsintSignup ? 'osint' : signupCompany.trim();
         if (!nome || !empresa) {
           throw { code: 'validation', message: 'Informe seu nome e empresa ou setor.' };
         }
@@ -685,6 +686,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 aria-selected={authMode === 'login'}
                 id="tabLogin"
                 onClick={() => {
+                  if (authMode === 'signupOsint' || signupCompany.trim().toLowerCase() === 'osint') {
+                    setSignupCompany('');
+                  }
                   setAuthMode('login');
                   setCreatedOsintAccount(null);
                   setShowPassword(false);
@@ -712,6 +716,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 aria-selected={authMode === 'signup'}
                 id="tabSignup"
                 onClick={() => {
+                  if (authMode === 'signupOsint' || signupCompany.trim().toLowerCase() === 'osint') {
+                    setSignupCompany('');
+                  }
                   setAuthMode('signup');
                   setCreatedOsintAccount(null);
                   setShowPassword(false);
@@ -843,16 +850,39 @@ export const LoginView: React.FC<LoginViewProps> = ({
                           className={inputClass}
                         />
                       </div>
-                      <div className={fieldWrapperClass}>
+                      <div
+                        className={`${fieldWrapperClass} ${
+                          authMode === 'signupOsint'
+                            ? 'bg-slate-100/90 dark:bg-slate-800/90 cursor-not-allowed'
+                            : ''
+                        }`}
+                      >
                         <Building2 className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
                         <input
                           id="signupCompany"
                           type="text"
                           placeholder={authMode === 'signupOsint' ? 'Setor' : 'Empresa'}
-                          value={signupCompany}
-                          onChange={e => setSignupCompany(e.target.value)}
-                          className={inputClass}
+                          value={authMode === 'signupOsint' ? 'osint' : signupCompany}
+                          readOnly={authMode === 'signupOsint'}
+                          aria-readonly={authMode === 'signupOsint'}
+                          title={authMode === 'signupOsint' ? 'Setor fixo para cadastro OSINT' : undefined}
+                          onChange={e => {
+                            if (authMode !== 'signupOsint') {
+                              setSignupCompany(e.target.value);
+                            }
+                          }}
+                          className={
+                            authMode === 'signupOsint'
+                              ? 'w-full h-full bg-transparent text-[13px] font-medium text-slate-600 dark:text-slate-300 outline-none pl-9 pr-8 cursor-not-allowed select-none'
+                              : inputClass
+                          }
                         />
+                        {authMode === 'signupOsint' && (
+                          <Lock
+                            aria-hidden="true"
+                            className="w-3.5 h-3.5 absolute right-3 text-slate-400 dark:text-slate-500 pointer-events-none"
+                          />
+                        )}
                       </div>
                     </div>
                   )}
