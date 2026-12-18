@@ -1,6 +1,12 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { getFirestore, initializeFirestore, Firestore } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  Firestore
+} from 'firebase/firestore';
 
 export const firebaseConfig = {
   projectId: 'productsearch231',
@@ -17,10 +23,19 @@ export const auth = getAuth(app);
 function initDb(): Firestore {
   try {
     return initializeFirestore(app, {
-      experimentalAutoDetectLongPolling: true
+      experimentalAutoDetectLongPolling: true,
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager()
+      })
     });
   } catch {
-    return getFirestore(app);
+    try {
+      return initializeFirestore(app, {
+        experimentalAutoDetectLongPolling: true
+      });
+    } catch {
+      return getFirestore(app);
+    }
   }
 }
 

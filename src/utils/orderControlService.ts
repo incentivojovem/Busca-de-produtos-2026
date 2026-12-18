@@ -12,6 +12,7 @@ import {
 import { auth, db } from '../firebase';
 import { tryProxyFetch } from './apiClient';
 import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
+import { CACHE_TTL, memGet, memSet, memDelete, withInFlight } from './smartCache';
 
 const CURRENT_DOC_COLLECTION = 'orderControlDaily';
 const CURRENT_DOC_ID = 'current';
@@ -20,6 +21,9 @@ const HISTORY_COLLECTION = 'orderControlHistory';
 const LOCAL_CACHE_KEY = 'sf_order_control_current_v1';
 const LOCAL_HISTORY_KEY = 'sf_order_control_history_v1';
 const LOCAL_SEPARATORS_KEY = 'sf_order_control_separators_v1';
+const MEM_ORDER_CURRENT_KEY = 'order_control_current_v1';
+const MEM_ORDER_HISTORY_KEY = 'order_control_history_v1';
+const MEM_ORDER_SEPARATORS_KEY = 'order_control_separators_v1';
 
 export function getSaoPauloDateKey(date = new Date()): string {
   try {
@@ -243,46 +247,68 @@ async function syncRolloverToFirestoreIfAdmin(
 
 export async function fetchCurrentOrderControl(options?: {
   isAdmin?: boolean;
+  forceRefresh?: boolean;
 }): Promise<{ data: DailyOrderControlData; rolledOverFrom: string | null; separators?: string[] }> {
   const todayKey = getSaoPauloDateKey();
-  let rolledOverFrom: string | null = null;
+  const forceRefresh = Boolean(options?.forceRefresh);
 
-  // 1. Primary: Server API (handles atomic 00h rollover even without login)
-  try {
-    const res = await tryProxyFetch('/api/order-control', {
-      method: 'GET',
-      cache: 'no-store'
-    });
-    if (res?.ok) {
-      const json = await res.json();
-      if (json?.success && json?.data) {
-        const normalized: DailyOrderControlData = {
-          dateKey: String(json.data.dateKey || todayKey),
-          dateLabel: String(json.data.dateLabel || formatPtBrDateFromKey(todayKey)),
-          notaAnterior: String(json.data.notaAnterior ?? ''),
-          rows: normalizeDailyOrderRows(json.data.rows),
-          updatedAt: String(json.data.updatedAt || new Date().toISOString()),
-          ...(json.data.updatedBy ? { updatedBy: String(json.data.updatedBy) } : {})
-        };
-        rolledOverFrom = json.rolledOverFrom || null;
-        saveLocalCurrent(normalized);
-
-        let separators: string[] | undefined;
-        if (Array.isArray(json.separators)) {
-          separators = sanitizeSeparatorsList(json.separators);
-          saveLocalSeparators(separators);
-        }
-
-        // Keep Firestore mirror synced on rollover when ADM opens/logs in
-        const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
-        if (!rolledOverFrom && fsRolled) rolledOverFrom = fsRolled;
-
-        return { data: normalized, rolledOverFrom, separators };
-      }
+  if (!forceRefresh) {
+    const cached = memGet<{
+      data: DailyOrderControlData;
+      rolledOverFrom: string | null;
+      separators?: string[];
+    }>(MEM_ORDER_CURRENT_KEY);
+    if (cached && cached.data?.dateKey === todayKey) {
+      return cached;
     }
-  } catch {
-    // Fall through to Firestore / localStorage fallback
   }
+
+  return withInFlight(
+    `${MEM_ORDER_CURRENT_KEY}_${options?.isAdmin ? 'adm' : 'pub'}_${forceRefresh ? 'force' : 'smart'}`,
+    async () => {
+      let rolledOverFrom: string | null = null;
+
+      // 1. Primary: Server API (handles atomic 00h rollover even without login)
+      try {
+        const res = await tryProxyFetch('/api/order-control', {
+          method: 'GET',
+          cache: 'no-store'
+        });
+        if (res?.ok) {
+          const json = await res.json();
+          if (json?.success && json?.data) {
+            const normalized: DailyOrderControlData = {
+              dateKey: String(json.data.dateKey || todayKey),
+              dateLabel: String(json.data.dateLabel || formatPtBrDateFromKey(todayKey)),
+              notaAnterior: String(json.data.notaAnterior ?? ''),
+              rows: normalizeDailyOrderRows(json.data.rows),
+              updatedAt: String(json.data.updatedAt || new Date().toISOString()),
+              ...(json.data.updatedBy ? { updatedBy: String(json.data.updatedBy) } : {})
+            };
+            rolledOverFrom = json.rolledOverFrom || null;
+            saveLocalCurrent(normalized);
+
+            let separators: string[] | undefined;
+            if (Array.isArray(json.separators)) {
+              separators = sanitizeSeparatorsList(json.separators);
+              saveLocalSeparators(separators);
+              memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+            }
+
+            // Keep Firestore mirror synced on rollover when ADM opens/logs in (only when day actually rolled over or forced)
+            if (rolledOverFrom) {
+              const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
+              if (!rolledOverFrom && fsRolled) rolledOverFrom = fsRolled;
+            }
+
+            const result = { data: normalized, rolledOverFrom, separators };
+            memSet(MEM_ORDER_CURRENT_KEY, result, CACHE_TTL.ORDER_CONTROL_MS);
+            return result;
+          }
+        }
+      } catch {
+        // Fall through to Firestore / localStorage fallback
+      }
 
   // 2. Fallback: Firestore (if static deployment without Express backend)
   try {
@@ -339,6 +365,8 @@ export async function fetchCurrentOrderControl(options?: {
   const fresh = createBlankDailyOrderData(todayKey);
   saveLocalCurrent(fresh);
   return { data: fresh, rolledOverFrom: null };
+    }
+  );
 }
 
 export async function saveCurrentOrderControl(payload: {
@@ -425,6 +453,15 @@ export async function saveCurrentOrderControl(payload: {
   }
 
   saveLocalCurrent(effectiveData);
+  memSet(
+    MEM_ORDER_CURRENT_KEY,
+    {
+      data: effectiveData,
+      rolledOverFrom: null,
+      separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+    },
+    CACHE_TTL.ORDER_CONTROL_MS
+  );
   return { data: effectiveData };
 }
 
@@ -461,6 +498,8 @@ export async function archiveAndClearCurrentOrderControl(): Promise<{
         };
         saveLocalCurrent(serverResult.data);
         saveLocalHistory(serverResult.history);
+        memDelete(MEM_ORDER_CURRENT_KEY);
+        memSet(MEM_ORDER_HISTORY_KEY, serverResult.history, CACHE_TTL.ORDER_HISTORY_MS);
       }
     }
   } catch (err: any) {
@@ -531,70 +570,85 @@ export async function archiveAndClearCurrentOrderControl(): Promise<{
 
   const blank = createBlankDailyOrderData(getSaoPauloDateKey());
   saveLocalCurrent(blank);
-  const mergedHistory = await fetchOrderControlHistory().catch(() => nextLocalHistory);
+  memDelete(MEM_ORDER_CURRENT_KEY);
+  memDelete(MEM_ORDER_HISTORY_KEY);
+  const mergedHistory = await fetchOrderControlHistory({ forceRefresh: true }).catch(() => nextLocalHistory);
   return { data: blank, history: mergedHistory };
 }
 
-export async function fetchOrderControlHistory(): Promise<DailyOrderHistoryRecord[]> {
+export async function fetchOrderControlHistory(options?: {
+  forceRefresh?: boolean;
+}): Promise<DailyOrderHistoryRecord[]> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  if (!forceRefresh) {
+    const cached = memGet<DailyOrderHistoryRecord[]>(MEM_ORDER_HISTORY_KEY);
+    if (cached) return cached;
+  }
+
   const token = await getIdTokenOrNull();
   if (!token) {
     throw new Error('Sessão administrativa necessária para consultar o histórico.');
   }
 
-  const merged = new Map<string, DailyOrderHistoryRecord>();
+  return withInFlight(MEM_ORDER_HISTORY_KEY, async () => {
+    const merged = new Map<string, DailyOrderHistoryRecord>();
 
-  try {
-    const res = await tryProxyFetch('/api/order-control/history', {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`
-      },
-      cache: 'no-store'
-    });
-    if (res?.ok) {
-      const json = await res.json();
-      if (Array.isArray(json?.history)) {
-        json.history.forEach((item: DailyOrderHistoryRecord) => {
-          merged.set(item.id, {
-            ...item,
-            rows: normalizeDailyOrderRows(item.rows)
+    try {
+      const res = await tryProxyFetch('/api/order-control/history', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`
+        },
+        cache: 'no-store'
+      });
+      if (res?.ok) {
+        const json = await res.json();
+        if (Array.isArray(json?.history)) {
+          json.history.forEach((item: DailyOrderHistoryRecord) => {
+            merged.set(item.id, {
+              ...item,
+              rows: normalizeDailyOrderRows(item.rows)
+            });
           });
+        }
+      }
+    } catch {
+      // ignore if static host
+    }
+
+    // Merge Firestore history only if API returned empty (cuts redundant Firestore reads)
+    if (merged.size === 0 || forceRefresh) {
+      try {
+        const snap = await getDocs(
+          query(collection(db, HISTORY_COLLECTION), orderBy('archivedAt', 'desc'), limit(90))
+        );
+        snap.docs.forEach(d => {
+          const item = d.data() as DailyOrderHistoryRecord;
+          const id = item.id || d.id;
+          if (!merged.has(id)) {
+            merged.set(id, {
+              ...item,
+              id,
+              rows: normalizeDailyOrderRows(item.rows)
+            });
+          }
         });
+      } catch {
+        // non-blocking if rules aren't deployed yet
       }
     }
-  } catch {
-    // ignore if static host
-  }
 
-  // Merge Firestore history if accessible
-  try {
-    const snap = await getDocs(
-      query(collection(db, HISTORY_COLLECTION), orderBy('archivedAt', 'desc'), limit(90))
+    if (merged.size === 0) {
+      readLocalHistory().forEach(item => merged.set(item.id, item));
+    }
+
+    const list = Array.from(merged.values()).sort((a, b) =>
+      String(b.archivedAt || b.dateKey).localeCompare(String(a.archivedAt || a.dateKey))
     );
-    snap.docs.forEach(d => {
-      const item = d.data() as DailyOrderHistoryRecord;
-      const id = item.id || d.id;
-      if (!merged.has(id)) {
-        merged.set(id, {
-          ...item,
-          id,
-          rows: normalizeDailyOrderRows(item.rows)
-        });
-      }
-    });
-  } catch {
-    // non-blocking if rules aren't deployed yet
-  }
-
-  if (merged.size === 0) {
-    readLocalHistory().forEach(item => merged.set(item.id, item));
-  }
-
-  const list = Array.from(merged.values()).sort((a, b) =>
-    String(b.archivedAt || b.dateKey).localeCompare(String(a.archivedAt || a.dateKey))
-  );
-  saveLocalHistory(list);
-  return list;
+    saveLocalHistory(list);
+    memSet(MEM_ORDER_HISTORY_KEY, list, CACHE_TTL.ORDER_HISTORY_MS);
+    return list;
+  });
 }
 
 export async function deleteOrderControlHistoryItem(id: string): Promise<void> {
@@ -621,6 +675,7 @@ export async function deleteOrderControlHistoryItem(id: string): Promise<void> {
   }
 
   saveLocalHistory(readLocalHistory().filter(item => item.id !== id));
+  memDelete(MEM_ORDER_HISTORY_KEY);
 }
 
 export async function registerClientInOrderControl(payload: {
@@ -683,6 +738,15 @@ export async function registerClientInOrderControl(payload: {
           // non-blocking Firestore mirror
         }
         saveLocalCurrent(normalizedData);
+        memSet(
+          MEM_ORDER_CURRENT_KEY,
+          {
+            data: normalizedData,
+            rolledOverFrom: null,
+            separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+          },
+          CACHE_TTL.ORDER_CONTROL_MS
+        );
 
         return {
           data: normalizedData,
@@ -738,42 +802,55 @@ export async function registerClientInOrderControl(payload: {
   };
 }
 
-export async function fetchSavedSeparators(): Promise<string[]> {
-  // 1. Server API
-  try {
-    const res = await tryProxyFetch('/api/order-control/separators', {
-      method: 'GET',
-      cache: 'no-store'
-    });
-    if (res?.ok) {
-      const json = await res.json();
-      if (Array.isArray(json?.separators)) {
-        const clean = sanitizeSeparatorsList(json.separators);
-        saveLocalSeparators(clean);
-        if (clean.length > 0) return clean;
-      }
-    }
-  } catch {
-    // fallback to Firestore / local cache
+export async function fetchSavedSeparators(options?: {
+  forceRefresh?: boolean;
+}): Promise<string[]> {
+  if (!options?.forceRefresh) {
+    const cached = memGet<string[]>(MEM_ORDER_SEPARATORS_KEY);
+    if (cached) return cached;
   }
 
-  // 2. Firestore mirror (orderControlDaily/separators)
-  try {
-    const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID));
-    if (snap.exists()) {
-      const raw = snap.data() as { names?: unknown };
-      const clean = sanitizeSeparatorsList(raw?.names);
-      if (clean.length > 0) {
-        saveLocalSeparators(clean);
-        return clean;
+  return withInFlight(MEM_ORDER_SEPARATORS_KEY, async () => {
+    // 1. Server API
+    try {
+      const res = await tryProxyFetch('/api/order-control/separators', {
+        method: 'GET',
+        cache: 'no-store'
+      });
+      if (res?.ok) {
+        const json = await res.json();
+        if (Array.isArray(json?.separators)) {
+          const clean = sanitizeSeparatorsList(json.separators);
+          saveLocalSeparators(clean);
+          memSet(MEM_ORDER_SEPARATORS_KEY, clean, CACHE_TTL.ORDER_SEPARATORS_MS);
+          if (clean.length > 0) return clean;
+        }
       }
+    } catch {
+      // fallback to Firestore / local cache
     }
-  } catch {
-    // non-blocking fallback
-  }
 
-  // 3. Local cache fallback
-  return readLocalSeparators();
+    // 2. Firestore mirror (orderControlDaily/separators)
+    try {
+      const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID));
+      if (snap.exists()) {
+        const raw = snap.data() as { names?: unknown };
+        const clean = sanitizeSeparatorsList(raw?.names);
+        if (clean.length > 0) {
+          saveLocalSeparators(clean);
+          memSet(MEM_ORDER_SEPARATORS_KEY, clean, CACHE_TTL.ORDER_SEPARATORS_MS);
+          return clean;
+        }
+      }
+    } catch {
+      // non-blocking fallback
+    }
+
+    // 3. Local cache fallback
+    const local = readLocalSeparators();
+    memSet(MEM_ORDER_SEPARATORS_KEY, local, CACHE_TTL.ORDER_SEPARATORS_MS);
+    return local;
+  });
 }
 
 export async function addSavedSeparator(name: string): Promise<{ separators: string[]; added: string }> {
@@ -815,6 +892,8 @@ export async function addSavedSeparator(name: string): Promise<{ separators: str
 
   const nextList = serverList ?? sanitizeSeparatorsList([...readLocalSeparators(), cleanName]);
   saveLocalSeparators(nextList);
+  memSet(MEM_ORDER_SEPARATORS_KEY, nextList, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memDelete(MEM_ORDER_CURRENT_KEY);
 
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
@@ -870,6 +949,8 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
   const nextList =
     serverList ?? readLocalSeparators().filter(s => normalizeSeparatorName(s) !== cleanName);
   saveLocalSeparators(nextList);
+  memSet(MEM_ORDER_SEPARATORS_KEY, nextList, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memDelete(MEM_ORDER_CURRENT_KEY);
 
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {

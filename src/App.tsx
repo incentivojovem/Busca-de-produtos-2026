@@ -59,6 +59,21 @@ import { ControlePedidosView } from './components/ControlePedidosView';
 import { SupportModal, SupportModalTab, parseSupportDoc } from './components/SupportModal';
 import { RegisterOrderModal, RegisterClientTarget } from './components/RegisterOrderModal';
 import { fetchCurrentOrderControl } from './utils/orderControlService';
+import {
+  withInFlight,
+  readCatalogCache,
+  writeCatalogCache,
+  isCatalogMetaCheckFresh,
+  touchCatalogMetaCheck,
+  buildMetadataSignature,
+  upsertCatalogCacheRow,
+  removeCatalogCacheRow,
+  readCachedUserSession,
+  writeCachedUserSession,
+  readKnownUserDocId,
+  clearCachedUserSession,
+  clearSupportInboxCache
+} from './utils/smartCache';
 
 function checkControlePedidosRoute(): boolean {
   if (typeof window === 'undefined') return false;
@@ -313,76 +328,161 @@ export default function App() {
     };
   }, [products, clients, prodHeaders, clientHeaders]);
 
-  // Load data function
-  const loadData = useCallback(async () => {
-    setStatusMessage('Carregando dados autorizados...');
-    try {
-      const targetGroup = 'default';
-      const [pm, cm, pSnap, cSnap] = await withTimeout(
-        Promise.all([
-          getDoc(doc(db, 'spreadsheetSyncMetadata', 'produtos')).catch(() => null),
-          getDoc(doc(db, 'spreadsheetSyncMetadata', 'clientes')).catch(() => null),
-          getDocs(query(collection(db, 'syncedProducts'), where('groupName', '==', targetGroup))).catch(() => null),
-          getDocs(query(collection(db, 'syncedClients'), where('groupName', '==', targetGroup))).catch(() => null)
-        ]),
-        7000
-      );
+  // Load data function with metadata-versioned IndexedDB cache (cuts ~99% of full collection scans)
+  const loadData = useCallback(async (options?: { forceRefresh?: boolean }) => {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    return withInFlight(`load_catalog_${forceRefresh ? 'force' : 'smart'}`, async () => {
+      setStatusMessage('Carregando dados autorizados...');
+      try {
+        const targetGroup = 'default';
 
-      let ps = pSnap;
-      let cs = cSnap;
-      if (!ps || ps.empty) {
-        ps = await withTimeout(getDocs(collection(db, 'syncedProducts')), 5000).catch(() => null);
-      }
-      if (!cs || cs.empty) {
-        cs = await withTimeout(getDocs(collection(db, 'syncedClients')), 5000).catch(() => null);
-      }
+        // 1. Instant hydration from IndexedDB persistent cache
+        const [cachedProd, cachedCli] = await Promise.all([
+          readCatalogCache('produtos'),
+          readCatalogCache('clientes')
+        ]);
 
-      let loadedProducts: DataRow[] = [];
-      let loadedClients: DataRow[] = [];
+        const hasProdCache = Boolean(cachedProd && cachedProd.rows.length > 0);
+        const hasCliCache = Boolean(cachedCli && cachedCli.rows.length > 0);
 
-      if (ps && !ps.empty) {
-        loadedProducts = ps.docs
-          .map(d => cleanData({ id: d.id, data: () => d.data() }, 'produtos'))
-          .filter(Boolean) as DataRow[];
-      }
-      if (cs && !cs.empty) {
-        loadedClients = cs.docs
-          .map(d => cleanData({ id: d.id, data: () => d.data() }, 'clientes'))
-          .filter(Boolean) as DataRow[];
-      }
+        if (hasProdCache && hasCliCache) {
+          setProducts(cachedProd!.rows);
+          setClients(cachedCli!.rows);
+          setProdHeaders(cachedProd!.headers);
+          setClientHeaders(cachedCli!.headers);
+          setLoaded(true);
+          setStatusMessage(
+            `Base carregada: ${cachedProd!.rows.length} produtos e ${cachedCli!.rows.length} clientes.`
+          );
+        }
 
-      // If remote collections are empty or initial sync hasn't occurred yet, populate with sample base
-      if (loadedProducts.length === 0) {
-        loadedProducts = [...sampleProducts];
-      }
-      if (loadedClients.length === 0) {
-        loadedClients = [...sampleClients];
-      }
+        // 2. If both caches were verified recently (TTL 5 min), skip even metadata reads (0 Firestore reads)
+        if (
+          !forceRefresh &&
+          hasProdCache &&
+          hasCliCache &&
+          isCatalogMetaCheckFresh('produtos') &&
+          isCatalogMetaCheckFresh('clientes')
+        ) {
+          return;
+        }
 
-      const pHeaders = buildHeaders(
-        loadedProducts,
-        pm && pm.exists() ? pm.data()?.headers : []
-      );
-      const cHeaders = buildHeaders(
-        loadedClients,
-        cm && cm.exists() ? cm.data()?.headers : []
-      );
+        // 3. Check ONLY the 2 tiny metadata documents first (2 reads instead of thousands)
+        const [pm, cm] = await withTimeout(
+          Promise.all([
+            getDoc(doc(db, 'spreadsheetSyncMetadata', 'produtos')).catch(() => null),
+            getDoc(doc(db, 'spreadsheetSyncMetadata', 'clientes')).catch(() => null)
+          ]),
+          6000
+        );
 
-      setProducts(loadedProducts);
-      setClients(loadedClients);
-      setProdHeaders(pHeaders);
-      setClientHeaders(cHeaders);
-      setLoaded(true);
-      setStatusMessage(`Base carregada: ${loadedProducts.length} produtos e ${loadedClients.length} clientes.`);
-    } catch (e: any) {
-      console.error('Error loading data, applying fallback sample data:', e);
-      setProducts([...sampleProducts]);
-      setClients([...sampleClients]);
-      setProdHeaders(buildHeaders(sampleProducts));
-      setClientHeaders(buildHeaders(sampleClients));
-      setLoaded(true);
-      setStatusMessage(`Base carregada: ${sampleProducts.length} produtos e ${sampleClients.length} clientes.`);
-    }
+        const prodRemoteSig = buildMetadataSignature(pm && pm.exists() ? pm.data() : null);
+        const cliRemoteSig = buildMetadataSignature(cm && cm.exists() ? cm.data() : null);
+
+        const needProdFetch =
+          forceRefresh ||
+          !hasProdCache ||
+          (pm && pm.exists() && prodRemoteSig !== cachedProd!.signature);
+        const needCliFetch =
+          forceRefresh ||
+          !hasCliCache ||
+          (cm && cm.exists() && cliRemoteSig !== cachedCli!.signature);
+
+        if (!needProdFetch && !needCliFetch) {
+          await Promise.all([
+            touchCatalogMetaCheck('produtos'),
+            touchCatalogMetaCheck('clientes')
+          ]);
+          return;
+        }
+
+        let loadedProducts: DataRow[] = cachedProd?.rows || [];
+        let loadedClients: DataRow[] = cachedCli?.rows || [];
+
+        const fetchCategoryRows = async (
+          collName: 'syncedProducts' | 'syncedClients',
+          cat: RecordCategory
+        ): Promise<DataRow[]> => {
+          let snap = await withTimeout(
+            getDocs(query(collection(db, collName), where('groupName', '==', targetGroup))),
+            7000
+          ).catch(() => null);
+          if (!snap || snap.empty) {
+            snap = await withTimeout(getDocs(collection(db, collName)), 6000).catch(() => null);
+          }
+          if (snap && !snap.empty) {
+            return snap.docs
+              .map(d => cleanData({ id: d.id, data: () => d.data() }, cat))
+              .filter(Boolean) as DataRow[];
+          }
+          return [];
+        };
+
+        const [freshProd, freshCli] = await Promise.all([
+          needProdFetch ? fetchCategoryRows('syncedProducts', 'produtos') : Promise.resolve(null),
+          needCliFetch ? fetchCategoryRows('syncedClients', 'clientes') : Promise.resolve(null)
+        ]);
+
+        if (freshProd !== null) {
+          loadedProducts = freshProd.length > 0 ? freshProd : [...sampleProducts];
+        }
+        if (freshCli !== null) {
+          loadedClients = freshCli.length > 0 ? freshCli : [...sampleClients];
+        }
+
+        const pHeaders = buildHeaders(
+          loadedProducts,
+          pm && pm.exists() ? pm.data()?.headers : cachedProd?.headers || []
+        );
+        const cHeaders = buildHeaders(
+          loadedClients,
+          cm && cm.exists() ? cm.data()?.headers : cachedCli?.headers || []
+        );
+
+        // Persist only non-sample remote rows to IndexedDB (or update check timestamp)
+        const persistTasks: Promise<void>[] = [];
+        if (freshProd !== null) {
+          if (freshProd.length > 0) {
+            persistTasks.push(writeCatalogCache('produtos', loadedProducts, pHeaders, prodRemoteSig));
+          }
+        } else if (hasProdCache) {
+          persistTasks.push(touchCatalogMetaCheck('produtos'));
+        }
+        if (freshCli !== null) {
+          if (freshCli.length > 0) {
+            persistTasks.push(writeCatalogCache('clientes', loadedClients, cHeaders, cliRemoteSig));
+          }
+        } else if (hasCliCache) {
+          persistTasks.push(touchCatalogMetaCheck('clientes'));
+        }
+        if (persistTasks.length > 0) {
+          await Promise.all(persistTasks).catch(() => undefined);
+        }
+
+        setProducts(loadedProducts);
+        setClients(loadedClients);
+        setProdHeaders(pHeaders);
+        setClientHeaders(cHeaders);
+        setLoaded(true);
+        setStatusMessage(
+          `Base carregada: ${loadedProducts.length} produtos e ${loadedClients.length} clientes.`
+        );
+      } catch (e: any) {
+        console.error('Error loading data, checking cache / fallback sample data:', e);
+        const [fallbackProd, fallbackCli] = await Promise.all([
+          readCatalogCache('produtos'),
+          readCatalogCache('clientes')
+        ]);
+        const finalProd = fallbackProd?.rows?.length ? fallbackProd.rows : [...sampleProducts];
+        const finalCli = fallbackCli?.rows?.length ? fallbackCli.rows : [...sampleClients];
+        setProducts(finalProd);
+        setClients(finalCli);
+        setProdHeaders(fallbackProd?.headers?.length ? fallbackProd.headers : buildHeaders(finalProd));
+        setClientHeaders(fallbackCli?.headers?.length ? fallbackCli.headers : buildHeaders(finalCli));
+        setLoaded(true);
+        setStatusMessage(`Base carregada: ${finalProd.length} produtos e ${finalCli.length} clientes.`);
+      }
+    });
   }, []);
 
   const resolvingRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
@@ -416,6 +516,45 @@ export default function App() {
         };
 
         try {
+          // 0. Fast-path: reuse cached authorized user session within TTL (0 Firestore reads on quick reload)
+          const cachedSession = readCachedUserSession(user.uid);
+          if (
+            cachedSession &&
+            cachedSession.email.toLowerCase() === emailNorm &&
+            (isOwner || allowedStatus(cachedSession.status))
+          ) {
+            setAuthError(null);
+            if (cachedSession.accessMode === 'osint' && !isOwner) {
+              setCurrentUser({
+                uid: user.uid,
+                email: emailRaw,
+                nome: cachedSession.nome,
+                status: cachedSession.status,
+                isAdmin: cachedSession.isAdmin,
+                accessMode: 'osint'
+              });
+              setActiveNavTab('osint');
+              setProducts([]);
+              setClients([]);
+              setLoaded(true);
+              window.scrollTo({ top: 0 });
+            } else {
+              setCurrentUser({
+                uid: user.uid,
+                email: emailRaw,
+                nome: cachedSession.nome,
+                status: cachedSession.status,
+                isAdmin: cachedSession.isAdmin,
+                accessMode: 'full'
+              });
+              await loadData();
+              fetchCurrentOrderControl({ isAdmin: cachedSession.isAdmin }).catch(() => null);
+              window.scrollTo({ top: 0 });
+              setTimeout(() => searchInputRef.current?.focus(), 100);
+            }
+            return;
+          }
+
           type CandidateDoc = { id: string; source: string; data: Record<string, any> };
           const candidates: CandidateDoc[] = [];
           const seenIds = new Set<string>();
@@ -446,13 +585,26 @@ export default function App() {
             }
           };
 
+          // 0B. Fast-path: check previously known exact document ID first (single read instead of scanning)
+          const knownDocId = readKnownUserDocId(user.uid);
+          if (knownDocId) {
+            await runStep(async () => {
+              const knownSnap = await withTimeout(getDoc(doc(db, 'users', knownDocId)), 4500);
+              if (knownSnap.exists()) {
+                addCandidate(knownSnap.id, 'doc:knownId', knownSnap.data());
+              }
+            });
+          }
+
           // 1. Direct lookup by uid document ID (primary structure in (default) database)
-          await runStep(async () => {
-            const legacySnap = await withTimeout(getDoc(doc(db, 'users', user.uid)), 5000);
-            if (legacySnap.exists()) {
-              addCandidate(legacySnap.id, 'doc:uid', legacySnap.data());
-            }
-          });
+          if (knownDocId !== user.uid) {
+            await runStep(async () => {
+              const legacySnap = await withTimeout(getDoc(doc(db, 'users', user.uid)), 5000);
+              if (legacySnap.exists()) {
+                addCandidate(legacySnap.id, 'doc:uid', legacySnap.data());
+              }
+            });
+          }
 
           // 2. Lookup by uid field (returns up to 10 docs so a blocked duplicate doesn't hide an active doc)
           await runStep(async () => {
@@ -571,6 +723,17 @@ export default function App() {
           const nome =
             String(docData?.nome || docData?.Nome || user.displayName || '').trim() || undefined;
 
+          writeCachedUserSession({
+            uid: user.uid,
+            email: emailRaw,
+            nome,
+            status: resolvedStatus,
+            isAdmin,
+            accessMode: osintOnly ? 'osint' : 'full',
+            docId: selectedCandidate?.id,
+            cachedAt: Date.now()
+          });
+
           setAuthError(null);
           if (osintOnly) {
             setCurrentUser({
@@ -585,7 +748,6 @@ export default function App() {
             setProducts([]);
             setClients([]);
             setLoaded(true);
-            fetchCurrentOrderControl({ isAdmin }).catch(() => null);
             window.scrollTo({ top: 0 });
           } else {
             setCurrentUser({
@@ -962,9 +1124,11 @@ export default function App() {
     }
   };
 
-  // Save record callback from modal
+  // Save record callback from modal (updates React state + IndexedDB cache write-through)
   const handleSaveRecord = (savedRow: DataRow, cat: RecordCategory, isEditing: boolean) => {
+    void isEditing;
     if (cat === 'produtos') {
+      const nextHeaders = buildHeaders([...products, savedRow], prodHeaders);
       setProducts(prev => {
         const index = prev.findIndex(r => String(r._docId) === String(savedRow._docId));
         if (index >= 0) {
@@ -974,8 +1138,10 @@ export default function App() {
         }
         return [...prev, savedRow];
       });
-      setProdHeaders(prev => buildHeaders([...products, savedRow], prev));
+      setProdHeaders(nextHeaders);
+      upsertCatalogCacheRow('produtos', savedRow, nextHeaders).catch(() => undefined);
     } else {
+      const nextHeaders = buildHeaders([...clients, savedRow], clientHeaders);
       setClients(prev => {
         const index = prev.findIndex(r => String(r._docId) === String(savedRow._docId));
         if (index >= 0) {
@@ -985,7 +1151,8 @@ export default function App() {
         }
         return [...prev, savedRow];
       });
-      setClientHeaders(prev => buildHeaders([...clients, savedRow], prev));
+      setClientHeaders(nextHeaders);
+      upsertCatalogCacheRow('clientes', savedRow, nextHeaders).catch(() => undefined);
     }
 
     setSearchQuery('');
@@ -996,12 +1163,14 @@ export default function App() {
     setTimeout(() => searchInputRef.current?.focus(), 80);
   };
 
-  // Delete record callback from modal
+  // Delete record callback from modal (updates React state + IndexedDB cache write-through)
   const handleDeleteRecord = (docId: string, cat: RecordCategory) => {
     if (cat === 'produtos') {
       setProducts(prev => prev.filter(r => String(r._docId) !== String(docId)));
+      removeCatalogCacheRow('produtos', docId).catch(() => undefined);
     } else {
       setClients(prev => prev.filter(r => String(r._docId) !== String(docId)));
+      removeCatalogCacheRow('clientes', docId).catch(() => undefined);
       setRecentClients(prev => {
         const next = prev.filter(rc => String(rc.record._docId) !== String(docId));
         try {
@@ -1018,11 +1187,14 @@ export default function App() {
   // Logout handler
   const handleLogout = async () => {
     showAppLoader('Encerrando sessão', 'Aguarde...');
+    const uidToClear = currentUser?.uid;
     try {
       await signOut(auth);
     } catch (e) {
       console.error(e);
     } finally {
+      clearCachedUserSession(uidToClear);
+      clearSupportInboxCache();
       setCurrentUser(null);
       setActiveNavTab('search');
       setShowRecordModal(false);

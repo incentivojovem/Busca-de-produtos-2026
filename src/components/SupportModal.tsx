@@ -28,6 +28,14 @@ import {
 } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 import { SupportMessageRecord, SupportTicketStatus, UserAccessMode } from '../types';
+import {
+  CACHE_TTL,
+  SUPPORT_INBOX_CACHE_KEY,
+  memGet,
+  memSet,
+  clearSupportInboxCache,
+  withInFlight
+} from '../utils/smartCache';
 
 enum OperationType {
   CREATE = 'create',
@@ -214,61 +222,82 @@ export const SupportModal: React.FC<SupportModalProps> = ({
 
   const isAdmin = currentUser.isAdmin;
 
-  const loadSupportMessages = useCallback(async () => {
-    if (!isAdmin) return;
-    setLoadingInbox(true);
-    setInboxError(null);
-    const collectionPath = 'support_messages';
+  const applyInboxState = useCallback((parsed: SupportMessageRecord[]) => {
+    setMessagesList(parsed);
+    setNoteDrafts(prev => {
+      const next = { ...prev };
+      parsed.forEach(item => {
+        if (next[item.id] === undefined) {
+          next[item.id] = item.adminNote || '';
+        }
+      });
+      return next;
+    });
+    setReplyDrafts(prev => {
+      const next = { ...prev };
+      parsed.forEach(item => {
+        if (next[item.id] === undefined) {
+          next[item.id] = item.adminReply || '';
+        }
+      });
+      return next;
+    });
+  }, []);
 
-    try {
-      const q = query(
-        collection(db, collectionPath),
-        orderBy('createdAt', 'desc'),
-        limit(50)
-      );
-      let snap;
+  const loadSupportMessages = useCallback(
+    async (forceRefresh = false) => {
+      if (!isAdmin) return;
+
+      if (!forceRefresh) {
+        const cached = memGet<SupportMessageRecord[]>(SUPPORT_INBOX_CACHE_KEY);
+        if (cached) {
+          applyInboxState(cached);
+          setInboxError(null);
+          return;
+        }
+      }
+
+      setLoadingInbox(true);
+      setInboxError(null);
+      const collectionPath = 'support_messages';
+
       try {
-        snap = await getDocs(q);
+        const parsed = await withInFlight(SUPPORT_INBOX_CACHE_KEY, async () => {
+          const q = query(
+            collection(db, collectionPath),
+            orderBy('createdAt', 'desc'),
+            limit(50)
+          );
+          let snap;
+          try {
+            snap = await getDocs(q);
+          } catch (err: any) {
+            handleFirestoreError(err, OperationType.LIST, collectionPath);
+          }
+
+          const list: SupportMessageRecord[] = snap.docs.map(d =>
+            parseSupportDoc(d.id, (d.data() || {}) as Record<string, any>)
+          );
+          memSet(SUPPORT_INBOX_CACHE_KEY, list, CACHE_TTL.SUPPORT_INBOX_MS);
+          return list;
+        });
+
+        applyInboxState(parsed);
       } catch (err: any) {
-        handleFirestoreError(err, OperationType.LIST, collectionPath);
+        const msgText = String(err?.message || '').toLowerCase();
+        if (msgText.includes('permission') || msgText.includes('insufficient')) {
+          setInboxError(
+            'Permissão negada no Firestore ao ler "support_messages". Publique as regras atualizadas de firestore.rules para liberar leitura ao status adm.'
+          );
+        } else {
+          setInboxError('Não foi possível carregar as mensagens de suporte no momento.');
+        }
+      } finally {
+        setLoadingInbox(false);
       }
-
-      const parsed: SupportMessageRecord[] = snap.docs.map(d =>
-        parseSupportDoc(d.id, (d.data() || {}) as Record<string, any>)
-      );
-
-      setMessagesList(parsed);
-      setNoteDrafts(prev => {
-        const next = { ...prev };
-        parsed.forEach(item => {
-          if (next[item.id] === undefined) {
-            next[item.id] = item.adminNote || '';
-          }
-        });
-        return next;
-      });
-      setReplyDrafts(prev => {
-        const next = { ...prev };
-        parsed.forEach(item => {
-          if (next[item.id] === undefined) {
-            next[item.id] = item.adminReply || '';
-          }
-        });
-        return next;
-      });
-    } catch (err: any) {
-      const msgText = String(err?.message || '').toLowerCase();
-      if (msgText.includes('permission') || msgText.includes('insufficient')) {
-        setInboxError(
-          'Permissão negada no Firestore ao ler "support_messages". Publique as regras atualizadas de firestore.rules para liberar leitura ao status adm.'
-        );
-      } else {
-        setInboxError('Não foi possível carregar as mensagens de suporte no momento.');
-      }
-    } finally {
-      setLoadingInbox(false);
-    }
-  }, [isAdmin]);
+    },
+    [isAdmin, applyInboxState]
+  );
 
   // Sync tab when modal opens
   useEffect(() => {
@@ -280,10 +309,10 @@ export const SupportModal: React.FC<SupportModalProps> = ({
     setActiveTab(resolvedTab);
   }, [show, initialTab, isAdmin]);
 
-  // Load admin inbox when viewing inbox tab
+  // Load admin inbox when viewing inbox tab (uses 2-min smart cache)
   useEffect(() => {
     if (!show || !isAdmin || activeTab !== 'inbox') return;
-    loadSupportMessages();
+    loadSupportMessages(false);
   }, [show, isAdmin, activeTab, loadSupportMessages]);
 
   // Automatically mark unread admin replies as read when user opens "Respostas do ADM"
@@ -366,9 +395,10 @@ export const SupportModal: React.FC<SupportModalProps> = ({
         type: 'ok',
         text: 'Mensagem enviada! Quando o administrador responder, você verá o aviso no ícone de mensagem.'
       });
+      clearSupportInboxCache();
       onToast?.('Mensagem enviada ao suporte.');
       if (isAdmin && activeTab === 'inbox') {
-        loadSupportMessages();
+        loadSupportMessages(true);
       }
     } catch (err: any) {
       const msgText = String(err?.message || '').toLowerCase();
@@ -427,8 +457,8 @@ export const SupportModal: React.FC<SupportModalProps> = ({
       }
 
       const nowFormatted = new Date().toLocaleString('pt-BR');
-      setMessagesList(prev =>
-        prev.map(m =>
+      setMessagesList(prev => {
+        const next = prev.map(m =>
           m.id === item.id
             ? {
                 ...m,
@@ -441,8 +471,10 @@ export const SupportModal: React.FC<SupportModalProps> = ({
                 adminNote: noteValue !== undefined ? noteValue.trim() : m.adminNote
               }
             : m
-        )
-      );
+        );
+        memSet(SUPPORT_INBOX_CACHE_KEY, next, CACHE_TTL.SUPPORT_INBOX_MS);
+        return next;
+      });
       onToast?.('Resposta enviada ao usuário.');
     } catch {
       onToast?.('Não foi possível enviar a resposta ao usuário.');
@@ -475,8 +507,8 @@ export const SupportModal: React.FC<SupportModalProps> = ({
         handleFirestoreError(err, OperationType.UPDATE, docPath);
       }
 
-      setMessagesList(prev =>
-        prev.map(m =>
+      setMessagesList(prev => {
+        const next = prev.map(m =>
           m.id === itemId
             ? {
                 ...m,
@@ -484,8 +516,10 @@ export const SupportModal: React.FC<SupportModalProps> = ({
                 adminNote: adminNote !== undefined ? adminNote.trim() : m.adminNote
               }
             : m
-        )
-      );
+        );
+        memSet(SUPPORT_INBOX_CACHE_KEY, next, CACHE_TTL.SUPPORT_INBOX_MS);
+        return next;
+      });
       onToast?.(`Chamado atualizado para "${STATUS_META[nextStatus].label}".`);
     } catch {
       onToast?.('Não foi possível atualizar o status do chamado.');
@@ -505,7 +539,11 @@ export const SupportModal: React.FC<SupportModalProps> = ({
       } catch (err: any) {
         handleFirestoreError(err, OperationType.DELETE, docPath);
       }
-      setMessagesList(prev => prev.filter(m => m.id !== itemId));
+      setMessagesList(prev => {
+        const next = prev.filter(m => m.id !== itemId);
+        memSet(SUPPORT_INBOX_CACHE_KEY, next, CACHE_TTL.SUPPORT_INBOX_MS);
+        return next;
+      });
       setConfirmDeleteId(null);
       onToast?.('Mensagem de suporte removida.');
     } catch {
@@ -830,7 +868,7 @@ export const SupportModal: React.FC<SupportModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={loadSupportMessages}
+                  onClick={() => loadSupportMessages(true)}
                   disabled={loadingInbox}
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 transition cursor-pointer disabled:opacity-60"
                 >

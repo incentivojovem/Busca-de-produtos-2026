@@ -22,6 +22,12 @@ import { auth, db, firebaseConfig } from '../firebase';
 import { UserAccessMode } from '../types';
 import { buildUserFolderId } from '../utils/searchEngine';
 import {
+  CACHE_TTL,
+  EMAIL_LOOKUP_CACHE_PREFIX,
+  memGet,
+  memSet
+} from '../utils/smartCache';
+import {
   getAuth,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
@@ -417,33 +423,44 @@ export const LoginView: React.FC<LoginViewProps> = ({
     showAppLoader('Verificando cadastro', 'Consultando e-mail...');
 
     try {
-      const usersRef = collection(db, 'users');
       const normalized = cleanEmail.toLowerCase();
+      const emailCacheKey = `${EMAIL_LOOKUP_CACHE_PREFIX}${normalized}`;
+      const cachedLookup = memGet<{ found: boolean; matchedEmail: string }>(emailCacheKey);
 
-      const snapExact = await withTimeout(
-        getDocs(query(usersRef, where('email', '==', cleanEmail), limit(1))),
-        6000
-      );
-
-      let found = !snapExact.empty;
+      let found = false;
       let matchedEmail = cleanEmail;
 
-      if (found) {
-        matchedEmail = String(snapExact.docs[0].data()?.email || cleanEmail);
-      } else if (cleanEmail !== normalized) {
-        const snapLower = await withTimeout(
-          getDocs(query(usersRef, where('email', '==', normalized), limit(1))),
+      if (cachedLookup) {
+        found = cachedLookup.found;
+        matchedEmail = cachedLookup.matchedEmail;
+      } else {
+        const usersRef = collection(db, 'users');
+        const snapExact = await withTimeout(
+          getDocs(query(usersRef, where('email', '==', cleanEmail), limit(1))),
           6000
         );
-        if (!snapLower.empty) {
-          found = true;
-          matchedEmail = String(snapLower.docs[0].data()?.email || normalized);
-        }
-      }
 
-      if (!found && normalized === OWNER_EMAIL) {
-        found = true;
-        matchedEmail = OWNER_EMAIL;
+        found = !snapExact.empty;
+
+        if (found) {
+          matchedEmail = String(snapExact.docs[0].data()?.email || cleanEmail);
+        } else if (cleanEmail !== normalized) {
+          const snapLower = await withTimeout(
+            getDocs(query(usersRef, where('email', '==', normalized), limit(1))),
+            6000
+          );
+          if (!snapLower.empty) {
+            found = true;
+            matchedEmail = String(snapLower.docs[0].data()?.email || normalized);
+          }
+        }
+
+        if (!found && normalized === OWNER_EMAIL) {
+          found = true;
+          matchedEmail = OWNER_EMAIL;
+        }
+
+        memSet(emailCacheKey, { found, matchedEmail }, CACHE_TTL.EMAIL_LOOKUP_MS);
       }
 
       if (!found) {

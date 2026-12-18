@@ -109,6 +109,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     width: number;
   } | null>(null);
   const [sepFilterActive, setSepFilterActive] = useState(false);
+  const [focusedClientRowIndex, setFocusedClientRowIndex] = useState<number | null>(null);
 
   const dirtyRef = useRef(false);
   const latestDataRef = useRef<DailyOrderControlData>(orderData);
@@ -125,11 +126,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const publicUrl = useMemo(() => getControlePedidosPublicUrl(), []);
 
   const loadCurrent = useCallback(
-    async (silent = false) => {
+    async (silent = false, forceRefresh = false) => {
       if (!silent) setLoading(true);
       setErrorMessage(null);
       try {
-        const res = await fetchCurrentOrderControl({ isAdmin });
+        const res = await fetchCurrentOrderControl({ isAdmin, forceRefresh });
         if (!dirtyRef.current || res.rolledOverFrom) {
           setOrderData(res.data);
           dirtyRef.current = false;
@@ -166,9 +167,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     loadCurrent(false);
   }, [loadCurrent]);
 
-  // Automatic midnight 00h check & public live sync every 30s + window focus
+  // Automatic midnight 00h check & public live sync every 60s (paused when tab is hidden)
   useEffect(() => {
     const checkDateOrRefresh = () => {
+      if (document.visibilityState !== 'visible') return;
       const todayKey = getSaoPauloDateKey();
       const loadedKey = latestDataRef.current?.dateKey;
       if (loadedKey && loadedKey !== todayKey) {
@@ -177,15 +179,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           saveTimerRef.current = null;
         }
         dirtyRef.current = false;
-        loadCurrent(true);
+        loadCurrent(true, true);
         return;
       }
       if (!isAdmin && !dirtyRef.current) {
-        loadCurrent(true);
+        loadCurrent(true, false);
       }
     };
 
-    const interval = setInterval(checkDateOrRefresh, 30_000);
+    const interval = setInterval(checkDateOrRefresh, 60_000);
     const onFocus = () => checkDateOrRefresh();
     const onVisibility = () => {
       if (document.visibilityState === 'visible') checkDateOrRefresh();
@@ -497,11 +499,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     }
   };
 
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (forceRefresh = false) => {
     if (!isAdmin) return;
     setHistoryLoading(true);
     try {
-      const list = await fetchOrderControlHistory();
+      const list = await fetchOrderControlHistory({ forceRefresh });
       setHistoryList(list);
     } catch (err: any) {
       onToast?.(err?.message || 'Erro ao carregar histórico.');
@@ -573,7 +575,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         (r, idx) => `
           <tr class="${idx % 2 === 0 ? 'zebra' : ''}">
             <td class="col-num">${r.pedido}</td>
-            <td class="col-cli">${escapeHtml(r.cliente)}</td>
+            <td class="col-cli">${escapeHtml(formatClienteDisplay(r.cliente))}</td>
             <td class="col-sep">${escapeHtml(r.separador)}</td>
             <td class="col-obs">${escapeHtml(r.obs || '')}</td>
           </tr>`
@@ -884,7 +886,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => loadCurrent(false)}
+                    onClick={() => loadCurrent(false, true)}
                     disabled={loading}
                     title="Atualizar lista"
                     className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
@@ -1227,7 +1229,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   type="text"
                                   list="controle-pedidos-clientes-list"
                                   aria-label={`Cliente pedido ${row.pedido}`}
-                                  value={row.cliente}
+                                  value={
+                                    focusedClientRowIndex === index
+                                      ? row.cliente
+                                      : formatClienteDisplay(row.cliente)
+                                  }
+                                  title={
+                                    focusedClientRowIndex !== index && row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                      ? row.cliente
+                                      : undefined
+                                  }
+                                  onFocus={() => setFocusedClientRowIndex(index)}
+                                  onBlur={() =>
+                                    setFocusedClientRowIndex(prev => (prev === index ? null : prev))
+                                  }
                                   onChange={e => handleRowFieldChange(index, 'cliente', e.target.value)}
                                   onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
                                   placeholder=""
@@ -1262,7 +1277,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               </div>
                             ) : (
                               <div className="h-10 px-3 flex items-center justify-between gap-2 min-w-0 text-xs sm:text-[13px] font-bold uppercase text-slate-900 dark:text-slate-100">
-                                <span className="truncate">{row.cliente}</span>
+                                <span
+                                  className="truncate"
+                                  title={
+                                    row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                      ? row.cliente
+                                      : undefined
+                                  }
+                                >
+                                  {formatClienteDisplay(row.cliente)}
+                                </span>
                                 {hasVerifiedSeparator && (
                                   <span
                                     title={`Separador: ${row.separador}`}
@@ -1396,7 +1420,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={loadHistory}
+                  onClick={() => loadHistory(true)}
                   className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <RotateCcw className={`w-3.5 h-3.5 ${historyLoading ? 'animate-spin' : ''}`} />
@@ -1552,7 +1576,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       </td>
                                       <td className="py-2 px-3 border-r border-slate-200/80 dark:border-slate-800 text-xs font-bold uppercase text-slate-900 dark:text-slate-100">
                                         <div className="flex items-center gap-1.5 min-w-0">
-                                          <span className="truncate">{r.cliente}</span>
+                                          <span
+                                            className="truncate"
+                                            title={
+                                              r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                                ? r.cliente
+                                                : undefined
+                                            }
+                                          >
+                                            {formatClienteDisplay(r.cliente)}
+                                          </span>
                                           {Boolean(r.cliente.trim() && r.separador.trim()) && (
                                             <span
                                               title={`Separador: ${r.separador}`}
@@ -1919,4 +1952,12 @@ function escapeHtml(text: string): string {
         return ch;
     }
   });
+}
+
+const MAX_CLIENTE_DISPLAY_LENGTH = 30;
+
+function formatClienteDisplay(text: string, maxLength = MAX_CLIENTE_DISPLAY_LENGTH): string {
+  const value = String(text ?? '');
+  if (value.length <= maxLength) return value;
+  return `${value.slice(0, maxLength).trimEnd()}...`;
 }

@@ -1420,7 +1420,14 @@ function runWithOrderControlLock<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
+let orderStoreMemCache: { store: OrderControlStore; loadedAt: number } | null = null;
+const ORDER_STORE_MEM_TTL_MS = 60_000;
+
 async function readOrderStoreRaw(): Promise<OrderControlStore> {
+  if (orderStoreMemCache && Date.now() - orderStoreMemCache.loadedAt < ORDER_STORE_MEM_TTL_MS) {
+    return orderStoreMemCache.store;
+  }
+
   const todayKey = getSaoPauloDateKey();
   try {
     const raw = await fs.readFile(ORDER_CONTROL_FILE, 'utf-8');
@@ -1454,9 +1461,11 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
         })
       : [];
     const separators = sanitizeSeparatorsList(parsed?.separators);
-    return { current, history, separators };
+    const store: OrderControlStore = { current, history, separators };
+    orderStoreMemCache = { store, loadedAt: Date.now() };
+    return store;
   } catch {
-    return {
+    const emptyStore: OrderControlStore = {
       current: {
         dateKey: todayKey,
         dateLabel: formatPtBrDateFromKey(todayKey),
@@ -1467,6 +1476,8 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
       history: [],
       separators: []
     };
+    orderStoreMemCache = { store: emptyStore, loadedAt: Date.now() };
+    return emptyStore;
   }
 }
 
@@ -1475,6 +1486,7 @@ async function writeOrderStore(store: OrderControlStore): Promise<void> {
   const tmpFile = `${ORDER_CONTROL_FILE}.tmp-${Date.now()}`;
   await fs.writeFile(tmpFile, JSON.stringify(store, null, 2), 'utf-8');
   await fs.rename(tmpFile, ORDER_CONTROL_FILE);
+  orderStoreMemCache = { store, loadedAt: Date.now() };
 }
 
 async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolledOverFrom: string | null }> {
@@ -1521,7 +1533,23 @@ async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolled
   return { store, rolledOverFrom };
 }
 
+const ADMIN_CACHE_TTL_MS = 5 * 60 * 1000;
 const adminAuthCache = new Map<string, { uid: string; email: string; isAdmin: boolean; expiresAt: number }>();
+const adminRoleByUidCache = new Map<string, { isAdmin: boolean; expiresAt: number }>();
+
+function pruneAuthCaches(): void {
+  const now = Date.now();
+  if (adminAuthCache.size > 200) {
+    for (const [k, v] of adminAuthCache.entries()) {
+      if (v.expiresAt <= now) adminAuthCache.delete(k);
+    }
+  }
+  if (adminRoleByUidCache.size > 200) {
+    for (const [k, v] of adminRoleByUidCache.entries()) {
+      if (v.expiresAt <= now) adminRoleByUidCache.delete(k);
+    }
+  }
+}
 
 function extractFirestoreStringField(fields: Record<string, any> | undefined, keys: string[]): string {
   if (!fields || typeof fields !== 'object') return '';
@@ -1580,8 +1608,13 @@ async function verifyAdminRequest(req: Request): Promise<{ ok: true; uid: string
     }
 
     let isAdmin = email.toLowerCase() === OWNER_ADMIN_EMAIL;
+    const cachedRoleByUid = !isAdmin ? adminRoleByUidCache.get(uid) : undefined;
+    const hasFreshRoleCache = Boolean(cachedRoleByUid && cachedRoleByUid.expiresAt > Date.now());
+    if (hasFreshRoleCache && cachedRoleByUid) {
+      isAdmin = cachedRoleByUid.isAdmin;
+    }
 
-    if (!isAdmin) {
+    if (!isAdmin && !hasFreshRoleCache) {
       const candidateDocIds = Array.from(
         new Set(
           [
@@ -1657,11 +1690,16 @@ async function verifyAdminRequest(req: Request): Promise<{ ok: true; uid: string
       }
     }
 
+    pruneAuthCaches();
+    adminRoleByUidCache.set(uid, {
+      isAdmin,
+      expiresAt: Date.now() + ADMIN_CACHE_TTL_MS
+    });
     adminAuthCache.set(tokenHash, {
       uid,
       email,
       isAdmin,
-      expiresAt: Date.now() + 60_000
+      expiresAt: Date.now() + ADMIN_CACHE_TTL_MS
     });
 
     if (!isAdmin) {

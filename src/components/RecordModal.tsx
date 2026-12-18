@@ -12,6 +12,7 @@ import {
   norm
 } from '../utils/searchEngine';
 import { db } from '../firebase';
+import { readCatalogCache } from '../utils/smartCache';
 import { doc, setDoc, deleteDoc, updateDoc, increment, serverTimestamp, getDoc } from 'firebase/firestore';
 
 interface RecordModalProps {
@@ -132,16 +133,10 @@ export const RecordModal: React.FC<RecordModalProps> = ({
       try {
         await deleteDoc(doc(db, coll, String(docId)));
         const metaRef = doc(db, 'spreadsheetSyncMetadata', recordCat);
-        const metaSnap = await getDoc(metaRef);
-        if (metaSnap.exists()) {
-          const n = Number(metaSnap.data()?.totalRows);
-          if (Number.isFinite(n) && n > 0) {
-            await updateDoc(metaRef, {
-              totalRows: Math.max(0, n - 1),
-              lastUpdatedAt: serverTimestamp()
-            });
-          }
-        }
+        await updateDoc(metaRef, {
+          totalRows: increment(-1),
+          lastUpdatedAt: serverTimestamp()
+        }).catch(() => undefined);
       } catch (err) {
         console.warn('Firestore remote delete notice (fallback to local):', err);
       }
@@ -244,8 +239,12 @@ export const RecordModal: React.FC<RecordModalProps> = ({
           });
 
           const mref = doc(db, 'spreadsheetSyncMetadata', recordCat);
-          const ms = await getDoc(mref);
-          const old = ms.exists() && Array.isArray(ms.data()?.headers) ? ms.data()?.headers : [];
+          const cachedCat = await readCatalogCache(recordCat);
+          let old: string[] = cachedCat?.headers || [];
+          if (old.length === 0) {
+            const ms = await getDoc(mref);
+            old = ms.exists() && Array.isArray(ms.data()?.headers) ? ms.data()?.headers : [];
+          }
           await setDoc(
             mref,
             {
