@@ -567,13 +567,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   return (
     <div
       className={`min-h-screen w-full transition-colors ${
-        isPublicRoute && !isLoggedIn
+        isPublicRoute
           ? 'bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100'
           : ''
       }`}
     >
-      {/* Public Standalone Header (when accessed via QR code or login shortcut without full app header) */}
-      {isPublicRoute && !isLoggedIn && (
+      {/* Public Standalone Header (shown only when needed; hidden for non-admin to keep the sheet clean) */}
+      {isAdmin && isPublicRoute && !isLoggedIn && (
         <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800">
           <div className="w-full max-w-6xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -613,9 +613,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
       <div className="w-full max-w-[1180px] mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-4">
         {/* Top Control Panel */}
-        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="flex items-start sm:items-center gap-3 min-w-0">
+        <section
+          className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl ${
+            isAdmin ? 'p-4 sm:p-5 space-y-4' : 'px-4 py-3 sm:px-5 sm:py-3.5 space-y-3'
+          }`}
+        >
+          {isAdmin && (
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="flex items-start sm:items-center gap-3 min-w-0">
               {onBack && (
                 <button
                   type="button"
@@ -748,9 +753,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
               )}
             </div>
           </div>
+          )}
 
           {/* Notices */}
-          {rolloverNotice && (
+          {isAdmin && rolloverNotice && (
             <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-800 dark:text-blue-200">
               <span>{rolloverNotice}</span>
               <button
@@ -800,7 +806,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
           {/* Search & Filter Row (when viewing Lista) */}
           {activeSubTab === 'lista' && (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
+            <div
+              className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                isAdmin ? 'pt-1 border-t border-slate-100 dark:border-slate-800' : ''
+              }`}
+            >
               <div className="relative flex-1 max-w-md">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
@@ -888,7 +898,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
             {/* Sheet Banner mirroring image header (+ 15 DE ONTEM | CONTROLE DE PEDIDOS | 18/12/2026) */}
             <div className="px-4 sm:px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2.5">
-              <div className="min-w-0">
+              <div className={`min-w-0 ${!isAdmin && !orderData.notaAnterior ? 'hidden sm:block' : ''}`}>
                 {isAdmin ? (
                   <input
                     type="text"
