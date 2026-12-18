@@ -1,5 +1,21 @@
 import React, { useState, useEffect } from 'react';
-import { Sun, Moon, ShieldCheck, Lock } from 'lucide-react';
+import {
+  Sun,
+  Moon,
+  ShieldCheck,
+  Lock,
+  Mail,
+  User,
+  Building2,
+  Eye,
+  EyeOff,
+  ArrowRight,
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
+  ArrowLeft
+} from 'lucide-react';
+import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import { initializeApp, deleteApp } from 'firebase/app';
 import { auth, db, firebaseConfig } from '../firebase';
 import { UserAccessMode } from '../types';
@@ -65,6 +81,18 @@ type RecoverAction = 'change' | 'email';
 
 const OWNER_EMAIL = 'juniorfran777@gmail.com';
 
+const fieldWrapperClass =
+  'group relative flex items-center h-10 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/75 dark:bg-slate-800/60 focus-within:bg-white dark:focus-within:bg-slate-800 focus-within:border-blue-500 dark:focus-within:border-blue-400 focus-within:ring-3 focus-within:ring-blue-500/12 transition-all duration-150';
+
+const inputClass =
+  'w-full h-full bg-transparent text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none pl-9 pr-3';
+
+const passwordInputClass =
+  'w-full h-full bg-transparent text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none pl-9 pr-9';
+
+const primaryBtnClass =
+  'group relative w-full h-10 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.985] disabled:opacity-65 disabled:cursor-wait text-white text-xs font-semibold tracking-wide shadow-[0_6px_18px_-4px_rgba(37,99,235,0.45)] hover:shadow-[0_10px_24px_-4px_rgba(37,99,235,0.55)] transition-all duration-150 flex items-center justify-center gap-2 overflow-hidden cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900';
+
 export const LoginView: React.FC<LoginViewProps> = ({
   onLoginSuccess,
   showAppLoader,
@@ -80,6 +108,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [confirmOsintPassword, setConfirmOsintPassword] = useState('');
   const [signupName, setSignupName] = useState('');
   const [signupCompany, setSignupCompany] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -113,10 +142,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
           setVerifiedEmail(resetEmail);
           setAuthMode('oobReset');
           setErrorMessage(null);
-          setSuccessMessage('Link validado! Defina sua nova senha abaixo.');
+          setSuccessMessage('Link validado! Defina sua nova senha.');
         })
         .catch(() => {
-          setErrorMessage('O link de redefinição expirou ou é inválido. Solicite um novo.');
+          setErrorMessage('Link expirado ou inválido. Solicite um novo.');
         })
         .finally(() => {
           setLoading(false);
@@ -140,6 +169,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setCurrentPassword('');
     setNewPassword('');
     setConfirmNewPassword('');
+    setShowPassword(false);
     setAuthMode('recover');
   };
 
@@ -148,6 +178,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setCreatedOsintAccount(null);
     setPassword('');
     setConfirmOsintPassword('');
+    setShowPassword(false);
     setAuthMode('signupOsint');
   };
 
@@ -158,6 +189,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     if (prefillEmail) setEmail(prefillEmail);
     setPassword('');
     setConfirmOsintPassword('');
+    setShowPassword(false);
     setAuthMode('login');
   };
 
@@ -167,7 +199,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     const cleanEmail = email.trim();
     if (!cleanEmail || !password) {
-      setErrorMessage('Por favor, preencha todos os campos.');
+      setErrorMessage('Preencha e-mail e senha.');
       return;
     }
 
@@ -188,10 +220,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
         ? 'Criando conta'
         : 'Entrando no sistema',
       isOsintSignup
-        ? 'Configurando acesso exclusivo à aba OSINT...'
+        ? 'Configurando acesso OSINT...'
         : isRegularSignup
         ? 'Registrando seu acesso...'
-        : 'Validando suas credenciais...'
+        : 'Validando credenciais...'
     );
 
     let tempApp: ReturnType<typeof initializeApp> | null = null;
@@ -200,18 +232,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
         const nome = signupName.trim();
         const empresa = signupCompany.trim();
         if (!nome || !empresa) {
-          throw { code: 'validation', message: 'Por favor, preencha seu nome e empresa ou setor.' };
+          throw { code: 'validation', message: 'Informe seu nome e empresa ou setor.' };
         }
 
         if (isOsintSignup) {
           if (cleanEmail.toLowerCase() === OWNER_EMAIL) {
             throw {
               code: 'validation',
-              message: 'Este e-mail pertence ao administrador principal do sistema.'
+              message: 'Este e-mail pertence ao administrador principal.'
             };
           }
           if (confirmOsintPassword && confirmOsintPassword !== password) {
-            throw { code: 'validation', message: 'A confirmação de senha não confere.' };
+            throw { code: 'validation', message: 'As senhas não conferem.' };
           }
         }
 
@@ -244,10 +276,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
           // non-fatal if displayName update fails
         }
 
-        // Ensure fresh ID token is attached before writing to Firestore (default)
         await withTimeout(cred.user.getIdToken(true), 4000).catch(() => null);
 
-        // Canonical schema matching users/{uid} in the (default) database
         const canonicalPayload = {
           uid: userUid,
           email: cleanEmail.toLowerCase(),
@@ -261,7 +291,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
           updatedAt: serverTimestamp()
         };
 
-        // Extended payload adding explicit OSINT usage fields when permitted by rules
         const extendedPayload = {
           ...canonicalPayload,
           tipoConta: isOsintSignup ? 'osint' : isOwner ? 'adm' : 'comum',
@@ -272,7 +301,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
         let profileSaved = false;
         let lastDbError: any = null;
 
-        // 1. Primary write: users/{uid} with extended OSINT identification fields
         try {
           await withTimeout(
             setDoc(doc(tempDb, 'users', userUid), extendedPayload, { merge: true }),
@@ -281,7 +309,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
           profileSaved = true;
         } catch (extErr) {
           lastDbError = extErr;
-          // 2. Fallback: users/{uid} with strict canonical schema (still identifies OSINT via grupo: "osint")
           try {
             await withTimeout(
               setDoc(doc(tempDb, 'users', userUid), canonicalPayload, { merge: true }),
@@ -290,7 +317,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
             profileSaved = true;
           } catch (canonErr) {
             lastDbError = canonErr;
-            // 3. Secondary fallback: users/{Nome - email} if rules require folder ID
             try {
               await withTimeout(
                 setDoc(doc(tempDb, 'users', userFolderId), extendedPayload, { merge: true }),
@@ -309,7 +335,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           const errCode = String(lastDbError?.code || lastDbError?.message || 'erro desconhecido');
           throw {
             code: 'validation',
-            message: `Login criado na Autenticação (${userUid}), mas não foi possível gravar na coleção "users" do banco (default): ${errCode}. Verifique as regras do Firestore para permitir criação em users/{uid}.`
+            message: `Conta criada (${userUid}), mas falha ao gravar perfil: ${errCode}.`
           };
         }
 
@@ -319,9 +345,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             nome,
             uid: userUid
           });
-          setSuccessMessage(
-            'Solicitação OSINT registrada na coleção users! Por segurança, o acesso inicia bloqueado até o administrador liberar seu status no Firebase.'
-          );
+          setSuccessMessage('Solicitação OSINT enviada. Aguarde a liberação do administrador.');
           hideAppLoader();
         } else if (isOwner) {
           const mainCred = await signInWithEmailAndPassword(auth, cleanEmail, password);
@@ -332,9 +356,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             displayName: mainCred.user.displayName
           });
         } else {
-          setSuccessMessage(
-            `Cadastro concluído (${userUid})! Seu acesso está BLOQUEADO até a liberação do administrador no Firebase.`
-          );
+          setSuccessMessage('Cadastro concluído! Aguarde a liberação do administrador.');
           setPassword('');
           setAuthMode('login');
           hideAppLoader();
@@ -353,11 +375,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
       else if (e?.code === 'auth/email-already-in-use') m = 'Este e-mail já está em uso.';
       else if (e?.code === 'auth/invalid-email') m = 'E-mail inválido.';
       else if (e?.code === 'auth/weak-password') m = 'A senha precisa ter pelo menos 6 caracteres.';
-      else if (e?.code === 'auth/user-disabled') m = 'Esta conta foi desativada pelo administrador.';
+      else if (e?.code === 'auth/user-disabled') m = 'Conta desativada pelo administrador.';
       else if (e?.code === 'auth/too-many-requests') {
-        m = 'Muitas tentativas seguidas. Aguarde alguns minutos antes de tentar novamente.';
+        m = 'Muitas tentativas. Aguarde alguns minutos.';
       } else if (e?.code === 'auth/network-request-failed') {
-        m = 'Falha de conexão com a rede. Verifique sua internet e tente novamente.';
+        m = 'Falha de conexão. Verifique sua internet.';
       } else if (
         ['auth/wrong-password', 'auth/user-not-found', 'auth/invalid-credential'].includes(e?.code)
       ) {
@@ -377,19 +399,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
-  // Step 1 of recovery: verify if email exists in Firestore users collection
   const handleVerifyEmailInDatabase = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
 
     const cleanEmail = recoverEmail.trim();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setErrorMessage('Informe um endereço de e-mail válido.');
+      setErrorMessage('Informe um e-mail válido.');
       return;
     }
 
     setLoading(true);
-    showAppLoader('Verificando cadastro', 'Consultando e-mail no banco de dados...');
+    showAppLoader('Verificando cadastro', 'Consultando e-mail...');
 
     try {
       const usersRef = collection(db, 'users');
@@ -416,34 +437,26 @@ export const LoginView: React.FC<LoginViewProps> = ({
         }
       }
 
-      // Owner fallback if Firestore doc was not created yet
       if (!found && normalized === OWNER_EMAIL) {
         found = true;
         matchedEmail = OWNER_EMAIL;
       }
 
       if (!found) {
-        setErrorMessage(
-          'E-mail não encontrado no banco de dados. Confira o endereço digitado ou crie um novo cadastro na aba Cadastrar.'
-        );
+        setErrorMessage('E-mail não encontrado. Confira o endereço ou crie uma conta.');
         return;
       }
 
       setVerifiedEmail(matchedEmail);
       setRecoverStep('options');
-      setSuccessMessage(
-        'E-mail confirmado no banco de dados! Escolha como deseja trocar ou recuperar sua senha.'
-      );
+      setSuccessMessage('E-mail confirmado. Escolha uma opção abaixo.');
     } catch (err: any) {
       if (err?.code === 'permission-denied' || err?.message === 'TIMEOUT') {
-        // Fallback when public read on users is restricted or slow
         setVerifiedEmail(cleanEmail);
         setRecoverStep('options');
-        setSuccessMessage(
-          'Valide sua senha atual para trocar a senha aqui ou solicite o link de redefinição por e-mail.'
-        );
+        setSuccessMessage('Escolha como deseja redefinir sua senha.');
       } else {
-        setErrorMessage('Não foi possível verificar o e-mail no momento. Tente novamente.');
+        setErrorMessage('Não foi possível verificar agora. Tente novamente.');
       }
     } finally {
       setLoading(false);
@@ -451,7 +464,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
-  // Option A: Change password directly on the login screen (verifies current password via isolated Auth instance)
   const handleDirectPasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
@@ -465,20 +477,19 @@ export const LoginView: React.FC<LoginViewProps> = ({
       return;
     }
     if (newPassword !== confirmNewPassword) {
-      setErrorMessage('A confirmação da nova senha não confere.');
+      setErrorMessage('As senhas não conferem.');
       return;
     }
     if (newPassword === currentPassword) {
-      setErrorMessage('A nova senha deve ser diferente da senha atual.');
+      setErrorMessage('A nova senha deve ser diferente da atual.');
       return;
     }
 
     setLoading(true);
-    showAppLoader('Atualizando senha', 'Validando credenciais e salvando sua nova senha...');
+    showAppLoader('Atualizando senha', 'Salvando sua nova senha...');
 
     let tempApp: ReturnType<typeof initializeApp> | null = null;
     try {
-      // Isolated Firebase app instance prevents primary onAuthStateChanged from unmounting LoginView mid-change
       tempApp = initializeApp(firebaseConfig, `pwd-change-${Date.now()}`);
       const tempAuth = getAuth(tempApp);
 
@@ -486,18 +497,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
       await updatePassword(cred.user, newPassword);
       await signOut(tempAuth);
 
-      setSuccessMessage('Senha alterada com sucesso! Agora você já pode entrar com a nova senha.');
+      setSuccessMessage('Senha alterada com sucesso!');
       backToLogin(verifiedEmail);
     } catch (err: any) {
       let msg = 'Não foi possível alterar a senha.';
       if (['auth/wrong-password', 'auth/invalid-credential'].includes(err?.code)) {
         msg = 'Senha atual incorreta.';
       } else if (err?.code === 'auth/user-not-found') {
-        msg = 'Usuário não encontrado na autenticação. Use a aba Cadastrar ou solicite o link por e-mail.';
+        msg = 'Usuário não encontrado.';
       } else if (err?.code === 'auth/weak-password') {
-        msg = 'A nova senha é muito fraca. Use pelo menos 6 caracteres.';
+        msg = 'Senha fraca. Use pelo menos 6 caracteres.';
       } else if (err?.code === 'auth/too-many-requests') {
-        msg = 'Muitas tentativas seguidas. Aguarde alguns minutos antes de tentar novamente.';
+        msg = 'Muitas tentativas. Aguarde alguns minutos.';
       }
       setErrorMessage(msg);
     } finally {
@@ -513,25 +524,22 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
-  // Option B: Send Firebase password reset email
   const handleSendResetEmail = async () => {
     resetMessages();
     setLoading(true);
-    showAppLoader('Enviando e-mail', 'Disparando link seguro de redefinição de senha...');
+    showAppLoader('Enviando e-mail', 'Enviando link de redefinição...');
 
     try {
       await sendPasswordResetEmail(auth, verifiedEmail);
-      setSuccessMessage(
-        `Link de redefinição enviado para ${verifiedEmail}! Verifique sua caixa de entrada e a pasta de spam.`
-      );
+      setSuccessMessage(`Link enviado para ${verifiedEmail}. Verifique sua caixa de entrada.`);
     } catch (err: any) {
       let msg = 'Erro ao enviar e-mail de recuperação.';
       if (err?.code === 'auth/user-not-found') {
-        msg = 'Este e-mail ainda não possui acesso ativo na autenticação. Crie uma conta na aba Cadastrar.';
+        msg = 'E-mail sem acesso ativo.';
       } else if (err?.code === 'auth/invalid-email') {
         msg = 'E-mail inválido.';
       } else if (err?.code === 'auth/too-many-requests') {
-        msg = 'Muitas solicitações seguidas. Aguarde alguns minutos.';
+        msg = 'Muitas solicitações. Aguarde alguns minutos.';
       }
       setErrorMessage(msg);
     } finally {
@@ -540,7 +548,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
-  // Complete password reset via in-app oobCode
   const handleConfirmOobReset = async (e: React.FormEvent) => {
     e.preventDefault();
     resetMessages();
@@ -550,12 +557,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
       return;
     }
     if (newPassword !== confirmNewPassword) {
-      setErrorMessage('A confirmação da nova senha não confere.');
+      setErrorMessage('As senhas não conferem.');
       return;
     }
 
     setLoading(true);
-    showAppLoader('Redefinindo senha', 'Salvando sua nova senha...');
+    showAppLoader('Redefinindo senha', 'Salvando nova senha...');
 
     try {
       await confirmPasswordReset(auth, oobCode, newPassword);
@@ -563,12 +570,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
       setOobCode('');
       setNewPassword('');
       setConfirmNewPassword('');
-      setSuccessMessage('Nova senha cadastrada com sucesso! Faça login para continuar.');
+      setSuccessMessage('Nova senha cadastrada! Faça login para continuar.');
       backToLogin(verifiedEmail);
     } catch (err: any) {
       let msg = 'Não foi possível redefinir a senha.';
       if (['auth/expired-action-code', 'auth/invalid-action-code'].includes(err?.code)) {
-        msg = 'Este link expirou ou já foi utilizado. Solicite uma nova recuperação.';
+        msg = 'Link expirado ou já utilizado.';
       } else if (err?.code === 'auth/weak-password') {
         msg = 'A nova senha precisa ter pelo menos 6 caracteres.';
       }
@@ -583,443 +590,619 @@ export const LoginView: React.FC<LoginViewProps> = ({
     authMode === 'signup'
       ? 'Criar Conta'
       : authMode === 'signupOsint'
-      ? 'Criar Login OSINT'
+      ? 'Acesso OSINT'
       : authMode === 'recover'
-      ? 'Recuperar / Trocar Senha'
+      ? 'Recuperar Senha'
       : authMode === 'oobReset'
-      ? 'Cadastrar Nova Senha'
+      ? 'Nova Senha'
       : 'Acesso ao Sistema';
 
   const subtitleText =
-    authMode === 'signup'
-      ? 'Cadastre-se para acessar o sistema de produtos e clientes.'
-      : authMode === 'signupOsint'
-      ? 'Crie um acesso exclusivo para a aba de Inteligência Cadastral (OSINT), sem acesso a produtos, clientes ou cadastros.'
+    authMode === 'signupOsint'
+      ? 'Inteligência Cadastral'
       : authMode === 'recover'
-      ? 'Verifique seu e-mail no banco de usuários para trocar sua senha ou solicitar recuperação.'
+      ? 'Redefinição de acesso'
       : authMode === 'oobReset'
-      ? `Defina uma nova senha de acesso para ${verifiedEmail}.`
-      : 'Entre com a mesma conta do sistema original. Os dados só são carregados depois da autenticação e validação do perfil.';
+      ? verifiedEmail
+      : 'Produtos e Clientes';
 
   const displayedError = errorMessage || externalError;
   const isAuthFormMode =
     authMode === 'login' || authMode === 'signup' || authMode === 'signupOsint';
 
   return (
-    <div id="loginView" className="login-shell">
-      <div className="login-card">
-        <div className="brand justify-between">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="brand-mark shrink-0">PS</div>
-            <div className="min-w-0">
-              <h1 id="authTitle">{titleText}</h1>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                {authMode === 'signupOsint'
-                  ? 'Acesso Restrito — Inteligência Cadastral'
-                  : 'Busca de Produtos e Clientes'}
-              </div>
-            </div>
-          </div>
+    <MotionConfig reducedMotion="user">
+      <div
+        id="loginView"
+        className="min-h-screen w-full relative overflow-hidden flex items-center justify-center p-4 bg-slate-50 dark:bg-slate-950 transition-colors duration-300"
+      >
+        {/* Subtle ambient dot grid & soft radial light effects */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] dark:bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:22px_22px] opacity-65 [mask-image:radial-gradient(ellipse_at_center,black_40%,transparent_80%)]"
+        />
+        <motion.div
+          aria-hidden="true"
+          animate={{ opacity: [0.45, 0.7, 0.45], scale: [1, 1.06, 1] }}
+          transition={{ duration: 9, repeat: Infinity, ease: 'easeInOut' }}
+          className="pointer-events-none absolute -top-28 left-1/2 -translate-x-1/2 w-[520px] h-[320px] rounded-full bg-blue-500/12 dark:bg-blue-500/15 blur-3xl"
+        />
+
+        {/* Compact, centered glass card */}
+        <motion.div
+          initial={{ opacity: 0, y: 14, scale: 0.985 }}
+          animate={{ opacity: 1, y: 0, scale: 1 }}
+          transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+          className="relative z-10 w-full max-w-[376px] rounded-2xl border border-slate-200/85 dark:border-slate-800/90 bg-white/92 dark:bg-slate-900/90 backdrop-blur-xl shadow-[0_22px_55px_-14px_rgba(15,23,42,0.14)] dark:shadow-[0_24px_65px_-12px_rgba(0,0,0,0.68)] p-6 sm:p-7"
+        >
+          {/* Subtle top specular accent */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-10 top-0 h-px bg-gradient-to-r from-transparent via-blue-500/45 to-transparent"
+          />
+
+          {/* Compact theme toggle */}
           <button
             type="button"
             onClick={onToggleTheme}
-            title={theme === 'dark' ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+            title={theme === 'dark' ? 'Modo claro' : 'Modo noturno'}
             aria-label={theme === 'dark' ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
-            className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-slate-700 transition shrink-0 cursor-pointer"
+            className="absolute top-4 right-4 h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-800/80 text-slate-500 dark:text-amber-400 hover:text-slate-900 dark:hover:text-amber-300 hover:bg-slate-100 dark:hover:bg-slate-700/80 active:scale-95 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
             {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
-        </div>
 
-        <p id="authSubtitle">{subtitleText}</p>
-
-        {isAuthFormMode && (
-          <div className="auth-tabs">
-            <button
-              type="button"
-              className={`auth-tab ${authMode === 'login' ? 'active' : ''}`}
-              id="tabLogin"
-              onClick={() => {
-                setAuthMode('login');
-                setCreatedOsintAccount(null);
-                resetMessages();
-              }}
+          {/* Centered Brand + Title */}
+          <div className="flex flex-col items-center text-center mb-5">
+            <motion.div
+              whileHover={{ scale: 1.05, rotate: -2 }}
+              transition={{ duration: 0.18 }}
+              className="w-11 h-11 rounded-xl bg-gradient-to-br from-blue-600 to-blue-700 text-white font-['Plus_Jakarta_Sans',sans-serif] font-extrabold text-sm tracking-tight flex items-center justify-center shadow-[0_10px_22px_-6px_rgba(37,99,235,0.5)] ring-1 ring-blue-400/30 select-none"
             >
-              Entrar
-            </button>
-            <button
-              type="button"
-              className={`auth-tab ${authMode === 'signup' ? 'active' : ''}`}
-              id="tabSignup"
-              onClick={() => {
-                setAuthMode('signup');
-                setCreatedOsintAccount(null);
-                resetMessages();
-              }}
+              PS
+            </motion.div>
+            <h1
+              id="authTitle"
+              className="mt-3 text-[19px] font-bold tracking-tight text-slate-900 dark:text-slate-50 font-['Plus_Jakarta_Sans',sans-serif] leading-tight"
             >
-              Cadastrar
-            </button>
-            <button
-              type="button"
-              className={`auth-tab inline-flex items-center justify-center gap-1 ${
-                authMode === 'signupOsint' ? 'active' : ''
-              }`}
-              id="tabSignupOsint"
-              onClick={openOsintSignupMode}
+              {titleText}
+            </h1>
+            <span className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate max-w-full">
+              {subtitleText}
+            </span>
+          </div>
+
+          {/* Animated Segmented Control */}
+          {isAuthFormMode && (
+            <div
+              role="tablist"
+              aria-label="Modo de acesso"
+              className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-slate-800/85 border border-slate-200/60 dark:border-slate-700/60 mb-4"
             >
-              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-              <span>Acesso OSINT</span>
-            </button>
-          </div>
-        )}
-
-        {displayedError && (
-          <div id="loginError">
-            <div className="error">{displayedError}</div>
-          </div>
-        )}
-
-        {successMessage && (
-          <div id="loginSuccess">
-            <div className="success">{successMessage}</div>
-          </div>
-        )}
-
-        {authMode === 'signupOsint' && createdOsintAccount ? (
-          <div className="mt-3 space-y-3">
-            <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 space-y-2">
-              <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 text-xs font-extrabold">
-                <Lock className="w-4 h-4 shrink-0" />
-                <span>Acesso Bloqueado — Aguardando Liberação</span>
-              </div>
-              <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
-                <div>
-                  <span className="font-semibold">Responsável:</span> {createdOsintAccount.nome}
-                </div>
-                <div>
-                  <span className="font-semibold">E-mail:</span> {createdOsintAccount.email}
-                </div>
-                <div>
-                  <span className="font-semibold">Documento em users (UID):</span>{' '}
-                  <span className="font-mono text-[10px]">{createdOsintAccount.uid}</span>
-                </div>
-                <div>
-                  <span className="font-semibold">Identificação no banco:</span>{' '}
-                  <span className="font-mono text-[10px]">grupo: &quot;osint&quot;</span>
-                </div>
-                <div>
-                  <span className="font-semibold">Permissão após liberação:</span> Apenas Aba OSINT
-                </div>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              className="primary w-full"
-              onClick={() => backToLogin(createdOsintAccount.email)}
-            >
-              Voltar para o Login
-            </button>
-          </div>
-        ) : (
-          isAuthFormMode && (
-            <form onSubmit={handleSubmit}>
-              {authMode === 'signupOsint' && (
-                <div className="mb-2.5 px-3 py-2.5 rounded-xl bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 text-[11px] text-blue-800 dark:text-blue-200 flex items-start gap-2 leading-relaxed">
-                  <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
-                  <span>
-                    Este login terá acesso restrito <b>exclusivamente à aba OSINT</b>, sem acesso à pesquisa de produtos/clientes, identificação ou cadastros.
-                  </span>
-                </div>
-              )}
-
-              {(authMode === 'signup' || authMode === 'signupOsint') && (
-                <div id="signupExtra" className="signup-extra">
-                  <input
-                    id="signupName"
-                    type="text"
-                    placeholder="Seu nome"
-                    autoComplete="name"
-                    value={signupName}
-                    onChange={e => setSignupName(e.target.value)}
-                  />
-                  <input
-                    id="signupCompany"
-                    type="text"
-                    placeholder={authMode === 'signupOsint' ? 'Empresa / Setor' : 'Empresa'}
-                    value={signupCompany}
-                    onChange={e => setSignupCompany(e.target.value)}
-                  />
-                </div>
-              )}
-
-              <input
-                id="email"
-                type="email"
-                placeholder="E-mail"
-                autoComplete="username"
-                value={email}
-                onChange={e => setEmail(e.target.value)}
-              />
-
-              <input
-                id="password"
-                type="password"
-                placeholder="Senha (mínimo 6 caracteres)"
-                autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-              />
-
-              {authMode === 'signupOsint' && (
-                <input
-                  id="confirmOsintPassword"
-                  type="password"
-                  placeholder="Confirmar senha"
-                  autoComplete="new-password"
-                  value={confirmOsintPassword}
-                  onChange={e => setConfirmOsintPassword(e.target.value)}
-                />
-              )}
-
-              {authMode === 'login' && (
-                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '2px' }}>
-                  <button
-                    type="button"
-                    id="forgotPasswordBtn"
-                    className="login-link-btn"
-                    onClick={openRecoverMode}
-                  >
-                    Esqueci ou quero trocar minha senha
-                  </button>
-                </div>
-              )}
-
               <button
-                id="loginBtn"
-                className="primary"
-                style={{ width: '100%', marginTop: '8px' }}
-                type="submit"
-                disabled={loading}
+                type="button"
+                role="tab"
+                aria-selected={authMode === 'login'}
+                id="tabLogin"
+                onClick={() => {
+                  setAuthMode('login');
+                  setCreatedOsintAccount(null);
+                  setShowPassword(false);
+                  resetMessages();
+                }}
+                className={`relative z-10 h-8 px-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  authMode === 'login'
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
               >
-                {loading
-                  ? authMode === 'signupOsint'
-                    ? 'Criando acesso OSINT...'
-                    : authMode === 'signup'
-                    ? 'Criando...'
-                    : 'Entrando...'
-                  : authMode === 'signupOsint'
-                  ? 'Criar Login Exclusivo OSINT'
-                  : authMode === 'signup'
-                  ? 'Criar Conta'
-                  : 'Entrar no Sistema'}
+                {authMode === 'login' && (
+                  <motion.span
+                    layoutId="loginAuthTabPill"
+                    transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                    className="absolute inset-0 -z-10 rounded-lg bg-white dark:bg-slate-900 shadow-sm ring-1 ring-slate-200/80 dark:ring-slate-700"
+                  />
+                )}
+                Entrar
               </button>
 
-              {authMode === 'login' && (
-                <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800">
-                  <button
-                    id="createOsintLoginBtn"
-                    type="button"
-                    onClick={openOsintSignupMode}
-                    className="w-full h-10 px-3 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100/80 dark:hover:bg-blue-900/40 text-blue-700 dark:text-blue-300 text-xs font-bold inline-flex items-center justify-center gap-2 transition cursor-pointer"
-                  >
-                    <ShieldCheck className="w-4 h-4 shrink-0" />
-                    <span>Criar login exclusivo para aba OSINT</span>
-                  </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={authMode === 'signup'}
+                id="tabSignup"
+                onClick={() => {
+                  setAuthMode('signup');
+                  setCreatedOsintAccount(null);
+                  setShowPassword(false);
+                  resetMessages();
+                }}
+                className={`relative z-10 h-8 px-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  authMode === 'signup'
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {authMode === 'signup' && (
+                  <motion.span
+                    layoutId="loginAuthTabPill"
+                    transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                    className="absolute inset-0 -z-10 rounded-lg bg-white dark:bg-slate-900 shadow-sm ring-1 ring-slate-200/80 dark:ring-slate-700"
+                  />
+                )}
+                Cadastrar
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={authMode === 'signupOsint'}
+                id="tabSignupOsint"
+                onClick={openOsintSignupMode}
+                className={`relative z-10 h-8 px-2 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1 transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  authMode === 'signupOsint'
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {authMode === 'signupOsint' && (
+                  <motion.span
+                    layoutId="loginAuthTabPill"
+                    transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                    className="absolute inset-0 -z-10 rounded-lg bg-white dark:bg-slate-900 shadow-sm ring-1 ring-slate-200/80 dark:ring-slate-700"
+                  />
+                )}
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>OSINT</span>
+              </button>
+            </div>
+          )}
+
+          {/* Compact Feedback Messages */}
+          <AnimatePresence mode="sync">
+            {displayedError && (
+              <motion.div
+                id="loginError"
+                key="loginError"
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16 }}
+                className="mb-3 flex items-start gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50/90 dark:bg-rose-950/40 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+              >
+                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{displayedError}</span>
+              </motion.div>
+            )}
+
+            {successMessage && (
+              <motion.div
+                id="loginSuccess"
+                key="loginSuccess"
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.16 }}
+                className="mb-3 flex items-start gap-2 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/90 dark:bg-emerald-950/40 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{successMessage}</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          {/* OSINT Account Created Confirmation */}
+          {authMode === 'signupOsint' && createdOsintAccount ? (
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18 }}
+              className="space-y-3"
+            >
+              <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/75 dark:bg-amber-950/30 p-3 text-center space-y-1">
+                <div className="inline-flex items-center justify-center gap-1.5 text-amber-800 dark:text-amber-300 text-xs font-bold">
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>Aguardando Liberação</span>
                 </div>
-              )}
-            </form>
-          )
-        )}
+                <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                  {createdOsintAccount.nome} · {createdOsintAccount.email}
+                </div>
+              </div>
 
-        {authMode === 'recover' && (
-          <div>
-            {recoverStep === 'verify' ? (
-              <form onSubmit={handleVerifyEmailInDatabase}>
-                <input
-                  id="recoverEmail"
-                  type="email"
-                  placeholder="Digite o e-mail cadastrado"
-                  autoComplete="email"
-                  value={recoverEmail}
-                  onChange={e => setRecoverEmail(e.target.value)}
-                />
-
-                <button
-                  id="verifyEmailBtn"
-                  className="primary"
-                  style={{ width: '100%', marginTop: '8px' }}
-                  type="submit"
-                  disabled={loading}
+              <button
+                type="button"
+                className={primaryBtnClass}
+                onClick={() => backToLogin(createdOsintAccount.email)}
+              >
+                <span>Voltar para o Login</span>
+              </button>
+            </motion.div>
+          ) : (
+            isAuthFormMode && (
+              <AnimatePresence mode="wait">
+                <motion.form
+                  key={authMode}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+                  onSubmit={handleSubmit}
+                  className="space-y-2.5"
                 >
-                  {loading ? 'Verificando no banco...' : 'Verificar E-mail'}
-                </button>
-              </form>
-            ) : (
-              <div>
-                <div className="mt-2.5 mb-3 px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-between gap-2 text-xs">
-                  <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                    {verifiedEmail}
-                  </span>
-                  <button
-                    type="button"
-                    className="login-link-btn"
-                    style={{ fontSize: '11px', whiteSpace: 'nowrap' }}
-                    onClick={() => {
-                      resetMessages();
-                      setRecoverStep('verify');
-                    }}
-                  >
-                    Alterar
-                  </button>
-                </div>
+                  {(authMode === 'signup' || authMode === 'signupOsint') && (
+                    <div id="signupExtra" className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className={fieldWrapperClass}>
+                        <User className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                        <input
+                          id="signupName"
+                          type="text"
+                          placeholder="Nome"
+                          autoComplete="name"
+                          value={signupName}
+                          onChange={e => setSignupName(e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+                      <div className={fieldWrapperClass}>
+                        <Building2 className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                        <input
+                          id="signupCompany"
+                          type="text"
+                          placeholder={authMode === 'signupOsint' ? 'Setor' : 'Empresa'}
+                          value={signupCompany}
+                          onChange={e => setSignupCompany(e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+                    </div>
+                  )}
 
-                <div className="auth-tabs" style={{ marginBottom: '12px' }}>
-                  <button
-                    type="button"
-                    className={`auth-tab ${recoverAction === 'change' ? 'active' : ''}`}
-                    onClick={() => {
-                      setRecoverAction('change');
-                      resetMessages();
-                    }}
-                  >
-                    Trocar Senha
-                  </button>
-                  <button
-                    type="button"
-                    className={`auth-tab ${recoverAction === 'email' ? 'active' : ''}`}
-                    onClick={() => {
-                      setRecoverAction('email');
-                      resetMessages();
-                    }}
-                  >
-                    Recuperar por E-mail
-                  </button>
-                </div>
+                  <div className={fieldWrapperClass}>
+                    <Mail className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                    <input
+                      id="email"
+                      type="email"
+                      placeholder="E-mail"
+                      autoComplete="username"
+                      value={email}
+                      onChange={e => setEmail(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
 
-                {recoverAction === 'change' ? (
-                  <form onSubmit={handleDirectPasswordChange}>
+                  <div className={fieldWrapperClass}>
+                    <Lock className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
                     <input
-                      id="currentPassword"
-                      type="password"
-                      placeholder="Senha atual"
-                      autoComplete="current-password"
-                      value={currentPassword}
-                      onChange={e => setCurrentPassword(e.target.value)}
-                    />
-                    <input
-                      id="newPassword"
-                      type="password"
-                      placeholder="Nova senha (mínimo 6 caracteres)"
-                      autoComplete="new-password"
-                      value={newPassword}
-                      onChange={e => setNewPassword(e.target.value)}
-                    />
-                    <input
-                      id="confirmNewPassword"
-                      type="password"
-                      placeholder="Confirmar nova senha"
-                      autoComplete="new-password"
-                      value={confirmNewPassword}
-                      onChange={e => setConfirmNewPassword(e.target.value)}
+                      id="password"
+                      type={showPassword ? 'text' : 'password'}
+                      placeholder="Senha"
+                      autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      className={passwordInputClass}
                     />
                     <button
-                      id="saveNewPasswordBtn"
-                      className="primary"
-                      style={{ width: '100%', marginTop: '8px' }}
+                      type="button"
+                      onClick={() => setShowPassword(prev => !prev)}
+                      aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
+                      className="absolute right-2.5 h-7 w-7 inline-flex items-center justify-center rounded-md text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300 transition-colors cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+
+                  {authMode === 'signupOsint' && (
+                    <div className={fieldWrapperClass}>
+                      <Lock className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                      <input
+                        id="confirmOsintPassword"
+                        type={showPassword ? 'text' : 'password'}
+                        placeholder="Confirmar senha"
+                        autoComplete="new-password"
+                        value={confirmOsintPassword}
+                        onChange={e => setConfirmOsintPassword(e.target.value)}
+                        className={inputClass}
+                      />
+                    </div>
+                  )}
+
+                  <div className="pt-1">
+                    <button
+                      id="loginBtn"
+                      className={primaryBtnClass}
                       type="submit"
                       disabled={loading}
                     >
-                      {loading ? 'Salvando nova senha...' : 'Salvar Nova Senha'}
+                      <span
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 -translate-x-full group-hover:translate-x-full transition-transform duration-700 bg-gradient-to-r from-transparent via-white/20 to-transparent"
+                      />
+                      {loading ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>
+                            {authMode === 'signupOsint'
+                              ? 'Criando...'
+                              : authMode === 'signup'
+                              ? 'Criando...'
+                              : 'Entrando...'}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            {authMode === 'signupOsint'
+                              ? 'Criar Acesso OSINT'
+                              : authMode === 'signup'
+                              ? 'Criar Conta'
+                              : 'Entrar'}
+                          </span>
+                          <ArrowRight className="w-3.5 h-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
+                        </>
+                      )}
                     </button>
-                  </form>
-                ) : (
-                  <div className="mt-1.5">
-                    <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed mb-2.5">
-                      Caso tenha esquecido sua senha atual, enviaremos um link seguro de redefinição para{' '}
-                      <b>{verifiedEmail}</b>.
+                  </div>
+
+                  {authMode === 'login' && (
+                    <div className="pt-1 flex justify-center">
+                      <button
+                        type="button"
+                        id="forgotPasswordBtn"
+                        onClick={openRecoverMode}
+                        className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer py-1 whitespace-nowrap"
+                      >
+                        Esqueci ou trocar senha
+                      </button>
                     </div>
+                  )}
+                </motion.form>
+              </AnimatePresence>
+            )
+          )}
+
+          {/* Recover / Password Change Mode */}
+          {authMode === 'recover' && (
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.16 }}
+              className="space-y-3"
+            >
+              {recoverStep === 'verify' ? (
+                <form onSubmit={handleVerifyEmailInDatabase} className="space-y-3">
+                  <div className={fieldWrapperClass}>
+                    <Mail className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                    <input
+                      id="recoverEmail"
+                      type="email"
+                      placeholder="E-mail cadastrado"
+                      autoComplete="email"
+                      value={recoverEmail}
+                      onChange={e => setRecoverEmail(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+
+                  <button
+                    id="verifyEmailBtn"
+                    className={primaryBtnClass}
+                    type="submit"
+                    disabled={loading}
+                  >
+                    {loading ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Verificando...</span>
+                      </>
+                    ) : (
+                      <span>Continuar</span>
+                    )}
+                  </button>
+                </form>
+              ) : (
+                <div className="space-y-3">
+                  <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80 flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">
+                      {verifiedEmail}
+                    </span>
+                    <button
+                      type="button"
+                      className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                      onClick={() => {
+                        resetMessages();
+                        setRecoverStep('verify');
+                      }}
+                    >
+                      Alterar
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/85 border border-slate-200/60 dark:border-slate-700/60">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecoverAction('change');
+                        resetMessages();
+                      }}
+                      className={`h-8 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                        recoverAction === 'change'
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Trocar Senha
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecoverAction('email');
+                        resetMessages();
+                      }}
+                      className={`h-8 rounded-lg text-xs font-semibold whitespace-nowrap transition-all cursor-pointer ${
+                        recoverAction === 'email'
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Enviar Link
+                    </button>
+                  </div>
+
+                  {recoverAction === 'change' ? (
+                    <form onSubmit={handleDirectPasswordChange} className="space-y-2.5">
+                      <div className={fieldWrapperClass}>
+                        <Lock className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                        <input
+                          id="currentPassword"
+                          type="password"
+                          placeholder="Senha atual"
+                          autoComplete="current-password"
+                          value={currentPassword}
+                          onChange={e => setCurrentPassword(e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+                      <div className={fieldWrapperClass}>
+                        <Lock className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                        <input
+                          id="newPassword"
+                          type="password"
+                          placeholder="Nova senha"
+                          autoComplete="new-password"
+                          value={newPassword}
+                          onChange={e => setNewPassword(e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+                      <div className={fieldWrapperClass}>
+                        <Lock className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                        <input
+                          id="confirmNewPassword"
+                          type="password"
+                          placeholder="Confirmar nova senha"
+                          autoComplete="new-password"
+                          value={confirmNewPassword}
+                          onChange={e => setConfirmNewPassword(e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+                      <button
+                        id="saveNewPasswordBtn"
+                        className={primaryBtnClass}
+                        type="submit"
+                        disabled={loading}
+                      >
+                        {loading ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Salvando...</span>
+                          </>
+                        ) : (
+                          <span>Salvar Nova Senha</span>
+                        )}
+                      </button>
+                    </form>
+                  ) : (
                     <button
                       id="sendResetEmailBtn"
-                      className="primary"
-                      style={{ width: '100%' }}
+                      className={primaryBtnClass}
                       type="button"
                       disabled={loading}
                       onClick={handleSendResetEmail}
                     >
-                      {loading ? 'Enviando...' : 'Enviar Link de Redefinição'}
+                      {loading ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Enviando...</span>
+                        </>
+                      ) : (
+                        <span>Enviar Link por E-mail</span>
+                      )}
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
+              )}
+
+              <div className="pt-1 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => backToLogin(verifiedEmail || recoverEmail)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer py-1"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Voltar para o login</span>
+                </button>
               </div>
-            )}
-
-            <div style={{ marginTop: '12px', textAlign: 'center' }}>
-              <button
-                type="button"
-                className="login-link-btn"
-                onClick={() => backToLogin(verifiedEmail || recoverEmail)}
-              >
-                ← Voltar para o login
-              </button>
-            </div>
-          </div>
-        )}
-
-        {authMode === 'oobReset' && (
-          <form onSubmit={handleConfirmOobReset}>
-            <input
-              id="oobNewPassword"
-              type="password"
-              placeholder="Nova senha (mínimo 6 caracteres)"
-              autoComplete="new-password"
-              value={newPassword}
-              onChange={e => setNewPassword(e.target.value)}
-            />
-            <input
-              id="oobConfirmNewPassword"
-              type="password"
-              placeholder="Confirmar nova senha"
-              autoComplete="new-password"
-              value={confirmNewPassword}
-              onChange={e => setConfirmNewPassword(e.target.value)}
-            />
-            <button
-              id="confirmOobResetBtn"
-              className="primary"
-              style={{ width: '100%', marginTop: '8px' }}
-              type="submit"
-              disabled={loading}
-            >
-              {loading ? 'Salvando...' : 'Cadastrar Nova Senha'}
-            </button>
-            <div style={{ marginTop: '12px', textAlign: 'center' }}>
-              <button
-                type="button"
-                className="login-link-btn"
-                onClick={() => {
-                  window.history.replaceState({}, '', window.location.pathname);
-                  backToLogin(verifiedEmail);
-                }}
-              >
-                ← Voltar para o login
-              </button>
-            </div>
-          </form>
-        )}
-
-        <div className="hint">
-          {authMode === 'signupOsint' ? (
-            <>
-              Por segurança, todo novo cadastro inicia <b>Bloqueado</b> na coleção <b>users</b> (identificado como <b>osint</b>). Após o administrador liberar seu status no Firebase, o login dará acesso apenas à aba <b>OSINT</b>.
-            </>
-          ) : (
-            <>
-              Todo novo cadastro (comum ou <b>Acesso OSINT</b>) inicia com status <b>bloqueado</b> na coleção <b>users</b> até que o administrador faça a liberação no Firebase.
-            </>
+            </motion.div>
           )}
-        </div>
+
+          {/* OOB Password Reset Mode */}
+          {authMode === 'oobReset' && (
+            <motion.form
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.16 }}
+              onSubmit={handleConfirmOobReset}
+              className="space-y-2.5"
+            >
+              <div className={fieldWrapperClass}>
+                <Lock className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                <input
+                  id="oobNewPassword"
+                  type="password"
+                  placeholder="Nova senha"
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onChange={e => setNewPassword(e.target.value)}
+                  className={inputClass}
+                />
+              </div>
+              <div className={fieldWrapperClass}>
+                <Lock className="w-4 h-4 absolute left-3 text-slate-400 dark:text-slate-500 group-focus-within:text-blue-600 dark:group-focus-within:text-blue-400 transition-colors pointer-events-none" />
+                <input
+                  id="oobConfirmNewPassword"
+                  type="password"
+                  placeholder="Confirmar nova senha"
+                  autoComplete="new-password"
+                  value={confirmNewPassword}
+                  onChange={e => setConfirmNewPassword(e.target.value)}
+                  className={inputClass}
+                />
+              </div>
+              <div className="pt-1">
+                <button
+                  id="confirmOobResetBtn"
+                  className={primaryBtnClass}
+                  type="submit"
+                  disabled={loading}
+                >
+                  {loading ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Salvando...</span>
+                    </>
+                  ) : (
+                    <span>Salvar Nova Senha</span>
+                  )}
+                </button>
+              </div>
+              <div className="pt-1 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    window.history.replaceState({}, '', window.location.pathname);
+                    backToLogin(verifiedEmail);
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer py-1"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Voltar para o login</span>
+                </button>
+              </div>
+            </motion.form>
+          )}
+        </motion.div>
       </div>
-    </div>
+    </MotionConfig>
   );
 };

@@ -28,7 +28,12 @@ import {
   Users,
   Scale,
   FileSearch,
-  Plus
+  Plus,
+  Layers,
+  KeyRound,
+  Server,
+  Send,
+  Fingerprint
 } from 'lucide-react';
 import './OsintTool.css';
 
@@ -78,13 +83,141 @@ interface OsintModuleResult {
   error?: string;
 }
 
+interface EmailAggregateData {
+  email: string;
+  domain: string;
+  md5?: string;
+  isCorporateDomain: boolean;
+  validation: {
+    mxValid: boolean;
+    mailProvider: string;
+    mxHosts: string[];
+    disposable: boolean;
+    didYouMean: string | null;
+    spfPresent: boolean;
+    spfRecord?: string | null;
+    dmarcPresent: boolean;
+    dmarcRecord?: string | null;
+  };
+  identity: {
+    displayName: string | null;
+    preferredUsername: string | null;
+    avatarUrl: string | null;
+    location: string | null;
+    bio: string | null;
+    gravatarUrl: string | null;
+    gravatarAccounts: Array<{ shortname: string; username: string; url: string }>;
+    githubUsers: Array<{ login: string; avatarUrl: string; profileUrl: string; type: string }>;
+  };
+  breaches: {
+    xposedCount: number;
+    xposedRiskLabel: string;
+    xposedRiskScore: number | null;
+    xposedBreaches: Array<{ name: string; domain: string; date: string; records: number; dataExposed: string }>;
+    xposedExposedData: string[];
+    hudsonRockCompromised: boolean;
+    hudsonRockStealersCount: number;
+    hudsonRockMessage: string;
+  };
+  reputation: {
+    available: boolean;
+    reputation: string | null;
+    suspicious: boolean | null;
+    references: number | null;
+    blacklisted: boolean | null;
+    profiles: string[];
+  };
+  domainIntel: {
+    isBrDomain: boolean;
+    registroBrStatus: string | null;
+    registroBrExpiresAt: string | null;
+    registroBrHosts: string[];
+  };
+  freeConnectors: Array<{ label: string; url: string }>;
+  sourcesStatus: Array<{ id: string; name: string; status: string; durationMs: number; summary: string }>;
+}
+
+interface PhoneAggregateData {
+  phone: string;
+  cleanDigits: string;
+  isBrazil: boolean;
+  dddInfo: {
+    ddd: string;
+    state: string;
+    citiesCount: number;
+    citiesSample: string[];
+  } | null;
+  carrierIntel: {
+    carrier: string | null;
+    lineType: string;
+    liveApiConfigured: boolean;
+    portabilityNote: string;
+  };
+  anatelHeuristic: {
+    category: string;
+    ddd: string | null;
+  };
+  messagingPresence: {
+    whatsappDirectUrl: string;
+    telegramDirectUrl: string;
+    dorkVariants: string[];
+  };
+  freeConnectors: Array<{ label: string; url: string }>;
+  sourcesStatus: Array<{ id: string; name: string; status: string; durationMs: number; summary: string }>;
+}
+
+interface PaidOsintReport {
+  query: {
+    nome: string;
+    cnpj: string;
+    cep: string;
+    email: string;
+    telefone: string;
+  };
+  configuredProvidersCount: number;
+  liveExecutions: Array<{
+    id: string;
+    name: string;
+    status: 'success' | 'error';
+    durationMs: number;
+    data: any;
+    error?: string;
+  }>;
+  paidCatalog: Array<{
+    id: string;
+    name: string;
+    category: string;
+    pricing: string;
+    configuredInServer: boolean;
+    unlocksWhat: string;
+    launchUrl: string;
+  }>;
+}
+
+interface FreeResearchSnapshot {
+  discoveredEmails: string[];
+  discoveredPhones: string[];
+  discoveredCnpjs: string[];
+  discoveredNames: string[];
+  breachCount: number;
+  mailProvider?: string;
+  dddState?: string;
+  localMatchesCount: number;
+  summaryBullets: string[];
+}
+
 interface OsintResultTab {
   id: string;
   title: string;
+  tabKind?: 'free' | 'paid';
+  sourceTabId?: string;
   fields: ScanFields;
   scanning: boolean;
   matrix: MatrixEntry[];
   results: OsintModuleResult[];
+  freeSnapshot?: FreeResearchSnapshot;
+  paidReport?: PaidOsintReport | null;
+  paidError?: string | null;
   protocolId: string;
   protocolTimestamp: string;
 }
@@ -205,6 +338,17 @@ const toWhatsappHref = (phone: string): string => {
   if (digits.startsWith('55') && digits.length >= 12) return `https://wa.me/${digits}`;
   if (digits.length === 10 || digits.length === 11) return `https://wa.me/55${digits}`;
   return `https://wa.me/${digits}`;
+};
+
+const safeHttpUrl = (raw?: string | null): string => {
+  const val = String(raw || '').trim();
+  if (!val) return '';
+  try {
+    const parsed = new URL(val);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : '';
+  } catch {
+    return '';
+  }
 };
 
 const extractField = (row: DataRow, candidates: string[]): string => {
@@ -823,33 +967,149 @@ export const OsintTool: React.FC<OsintToolProps> = ({
 
       if (shouldRunEmail) {
         planned.push({
-          id: 'mailcheck',
-          name: 'MailCheck.ai (Email)',
+          id: 'email_aggregate',
+          name: 'Agregação Gratuita E-mail (Breaches, Gravatar, GitHub, DNS)',
           category: 'EMAIL',
           run: async () => {
             const t0 = performance.now();
             try {
-              const res = await fetch(`https://api.mailcheck.ai/email/${encodeURIComponent(cleanEmail)}`);
-              const data = await res.json().catch(() => ({}));
-              if (!res.ok) {
-                throw new Error(data?.error || `HTTP ${res.status}`);
+              const res = await fetch('/api/osint/email-aggregate', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email: cleanEmail })
+              });
+
+              if (res.ok) {
+                const payload = await res.json().catch(() => ({}));
+                const aggData: EmailAggregateData = payload?.data || payload;
+                const breachCount = aggData?.breaches?.xposedCount || 0;
+                const mxStatus = aggData?.validation?.mxValid
+                  ? aggData.validation.mailProvider || 'MX ativo'
+                  : 'Sem MX';
+                updateTabMatrixStatus(
+                  tabId,
+                  'email_aggregate',
+                  'success',
+                  `${mxStatus} · ${breachCount} vazamento(s)`
+                );
+                return {
+                  id: 'email_aggregate',
+                  name: 'Agregação Gratuita E-mail (Breaches, Gravatar, GitHub, DNS)',
+                  category: 'EMAIL',
+                  status: 'success',
+                  tag: 'Via Proxy',
+                  durationMs: Math.round(performance.now() - t0),
+                  data: aggData
+                };
               }
-              updateTabMatrixStatus(tabId, 'mailcheck', 'success', data.mx ? 'MX válido' : 'Sem registro MX');
-              return {
-                id: 'mailcheck',
-                name: 'MailCheck.ai (Email)',
-                category: 'EMAIL',
-                status: 'success',
-                tag: 'Direto',
-                durationMs: Math.round(performance.now() - t0),
-                data
-              };
+
+              if (res.status !== 404 && res.status !== 405) {
+                const errBody = await res.json().catch(() => ({}));
+                throw new Error(errBody?.error || `HTTP ${res.status}`);
+              }
+              throw new Error('PROXY_UNAVAILABLE');
             } catch (err: any) {
-              const msg = err?.message || 'Erro ao validar domínio de e-mail';
-              updateTabMatrixStatus(tabId, 'mailcheck', 'error', msg);
+              if (err?.message === 'PROXY_UNAVAILABLE' || err?.name === 'TypeError') {
+                // Direct client-side fallback when proxy is absent
+                const domain = cleanEmail.split('@')[1] || '';
+                const [mcRes, xoRes, dnsRes] = await Promise.allSettled([
+                  fetch(`https://api.mailcheck.ai/email/${encodeURIComponent(cleanEmail)}`).then(r => r.json()),
+                  fetch(`https://api.xposedornot.com/v1/breach-analytics?email=${encodeURIComponent(cleanEmail)}`).then(r =>
+                    r.ok ? r.json() : null
+                  ),
+                  fetch(`https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=MX`).then(r => r.json())
+                ]);
+                const mc = mcRes.status === 'fulfilled' ? mcRes.value : {};
+                const xo = xoRes.status === 'fulfilled' ? xoRes.value : null;
+                const dns = dnsRes.status === 'fulfilled' ? dnsRes.value : null;
+                const mxHosts: string[] = Array.isArray(dns?.Answer)
+                  ? dns.Answer.map((a: any) => String(a?.data || '').split(/\s+/).pop()?.replace(/\.$/, '') || '').filter(Boolean)
+                  : [];
+                const breaches = Array.isArray(xo?.ExposedBreaches?.breaches_details)
+                  ? xo.ExposedBreaches.breaches_details
+                  : [];
+
+                const fallbackAgg: EmailAggregateData = {
+                  email: cleanEmail,
+                  domain,
+                  isCorporateDomain: !['gmail.com', 'hotmail.com', 'outlook.com', 'yahoo.com'].includes(domain),
+                  validation: {
+                    mxValid: Boolean(mc?.mx ?? mxHosts.length > 0),
+                    mailProvider: mxHosts[0] || (mc?.mx ? 'MX Ativo' : 'Sem MX'),
+                    mxHosts,
+                    disposable: Boolean(mc?.disposable),
+                    didYouMean: mc?.did_you_mean || null,
+                    spfPresent: false,
+                    dmarcPresent: false
+                  },
+                  identity: {
+                    displayName: null,
+                    preferredUsername: null,
+                    avatarUrl: null,
+                    location: null,
+                    bio: null,
+                    gravatarUrl: null,
+                    gravatarAccounts: [],
+                    githubUsers: []
+                  },
+                  breaches: {
+                    xposedCount: breaches.length,
+                    xposedRiskLabel: breaches.length > 0 ? 'Exposto' : 'Sem registros',
+                    xposedRiskScore: null,
+                    xposedBreaches: breaches.slice(0, 10).map((b: any) => ({
+                      name: String(b.breach || b.domain || 'Breach'),
+                      domain: String(b.domain || ''),
+                      date: String(b.xposed_date || ''),
+                      records: Number(b.xposed_records || 0),
+                      dataExposed: String(b.xposed_data || '')
+                    })),
+                    xposedExposedData: [],
+                    hudsonRockCompromised: false,
+                    hudsonRockStealersCount: 0,
+                    hudsonRockMessage: ''
+                  },
+                  reputation: {
+                    available: false,
+                    reputation: null,
+                    suspicious: null,
+                    references: null,
+                    blacklisted: null,
+                    profiles: []
+                  },
+                  domainIntel: {
+                    isBrDomain: domain.endsWith('.br'),
+                    registroBrStatus: null,
+                    registroBrExpiresAt: null,
+                    registroBrHosts: []
+                  },
+                  freeConnectors: [
+                    { label: 'Epieos (Google / Reviews)', url: `https://epieos.com/?q=${encodeURIComponent(cleanEmail)}&t=email` },
+                    { label: 'Holehe Web (+120 sites)', url: 'https://tools.epieos.com/holehe.php' },
+                    { label: 'Have I Been Pwned', url: `https://haveibeenpwned.com/account/${encodeURIComponent(cleanEmail)}` },
+                    { label: 'Google Dorks', url: `https://www.google.com/search?q=${encodeURIComponent(`"${cleanEmail}"`)}` }
+                  ],
+                  sourcesStatus: [
+                    { id: 'mailcheck', name: 'MailCheck.ai', status: 'ok', durationMs: Math.round(performance.now() - t0), summary: mc?.mx ? 'MX válido' : 'Sem MX' },
+                    { id: 'xposedornot', name: 'XposedOrNot', status: xo ? 'ok' : 'empty', durationMs: Math.round(performance.now() - t0), summary: `${breaches.length} vazamento(s)` }
+                  ]
+                };
+                updateTabMatrixStatus(tabId, 'email_aggregate', 'success', `Direto · ${breaches.length} vazamento(s)`);
+                return {
+                  id: 'email_aggregate',
+                  name: 'Agregação Gratuita E-mail (Breaches, Gravatar, GitHub, DNS)',
+                  category: 'EMAIL',
+                  status: 'success',
+                  tag: 'Direto',
+                  durationMs: Math.round(performance.now() - t0),
+                  data: fallbackAgg
+                };
+              }
+
+              const msg = err?.message || 'Erro na agregação de e-mail';
+              updateTabMatrixStatus(tabId, 'email_aggregate', 'error', msg);
               return {
-                id: 'mailcheck',
-                name: 'MailCheck.ai (Email)',
+                id: 'email_aggregate',
+                name: 'Agregação Gratuita E-mail (Breaches, Gravatar, GitHub, DNS)',
                 category: 'EMAIL',
                 status: 'error',
                 tag: 'Falha',
@@ -863,62 +1123,208 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       }
 
       if (shouldRunPhone) {
-        planned.push({
-          id: 'phone_validator',
-          name: 'Validador de Telefone (libphonenumber)',
-          category: 'TELEFONE',
-          run: async () => {
-            const t0 = performance.now();
-            try {
-              const parsed = parsePhoneNumberFromString(rawPhone, 'BR');
-              if (!parsed) {
-                throw new Error('Não foi possível interpretar o número de telefone informado.');
+        let parsedCountry = 'BR';
+        let parsedE164 = '';
+        let parsedNational = '';
+        let parsedType = '';
+        try {
+          const pre = parsePhoneNumberFromString(rawPhone, 'BR');
+          if (pre) {
+            parsedCountry = pre.country || 'BR';
+            parsedE164 = pre.number || '';
+            parsedNational = pre.formatNational();
+            parsedType = pre.getType() || '';
+          }
+        } catch {
+          // ignore pre-parse errors
+        }
+
+        planned.push(
+          {
+            id: 'phone_validator',
+            name: 'Validador de Telefone (libphonenumber)',
+            category: 'TELEFONE',
+            run: async () => {
+              const t0 = performance.now();
+              try {
+                const parsed = parsePhoneNumberFromString(rawPhone, 'BR');
+                if (!parsed) {
+                  throw new Error('Não foi possível interpretar o número de telefone informado.');
+                }
+                const e164 = parsed.number || '';
+                const cleanNum = e164.replace(/\D/g, '') || cleanDigits(rawPhone);
+                const payload = {
+                  input: rawPhone,
+                  valid: parsed.isValid(),
+                  possible: parsed.isPossible(),
+                  national: parsed.formatNational(),
+                  international: parsed.formatInternational(),
+                  e164,
+                  country: parsed.country || 'BR',
+                  type: parsed.getType() || 'INDETERMINADO',
+                  whatsappUrl: cleanNum ? `https://wa.me/${cleanNum}` : ''
+                };
+                updateTabMatrixStatus(
+                  tabId,
+                  'phone_validator',
+                  payload.valid ? 'success' : 'error',
+                  payload.valid ? payload.national : 'Número inválido'
+                );
+                return {
+                  id: 'phone_validator',
+                  name: 'Validador de Telefone (libphonenumber)',
+                  category: 'TELEFONE',
+                  status: payload.valid ? 'success' : 'error',
+                  tag: payload.valid ? 'Direto' : 'Falha',
+                  durationMs: Math.round(performance.now() - t0),
+                  data: payload,
+                  error: payload.valid ? undefined : 'Número fora do padrão válido para o país'
+                };
+              } catch (err: any) {
+                const msg = err?.message || 'Erro ao validar telefone';
+                updateTabMatrixStatus(tabId, 'phone_validator', 'error', msg);
+                return {
+                  id: 'phone_validator',
+                  name: 'Validador de Telefone (libphonenumber)',
+                  category: 'TELEFONE',
+                  status: 'error',
+                  tag: 'Falha',
+                  durationMs: Math.round(performance.now() - t0),
+                  data: null,
+                  error: msg
+                };
               }
-              const e164 = parsed.number || '';
-              const cleanNum = e164.replace(/\D/g, '') || cleanDigits(rawPhone);
-              const payload = {
-                input: rawPhone,
-                valid: parsed.isValid(),
-                possible: parsed.isPossible(),
-                national: parsed.formatNational(),
-                international: parsed.formatInternational(),
-                e164,
-                country: parsed.country || 'BR',
-                type: parsed.getType() || 'INDETERMINADO',
-                whatsappUrl: cleanNum ? `https://wa.me/${cleanNum}` : ''
-              };
-              updateTabMatrixStatus(
-                tabId,
-                'phone_validator',
-                payload.valid ? 'success' : 'error',
-                payload.valid ? payload.national : 'Número inválido'
-              );
-              return {
-                id: 'phone_validator',
-                name: 'Validador de Telefone (libphonenumber)',
-                category: 'TELEFONE',
-                status: payload.valid ? 'success' : 'error',
-                tag: payload.valid ? 'Direto' : 'Falha',
-                durationMs: Math.round(performance.now() - t0),
-                data: payload,
-                error: payload.valid ? undefined : 'Número fora do padrão válido para o país'
-              };
-            } catch (err: any) {
-              const msg = err?.message || 'Erro ao validar telefone';
-              updateTabMatrixStatus(tabId, 'phone_validator', 'error', msg);
-              return {
-                id: 'phone_validator',
-                name: 'Validador de Telefone (libphonenumber)',
-                category: 'TELEFONE',
-                status: 'error',
-                tag: 'Falha',
-                durationMs: Math.round(performance.now() - t0),
-                data: null,
-                error: msg
-              };
+            }
+          },
+          {
+            id: 'phone_aggregate',
+            name: 'Agregação Gratuita Telefone (DDD, Região, Anatel & Dorks)',
+            category: 'TELEFONE',
+            run: async () => {
+              const t0 = performance.now();
+              try {
+                const res = await fetch('/api/osint/phone-aggregate', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    phone: rawPhone,
+                    country: parsedCountry,
+                    e164: parsedE164,
+                    national: parsedNational,
+                    type: parsedType
+                  })
+                });
+                if (res.ok) {
+                  const payload = await res.json().catch(() => ({}));
+                  const aggData: PhoneAggregateData = payload?.data || payload;
+                  const stateSummary = aggData?.dddInfo?.state
+                    ? `DDD ${aggData.dddInfo.ddd} (${aggData.dddInfo.state})`
+                    : aggData?.anatelHeuristic?.category || 'Consultado';
+                  updateTabMatrixStatus(tabId, 'phone_aggregate', 'success', stateSummary);
+                  return {
+                    id: 'phone_aggregate',
+                    name: 'Agregação Gratuita Telefone (DDD, Região, Anatel & Dorks)',
+                    category: 'TELEFONE',
+                    status: 'success',
+                    tag: 'Via Proxy',
+                    durationMs: Math.round(performance.now() - t0),
+                    data: aggData
+                  };
+                }
+                if (res.status !== 404 && res.status !== 405) {
+                  const errBody = await res.json().catch(() => ({}));
+                  throw new Error(errBody?.error || `HTTP ${res.status}`);
+                }
+                throw new Error('PROXY_UNAVAILABLE');
+              } catch (err: any) {
+                if (err?.message === 'PROXY_UNAVAILABLE' || err?.name === 'TypeError') {
+                  const digits = cleanDigits(rawPhone);
+                  const brDigits = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+                  const ddd = brDigits.length >= 10 ? brDigits.slice(0, 2) : '';
+                  let dddData: any = null;
+                  if (/^\d{2}$/.test(ddd)) {
+                    try {
+                      const dRes = await fetch(`https://brasilapi.com.br/api/ddd/v1/${ddd}`);
+                      if (dRes.ok) dddData = await dRes.json();
+                    } catch {
+                      // ignore
+                    }
+                  }
+                  const waDigits = brDigits.length >= 10 ? `55${brDigits}` : digits;
+                  const fallbackPhone: PhoneAggregateData = {
+                    phone: rawPhone,
+                    cleanDigits: digits,
+                    isBrazil: parsedCountry === 'BR' || brDigits.length >= 10,
+                    dddInfo: dddData
+                      ? {
+                          ddd,
+                          state: String(dddData.state || ''),
+                          citiesCount: Array.isArray(dddData.cities) ? dddData.cities.length : 0,
+                          citiesSample: Array.isArray(dddData.cities) ? dddData.cities.slice(0, 12) : []
+                        }
+                      : null,
+                    carrierIntel: {
+                      carrier: null,
+                      lineType: parsedType || 'Indeterminado',
+                      liveApiConfigured: false,
+                      portabilityNote: 'Consulte a ABR Telecom para confirmar operadora atual após portabilidade.'
+                    },
+                    anatelHeuristic: {
+                      category: parsedType || 'Telefonia Brasil',
+                      ddd: ddd || null
+                    },
+                    messagingPresence: {
+                      whatsappDirectUrl: `https://wa.me/${waDigits}`,
+                      telegramDirectUrl: `https://t.me/+${waDigits}`,
+                      dorkVariants: [`"${rawPhone}"`, `"${digits}"`]
+                    },
+                    freeConnectors: [
+                      { label: 'ABR Telecom (Portabilidade)', url: 'https://consultanumero.abrtelecom.com.br/' },
+                      { label: 'WhatsApp Direto', url: `https://wa.me/${waDigits}` },
+                      { label: 'Telegram Direto', url: `https://t.me/+${waDigits}` }
+                    ],
+                    sourcesStatus: [
+                      {
+                        id: 'brasilapi_ddd',
+                        name: `BrasilAPI DDD ${ddd}`,
+                        status: dddData ? 'ok' : 'empty',
+                        durationMs: Math.round(performance.now() - t0),
+                        summary: dddData ? `${dddData.state}` : 'Sem dados'
+                      }
+                    ]
+                  };
+                  updateTabMatrixStatus(
+                    tabId,
+                    'phone_aggregate',
+                    'success',
+                    dddData?.state ? `DDD ${ddd} (${dddData.state})` : 'Direto concluído'
+                  );
+                  return {
+                    id: 'phone_aggregate',
+                    name: 'Agregação Gratuita Telefone (DDD, Região, Anatel & Dorks)',
+                    category: 'TELEFONE',
+                    status: 'success',
+                    tag: 'Direto',
+                    durationMs: Math.round(performance.now() - t0),
+                    data: fallbackPhone
+                  };
+                }
+                const msg = err?.message || 'Erro na agregação de telefone';
+                updateTabMatrixStatus(tabId, 'phone_aggregate', 'error', msg);
+                return {
+                  id: 'phone_aggregate',
+                  name: 'Agregação Gratuita Telefone (DDD, Região, Anatel & Dorks)',
+                  category: 'TELEFONE',
+                  status: 'error',
+                  tag: 'Falha',
+                  durationMs: Math.round(performance.now() - t0),
+                  data: null,
+                  error: msg
+                };
+              }
             }
           }
-        });
+        );
       }
 
       if (planned.length === 0) {
@@ -940,6 +1346,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       const newTab: OsintResultTab = {
         id: tabId,
         title: buildTabTitle(scanFields),
+        tabKind: 'free',
         fields: scanFields,
         scanning: true,
         matrix: planned.map(m => ({
@@ -1166,6 +1573,303 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       telefone: '',
       activeTab: 'socio'
     });
+  };
+
+  const handleInvestigateEmail = (targetEmail: string) => {
+    const clean = targetEmail.trim();
+    if (!clean || !clean.includes('@')) return;
+    executeScan({
+      nome: '',
+      cnpj: '',
+      cep: '',
+      email: clean,
+      telefone: '',
+      activeTab: 'email'
+    });
+  };
+
+  const handleInvestigatePhone = (targetPhone: string) => {
+    const clean = targetPhone.trim();
+    if (!clean) return;
+    executeScan({
+      nome: '',
+      cnpj: '',
+      cep: '',
+      email: '',
+      telefone: clean,
+      activeTab: 'telefone'
+    });
+  };
+
+  const runPaidInvestigation = useCallback(
+    async (tabId: string, fields: ScanFields) => {
+      setOpenTabs(prev =>
+        prev.map(t => (t.id === tabId ? { ...t, scanning: true, paidError: null, fields } : t))
+      );
+
+      try {
+        const res = await fetch('/api/osint/paid-investigate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            nome: fields.nome,
+            cnpj: fields.cnpj,
+            cep: fields.cep,
+            email: fields.email,
+            telefone: fields.telefone
+          })
+        });
+
+        if (res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          const report: PaidOsintReport = payload?.data || payload;
+          setOpenTabs(prev =>
+            prev.map(t => (t.id === tabId ? { ...t, scanning: false, paidReport: report } : t))
+          );
+          notify('Painel de OSINT Completo (Pago) atualizado.');
+          return;
+        }
+
+        if (res.status !== 404 && res.status !== 405) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error || `HTTP ${res.status}`);
+        }
+        throw new Error('PROXY_UNAVAILABLE');
+      } catch (err: any) {
+        const cleanEmail = fields.email.trim().toLowerCase();
+        const cleanPhone = fields.telefone.trim();
+        const cleanCnpjDigits = cleanDigits(fields.cnpj);
+        const emailDomain = cleanEmail.includes('@') ? cleanEmail.split('@')[1] : '';
+        const primaryQuery = cleanEmail || cleanPhone || cleanCnpjDigits || fields.nome.trim();
+
+        const fallbackReport: PaidOsintReport = {
+          query: {
+            nome: fields.nome.trim(),
+            cnpj: fields.cnpj.trim(),
+            cep: fields.cep.trim(),
+            email: cleanEmail,
+            telefone: cleanPhone
+          },
+          configuredProvidersCount: 0,
+          liveExecutions: [],
+          paidCatalog: [
+            {
+              id: 'osint_industries',
+              name: 'OSINT Industries',
+              category: 'UNIFICADO',
+              pricing: 'Pago por créditos / plano investigador',
+              configuredInServer: false,
+              unlocksWhat:
+                'Varredura em tempo real de e-mail e telefone em +1.000 módulos (redes sociais, apps, entregas e avatares).',
+              launchUrl: 'https://www.osint.industries/'
+            },
+            {
+              id: 'epieos_pro',
+              name: 'Epieos API / Pro',
+              category: 'EMAIL',
+              pricing: 'Assinatura / Créditos API',
+              configuredInServer: false,
+              unlocksWhat:
+                'Extração de Google ID, avaliações do Google Maps, foto de perfil e contas vinculadas a e-mail ou telefone.',
+              launchUrl: cleanEmail
+                ? `https://epieos.com/?q=${encodeURIComponent(cleanEmail)}&t=email`
+                : 'https://epieos.com/'
+            },
+            {
+              id: 'leakcheck_pro',
+              name: 'LeakCheck Pro / DeHashed',
+              category: 'UNIFICADO',
+              pricing: 'A partir de ~$9/mês (API v2)',
+              configuredInServer: false,
+              unlocksWhat:
+                'Correlação histórica em bilhões de registros vazados cruzando e-mail, telefone, nome e usernames.',
+              launchUrl: 'https://leakcheck.io/'
+            },
+            {
+              id: 'hunter_pro',
+              name: 'Hunter.io / SignalHire',
+              category: 'EMAIL',
+              pricing: 'Freemium / Planos B2B a partir de $49/mês',
+              configuredInServer: false,
+              unlocksWhat: 'Descoberta de e-mails corporativos e decisores vinculados ao domínio.',
+              launchUrl: emailDomain
+                ? `https://hunter.io/search/${encodeURIComponent(emailDomain)}`
+                : 'https://hunter.io/'
+            },
+            {
+              id: 'bureaus_br',
+              name: 'Bureaus Cadastrais BR (BigDataCorp / Serasa / Assertiva)',
+              category: 'BRASIL',
+              pricing: 'Contrato empresarial por consulta (CPF/CNPJ/Telefone)',
+              configuredInServer: false,
+              unlocksWhat: 'CPF/CNPJ titular, histórico de telefones, endereços e processos judiciais.',
+              launchUrl: cleanCnpjDigits
+                ? `https://casadosdados.com.br/solucao/cnpj/${cleanCnpjDigits}`
+                : `https://casadosdados.com.br/solucao/cnpj?q=${encodeURIComponent(primaryQuery)}`
+            }
+          ]
+        };
+
+        setOpenTabs(prev =>
+          prev.map(t =>
+            t.id === tabId
+              ? {
+                  ...t,
+                  scanning: false,
+                  paidReport: fallbackReport,
+                  paidError:
+                    err?.message && err.message !== 'PROXY_UNAVAILABLE'
+                      ? err.message
+                      : null
+                }
+              : t
+          )
+        );
+      }
+    },
+    [notify]
+  );
+
+  const handleOpenPaidOsintTab = (sourceTab: OsintResultTab) => {
+    const existingPaid = openTabs.find(t => t.tabKind === 'paid' && t.sourceTabId === sourceTab.id);
+    if (existingPaid) {
+      setActiveResultTabId(existingPaid.id);
+      return;
+    }
+
+    const emailAgg: EmailAggregateData | undefined = sourceTab.results.find(
+      r => r.id === 'email_aggregate' && r.status === 'success'
+    )?.data;
+    const phoneAgg: PhoneAggregateData | undefined = sourceTab.results.find(
+      r => r.id === 'phone_aggregate' && r.status === 'success'
+    )?.data;
+    const localRes = sourceTab.results.find(r => r.id === 'local_clientes')?.data;
+    const companyRes =
+      sourceTab.results.find(r => r.id === 'minhareceita_cnpj' && r.status === 'success')?.data ||
+      sourceTab.results.find(r => r.id === 'brasilapi_cnpj' && r.status === 'success')?.data ||
+      sourceTab.results.find(r => r.id === 'receitaws_cnpj' && r.status === 'success')?.data;
+    const socioRes = sourceTab.results.find(r => r.id === 'socio_qsa' && r.status === 'success')?.data;
+
+    const discoveredEmails = Array.from(
+      new Set(
+        [
+          sourceTab.fields.email,
+          emailAgg?.email,
+          companyRes?.email,
+          ...(Array.isArray(socioRes?.emailsConsolidados) ? socioRes.emailsConsolidados : [])
+        ]
+          .map(v => String(v || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    const discoveredPhones = Array.from(
+      new Set(
+        [
+          sourceTab.fields.telefone,
+          phoneAgg?.phone,
+          companyRes?.ddd_telefone_1,
+          companyRes?.telefone,
+          ...(Array.isArray(socioRes?.telefonesConsolidados) ? socioRes.telefonesConsolidados : [])
+        ]
+          .map(v => String(v || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    const discoveredCnpjs = Array.from(
+      new Set(
+        [
+          sourceTab.fields.cnpj,
+          companyRes?.cnpj ? formatCnpj(String(companyRes.cnpj)) : '',
+          ...(Array.isArray(socioRes?.empresasVinculadas)
+            ? socioRes.empresasVinculadas.map((e: any) => e?.cnpj)
+            : [])
+        ]
+          .map(v => String(v || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    const discoveredNames = Array.from(
+      new Set(
+        [
+          sourceTab.fields.nome,
+          emailAgg?.identity?.displayName,
+          socioRes?.nomeConsultado,
+          companyRes?.razao_social || companyRes?.nome
+        ]
+          .map(v => String(v || '').trim())
+          .filter(Boolean)
+      )
+    );
+
+    const summaryBullets: string[] = [];
+    if (emailAgg) {
+      summaryBullets.push(
+        `E-mail (${emailAgg.email}): provedor ${emailAgg.validation.mailProvider}, ${emailAgg.breaches.xposedCount} vazamento(s) em bases abertas${
+          emailAgg.identity.displayName ? `, perfil público "${emailAgg.identity.displayName}"` : ''
+        }.`
+      );
+    }
+    if (phoneAgg) {
+      summaryBullets.push(
+        `Telefone (${phoneAgg.phone}): ${phoneAgg.anatelHeuristic.category}${
+          phoneAgg.dddInfo ? `, DDD ${phoneAgg.dddInfo.ddd} (${phoneAgg.dddInfo.state})` : ''
+        }.`
+      );
+    }
+    if (companyRes) {
+      summaryBullets.push(
+        `Empresa QSA: ${companyRes.razao_social || companyRes.nome} (${discoveredCnpjs[0] || 'CNPJ'}).`
+      );
+    }
+    if (localRes?.matchesCount > 0) {
+      summaryBullets.push(`Base Interna: ${localRes.matchesCount} registro(s) correspondente(s) já localizado(s).`);
+    }
+    if (summaryBullets.length === 0) {
+      summaryBullets.push('Parâmetros herdados da pesquisa OSINT anterior prontos para aprofundamento pago.');
+    }
+
+    const enrichedFields: ScanFields = {
+      nome: sourceTab.fields.nome || discoveredNames[0] || '',
+      cnpj: sourceTab.fields.cnpj || discoveredCnpjs[0] || '',
+      cep: sourceTab.fields.cep || '',
+      email: sourceTab.fields.email || discoveredEmails[0] || '',
+      telefone: sourceTab.fields.telefone || discoveredPhones[0] || '',
+      activeTab: sourceTab.fields.activeTab
+    };
+
+    const paidTabId = `paid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const paidTab: OsintResultTab = {
+      id: paidTabId,
+      title: `Pago: ${sourceTab.title}`,
+      tabKind: 'paid',
+      sourceTabId: sourceTab.id,
+      fields: enrichedFields,
+      scanning: true,
+      matrix: [],
+      results: [],
+      freeSnapshot: {
+        discoveredEmails,
+        discoveredPhones,
+        discoveredCnpjs,
+        discoveredNames,
+        breachCount: emailAgg?.breaches?.xposedCount || 0,
+        mailProvider: emailAgg?.validation?.mailProvider,
+        dddState: phoneAgg?.dddInfo ? `${phoneAgg.dddInfo.ddd} (${phoneAgg.dddInfo.state})` : undefined,
+        localMatchesCount: Number(localRes?.matchesCount || 0),
+        summaryBullets
+      },
+      paidReport: null,
+      protocolId: `SF-OSINT-PRO-${Date.now().toString(36).toUpperCase()}`,
+      protocolTimestamp: new Date().toLocaleString('pt-BR')
+    };
+
+    setOpenTabs(prev => [...prev, paidTab]);
+    setActiveResultTabId(paidTabId);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    runPaidInvestigation(paidTabId, enrichedFields);
   };
 
   const handleKeyDownSubmit = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -1401,6 +2105,25 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     };
   }, [activeResultTab, consolidatedCompany]);
 
+  const consolidatedEmail = useMemo<EmailAggregateData | null>(() => {
+    if (!activeResultTab || activeResultTab.tabKind === 'paid') return null;
+    const mod = activeResultTab.results.find(r => r.id === 'email_aggregate' && r.status === 'success');
+    return (mod?.data as EmailAggregateData) || null;
+  }, [activeResultTab]);
+
+  const consolidatedPhone = useMemo<{
+    validator: any;
+    aggregate: PhoneAggregateData | null;
+  } | null>(() => {
+    if (!activeResultTab || activeResultTab.tabKind === 'paid') return null;
+    const valMod = activeResultTab.results.find(r => r.id === 'phone_validator')?.data || null;
+    const aggMod =
+      (activeResultTab.results.find(r => r.id === 'phone_aggregate' && r.status === 'success')
+        ?.data as PhoneAggregateData) || null;
+    if (!valMod && !aggMod) return null;
+    return { validator: valMod, aggregate: aggMod };
+  }, [activeResultTab]);
+
   const copyText = useCallback(
     (text: string, label = 'Texto copiado.') => {
       if (!text) return;
@@ -1423,11 +2146,14 @@ export const OsintTool: React.FC<OsintToolProps> = ({
   );
 
   const handleCopyDossier = () => {
-    if (!activeResultTab || activeResultTab.results.length === 0) return;
+    if (!activeResultTab) return;
+    if (activeResultTab.tabKind !== 'paid' && activeResultTab.results.length === 0) return;
 
     const lines: string[] = [
       '====================================================================',
-      'DOSSIÊ DE INTELIGÊNCIA CADASTRAL & DUE DILIGENCE (OSINT)',
+      activeResultTab.tabKind === 'paid'
+        ? 'BRIEFING DE OSINT COMPLETO (MODO PAGO) — DADOS HERDADOS + CONECTORES'
+        : 'DOSSIÊ DE INTELIGÊNCIA CADASTRAL & DUE DILIGENCE (OSINT)',
       `PROTOCOLO: ${activeResultTab.protocolId} | EMISSÃO: ${activeResultTab.protocolTimestamp}`,
       '====================================================================',
       ''
@@ -1441,6 +2167,24 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     if (f.email) lines.push(`- E-mail: ${f.email}`);
     if (f.telefone) lines.push(`- Telefone: ${f.telefone}`);
     lines.push('');
+
+    if (activeResultTab.tabKind === 'paid') {
+      if (activeResultTab.freeSnapshot) {
+        lines.push('--- RESUMO HERDADO DO MODO GRÁTIS ---');
+        activeResultTab.freeSnapshot.summaryBullets.forEach(b => lines.push(`• ${b}`));
+        lines.push('');
+      }
+      if (activeResultTab.paidReport) {
+        lines.push('--- CONECTORES PAGOS RECOMENDADOS ---');
+        activeResultTab.paidReport.paidCatalog.forEach(p => {
+          lines.push(
+            `• [${p.category}] ${p.name} (${p.configuredInServer ? 'API Conectada' : 'Acesso Externo'} · ${p.pricing}): ${p.unlocksWhat}`
+          );
+        });
+      }
+      copyText(lines.join('\n'), 'Briefing OSINT Completo copiado.');
+      return;
+    }
 
     if (consolidatedSocio) {
       lines.push('--- CONSOLIDAÇÃO SOCIETÁRIA (SÓCIO / QSA) ---');
@@ -1486,6 +2230,47 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       lines.push('');
     }
 
+    if (consolidatedEmail) {
+      lines.push('--- AGREGAÇÃO GRATUITA DE E-MAIL ---');
+      lines.push(`E-mail: ${consolidatedEmail.email} | Domínio: ${consolidatedEmail.domain}`);
+      lines.push(
+        `Provedor MX: ${consolidatedEmail.validation.mailProvider} | Descartável: ${
+          consolidatedEmail.validation.disposable ? 'Sim' : 'Não'
+        } | SPF: ${consolidatedEmail.validation.spfPresent ? 'Sim' : 'Não'} | DMARC: ${
+          consolidatedEmail.validation.dmarcPresent ? 'Sim' : 'Não'
+        }`
+      );
+      if (consolidatedEmail.identity.displayName || consolidatedEmail.identity.preferredUsername) {
+        lines.push(
+          `Identidade Pública: ${consolidatedEmail.identity.displayName || ''} (@${
+            consolidatedEmail.identity.preferredUsername || '—'
+          })`
+        );
+      }
+      lines.push(
+        `Vazamentos (XposedOrNot): ${consolidatedEmail.breaches.xposedCount} | Infostealers (Hudson Rock): ${consolidatedEmail.breaches.hudsonRockStealersCount}`
+      );
+      lines.push('');
+    }
+
+    if (consolidatedPhone) {
+      lines.push('--- AGREGAÇÃO GRATUITA DE TELEFONE ---');
+      if (consolidatedPhone.validator) {
+        lines.push(
+          `Número: ${consolidatedPhone.validator.national} (${consolidatedPhone.validator.e164}) | Tipo: ${consolidatedPhone.validator.type}`
+        );
+      }
+      if (consolidatedPhone.aggregate?.dddInfo) {
+        lines.push(
+          `DDD ${consolidatedPhone.aggregate.dddInfo.ddd} (${consolidatedPhone.aggregate.dddInfo.state}) — ${consolidatedPhone.aggregate.dddInfo.citiesCount} municípios`
+        );
+      }
+      if (consolidatedPhone.aggregate?.carrierIntel?.carrier) {
+        lines.push(`Operadora: ${consolidatedPhone.aggregate.carrierIntel.carrier}`);
+      }
+      lines.push('');
+    }
+
     lines.push('--- RESUMO DOS PROVEDORES CONSULTADOS ---');
     activeResultTab.results.forEach(r => {
       lines.push(
@@ -1499,15 +2284,21 @@ export const OsintTool: React.FC<OsintToolProps> = ({
   };
 
   const handleDownloadJson = () => {
-    if (!activeResultTab || activeResultTab.results.length === 0) return;
+    if (!activeResultTab) return;
+    if (activeResultTab.tabKind !== 'paid' && activeResultTab.results.length === 0) return;
     const payload = {
       protocolo: activeResultTab.protocolId,
+      tabKind: activeResultTab.tabKind || 'free',
       timestamp: new Date().toISOString(),
       query: activeResultTab.fields,
       consolidados: {
         socio: consolidatedSocio,
-        empresa: consolidatedCompany
+        empresa: consolidatedCompany,
+        email: consolidatedEmail,
+        telefone: consolidatedPhone
       },
+      freeSnapshot: activeResultTab.freeSnapshot || null,
+      paidReport: activeResultTab.paidReport || null,
       results: activeResultTab.results
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1515,7 +2306,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     const a = document.createElement('a');
     const slug = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     a.href = url;
-    a.download = `relatorio-osint-${slug}.json`;
+    a.download = `relatorio-osint-${activeResultTab.tabKind === 'paid' ? 'pago-' : ''}${slug}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1987,21 +2778,25 @@ export const OsintTool: React.FC<OsintToolProps> = ({
 
               {openTabs.map(tab => {
                 const isActive = tab.id === activeResultTab.id;
+                const isPaid = tab.tabKind === 'paid';
                 return (
                   <div
                     key={tab.id}
                     className={`inline-flex items-center gap-2 pl-3.5 pr-2 py-2 rounded-xl text-xs font-semibold border transition shrink-0 ${
                       isActive
-                        ? 'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-600/20'
+                        ? isPaid
+                          ? 'bg-amber-600 text-white border-amber-600 shadow-sm shadow-amber-600/20'
+                          : 'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-600/20'
                         : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
                     }`}
                   >
                     <button
                       type="button"
                       onClick={() => setActiveResultTabId(tab.id)}
-                      className="inline-flex items-center gap-1.5 max-w-[180px] truncate cursor-pointer"
+                      className="inline-flex items-center gap-1.5 max-w-[200px] truncate cursor-pointer"
                     >
                       {tab.scanning && <Loader2 className="w-3 h-3 animate-spin shrink-0" />}
+                      {isPaid && !tab.scanning && <Layers className="w-3 h-3 shrink-0" />}
                       <span className="truncate">{tab.title}</span>
                     </button>
                     <button
@@ -2025,16 +2820,17 @@ export const OsintTool: React.FC<OsintToolProps> = ({
               })}
             </div>
 
-            {/* Active OSINT Tab Header with Export & Prominent X Close Button */}
+            {/* Active OSINT Tab Header with Export, Paid OSINT Shortcut & X Close Button */}
             <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
               <div className="min-w-0 space-y-1">
-                <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
-                  {activeResultTab.title}
-                </h1>
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 osint-mono">
-                  <span>{activeResultTab.protocolId}</span>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    {activeResultTab.tabKind === 'paid' ? 'OSINT Completo (Pago)' : 'OSINT Gratuito Agregado'}
+                  </span>
                   <span aria-hidden="true">·</span>
-                  <span>{activeResultTab.protocolTimestamp}</span>
+                  <span className="osint-mono">{activeResultTab.protocolId}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="osint-mono">{activeResultTab.protocolTimestamp}</span>
                   {activeResultTab.scanning && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -2042,10 +2838,38 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                     </>
                   )}
                 </div>
+                <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+                  {activeResultTab.title}
+                </h1>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {activeResultTab.results.length > 0 && (
+                {activeResultTab.tabKind !== 'paid' && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenPaidOsintTab(activeResultTab)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white shadow-sm shadow-amber-600/20 transition whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                    OSINT Completo (Pago)
+                  </button>
+                )}
+
+                {activeResultTab.tabKind === 'paid' && activeResultTab.sourceTabId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const src = openTabs.find(t => t.id === activeResultTab.sourceTabId);
+                      if (src) setActiveResultTabId(src.id);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Voltar ao Grátis
+                  </button>
+                )}
+
+                {(activeResultTab.results.length > 0 || activeResultTab.paidReport) && (
                   <>
                     <button
                       type="button"
@@ -2053,7 +2877,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                       className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <Copy className="w-3.5 h-3.5" />
-                      Copiar Dossiê
+                      {activeResultTab.tabKind === 'paid' ? 'Copiar Briefing' : 'Copiar Dossiê'}
                     </button>
 
                     <button
@@ -2087,6 +2911,364 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 </button>
               </div>
             </section>
+
+            {/* ==================== PAID OSINT COMPLETE TAB VIEW ==================== */}
+            {activeResultTab.tabKind === 'paid' && (
+              <div className="space-y-5">
+                {/* Contexto Herdado da Pesquisa Grátis */}
+                {activeResultTab.freeSnapshot && (
+                  <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                      <div>
+                        <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                          Base Herdada da Pesquisa Gratuita
+                        </h2>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Dados já validados gratuitamente para evitar consumo desnecessário de créditos pagos.
+                        </p>
+                      </div>
+                      <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 osint-mono">
+                        {activeResultTab.freeSnapshot.discoveredEmails.length} e-mail(s) ·{' '}
+                        {activeResultTab.freeSnapshot.discoveredPhones.length} telefone(s) ·{' '}
+                        {activeResultTab.freeSnapshot.discoveredCnpjs.length} CNPJ(s)
+                      </span>
+                    </div>
+
+                    <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
+                      {activeResultTab.freeSnapshot.summaryBullets.map((line, i) => (
+                        <li
+                          key={i}
+                          className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800"
+                        >
+                          {line}
+                        </li>
+                      ))}
+                    </ul>
+
+                    {/* Comparativo Grátis vs Pago */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                      <div className="space-y-1.5">
+                        <div className="font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-wider text-[11px]">
+                          Já Obtido no Modo Grátis
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                          Validação MX/SPF/DMARC, provedor de e-mail, registro .br, vazamentos no XposedOrNot, infostealers (Hudson Rock), perfil Gravatar/GitHub, DDD/região (BrasilAPI), faixa Anatel e QSA público da Receita.
+                        </p>
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="font-bold text-amber-700 dark:text-amber-400 uppercase tracking-wider text-[11px]">
+                          O que o Modo Completo Pago Desbloqueia
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                          Titularidade CPF/CNPJ da linha ou e-mail (Bureaus BR), operadora real pós-portabilidade via HLR, Google ID / avaliações Maps (Epieos Pro), varredura em +1.000 apps sociais (OSINT Industries) e histórico completo em bases de vazamentos.
+                        </p>
+                      </div>
+                    </div>
+                  </section>
+                )}
+
+                {/* Refinar Seletores da Consulta Paga */}
+                <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                        Seletores para Consulta Completa Paga
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Ajuste ou selecione os identificadores descobertos para atualizar os links e APIs pagas.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={activeResultTab.scanning}
+                      onClick={() => runPaidInvestigation(activeResultTab.id, activeResultTab.fields)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-bold transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {activeResultTab.scanning ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      <span>Atualizar Consulta Paga</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Nome / Sócio
+                      </label>
+                      <input
+                        type="text"
+                        value={activeResultTab.fields.nome}
+                        onChange={e => {
+                          const val = e.target.value;
+                          setOpenTabs(prev =>
+                            prev.map(t =>
+                              t.id === activeResultTab.id ? { ...t, fields: { ...t.fields, nome: val } } : t
+                            )
+                          );
+                        }}
+                        placeholder="Nome completo"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        E-mail Alvo
+                      </label>
+                      <input
+                        type="email"
+                        value={activeResultTab.fields.email}
+                        onChange={e => {
+                          const val = e.target.value;
+                          setOpenTabs(prev =>
+                            prev.map(t =>
+                              t.id === activeResultTab.id ? { ...t, fields: { ...t.fields, email: val } } : t
+                            )
+                          );
+                        }}
+                        placeholder="email@dominio.com"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Telefone / WhatsApp
+                      </label>
+                      <input
+                        type="text"
+                        value={activeResultTab.fields.telefone}
+                        onChange={e => {
+                          const val = e.target.value;
+                          setOpenTabs(prev =>
+                            prev.map(t =>
+                              t.id === activeResultTab.id ? { ...t, fields: { ...t.fields, telefone: val } } : t
+                            )
+                          );
+                        }}
+                        placeholder="(11) 99999-9999"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 osint-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        CNPJ Vinculado
+                      </label>
+                      <input
+                        type="text"
+                        value={activeResultTab.fields.cnpj}
+                        onChange={e => {
+                          const val = formatCnpj(e.target.value);
+                          setOpenTabs(prev =>
+                            prev.map(t =>
+                              t.id === activeResultTab.id ? { ...t, fields: { ...t.fields, cnpj: val } } : t
+                            )
+                          );
+                        }}
+                        placeholder="00.000.000/0000-00"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 osint-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                  </div>
+
+                  {activeResultTab.freeSnapshot &&
+                    (activeResultTab.freeSnapshot.discoveredEmails.length > 0 ||
+                      activeResultTab.freeSnapshot.discoveredPhones.length > 0 ||
+                      activeResultTab.freeSnapshot.discoveredCnpjs.length > 0) && (
+                      <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="font-bold uppercase tracking-wider text-slate-400">
+                          Alvos descobertos na pesquisa grátis:
+                        </span>
+                        {activeResultTab.freeSnapshot.discoveredEmails.map((em, i) => (
+                          <button
+                            key={`em-${i}`}
+                            type="button"
+                            onClick={() =>
+                              setOpenTabs(prev =>
+                                prev.map(t =>
+                                  t.id === activeResultTab.id ? { ...t, fields: { ...t.fields, email: em } } : t
+                                )
+                              )
+                            }
+                            className={`px-2.5 py-1 rounded-lg border transition cursor-pointer ${
+                              activeResultTab.fields.email === em
+                                ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-semibold'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-amber-400'
+                            }`}
+                          >
+                            {em}
+                          </button>
+                        ))}
+                        {activeResultTab.freeSnapshot.discoveredPhones.map((ph, i) => (
+                          <button
+                            key={`ph-${i}`}
+                            type="button"
+                            onClick={() =>
+                              setOpenTabs(prev =>
+                                prev.map(t =>
+                                  t.id === activeResultTab.id ? { ...t, fields: { ...t.fields, telefone: ph } } : t
+                                )
+                              )
+                            }
+                            className={`px-2.5 py-1 rounded-lg border osint-mono transition cursor-pointer ${
+                              activeResultTab.fields.telefone === ph
+                                ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-semibold'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-amber-400'
+                            }`}
+                          >
+                            {ph}
+                          </button>
+                        ))}
+                        {activeResultTab.freeSnapshot.discoveredCnpjs.map((doc, i) => (
+                          <button
+                            key={`cnpj-${i}`}
+                            type="button"
+                            onClick={() =>
+                              setOpenTabs(prev =>
+                                prev.map(t =>
+                                  t.id === activeResultTab.id ? { ...t, fields: { ...t.fields, cnpj: doc } } : t
+                                )
+                              )
+                            }
+                            className={`px-2.5 py-1 rounded-lg border osint-mono transition cursor-pointer ${
+                              activeResultTab.fields.cnpj === doc
+                                ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-semibold'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-amber-400'
+                            }`}
+                          >
+                            {doc}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                </section>
+
+                {/* Execuções de APIs Pagas Configuradas no Servidor */}
+                {activeResultTab.paidReport && activeResultTab.paidReport.liveExecutions.length > 0 && (
+                  <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                        <Server className="w-4 h-4 text-emerald-600" />
+                        Retornos em Tempo Real de APIs Pagas Configuradas
+                      </h2>
+                      <span className="text-xs osint-mono text-emerald-700 dark:text-emerald-400 font-semibold">
+                        {activeResultTab.paidReport.configuredProvidersCount} provedor(es) ativo(s)
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                      {activeResultTab.paidReport.liveExecutions.map(exec => (
+                        <div
+                          key={exec.id}
+                          className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 space-y-2"
+                        >
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-bold text-slate-900 dark:text-white">{exec.name}</span>
+                            <span
+                              className={`osint-mono font-semibold ${
+                                exec.status === 'success' ? 'text-emerald-600' : 'text-rose-600'
+                              }`}
+                            >
+                              {exec.status === 'success' ? `OK · ${exec.durationMs}ms` : exec.error}
+                            </span>
+                          </div>
+                          <pre className="p-2.5 rounded-lg bg-slate-950 text-slate-100 text-[11px] osint-mono overflow-x-auto max-h-56">
+                            {JSON.stringify(exec.data ?? { error: exec.error }, null, 2)}
+                          </pre>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {/* Catálogo Estruturado de Plataformas & APIs Pagas */}
+                {activeResultTab.paidReport && (
+                  <section className="space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        Conectores de OSINT Completo Pago ({activeResultTab.paidReport.paidCatalog.length})
+                      </h2>
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        Configure chaves opcionais no servidor (<span className="osint-mono">HUNTER_API_KEY</span>,{' '}
+                        <span className="osint-mono">LEAKCHECK_API_KEY</span>,{' '}
+                        <span className="osint-mono">OSINT_INDUSTRIES_API_KEY</span>,{' '}
+                        <span className="osint-mono">VERIPHONE_API_KEY</span>) para consulta direta aqui.
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {activeResultTab.paidReport.paidCatalog.map(item => (
+                        <div
+                          key={item.id}
+                          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between gap-4"
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2 text-[11px] osint-mono">
+                              <span className="font-bold text-slate-500 dark:text-slate-400">
+                                {item.category}
+                              </span>
+                              <span
+                                className={`font-semibold inline-flex items-center gap-1 ${
+                                  item.configuredInServer
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-amber-700 dark:text-amber-400'
+                                }`}
+                              >
+                                <KeyRound className="w-3 h-3" />
+                                {item.configuredInServer ? 'API Conectada no Servidor' : 'Acesso Externo / Requer Chave'}
+                              </span>
+                            </div>
+
+                            <h3 className="text-base font-bold text-slate-900 dark:text-white">{item.name}</h3>
+                            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Modelo: {item.pricing}
+                            </div>
+                            <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed pt-1">
+                              {item.unlocksWhat}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copyText(
+                                  [
+                                    activeResultTab.fields.email,
+                                    activeResultTab.fields.telefone,
+                                    activeResultTab.fields.cnpj,
+                                    activeResultTab.fields.nome
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' | '),
+                                  'Seletores copiados para consulta.'
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                              Copiar Alvo
+                            </button>
+
+                            {safeHttpUrl(item.launchUrl) && (
+                              <a
+                                href={safeHttpUrl(item.launchUrl)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white transition whitespace-nowrap shrink-0"
+                              >
+                                <span>Abrir Plataforma</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </div>
+            )}
 
             {/* Real-time API Execution Matrix */}
             {activeResultTab.matrix.length > 0 && (
@@ -2652,6 +3834,449 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                     </div>
                   </div>
                 )}
+
+                {/* Quick Cross-Investigate Contact Links from CNPJ */}
+                {(consolidatedCompany.email || consolidatedCompany.telefone) && (
+                  <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">
+                      Rastrear Contatos da Empresa:
+                    </span>
+                    {consolidatedCompany.email && (
+                      <button
+                        type="button"
+                        onClick={() => handleInvestigateEmail(consolidatedCompany.email)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition cursor-pointer"
+                      >
+                        <Mail className="w-3.5 h-3.5" />
+                        OSINT E-mail ({consolidatedCompany.email})
+                      </button>
+                    )}
+                    {consolidatedCompany.telefone && (
+                      <button
+                        type="button"
+                        onClick={() => handleInvestigatePhone(consolidatedCompany.telefone)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition cursor-pointer"
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                        OSINT Telefone ({consolidatedCompany.telefone})
+                      </button>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* D.2B. Painel Consolidado de E-mail & Pegada Digital (Agregação Gratuita) */}
+            {consolidatedEmail && (
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    {safeHttpUrl(consolidatedEmail.identity.avatarUrl) ? (
+                      <img
+                        src={safeHttpUrl(consolidatedEmail.identity.avatarUrl)}
+                        alt={consolidatedEmail.identity.displayName || consolidatedEmail.email}
+                        referrerPolicy="no-referrer"
+                        className="w-12 h-12 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-12 h-12 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                        <Fingerprint className="w-6 h-6" />
+                      </div>
+                    )}
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                        <span className="font-bold text-blue-600 dark:text-blue-400">
+                          {consolidatedEmail.isCorporateDomain ? 'Domínio Corporativo' : 'Provedor Gratuito'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="osint-mono">{consolidatedEmail.domain}</span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={`font-semibold ${
+                            consolidatedEmail.breaches.xposedCount > 0
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          {consolidatedEmail.breaches.xposedCount} vazamento(s)
+                        </span>
+                      </div>
+                      <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+                        {consolidatedEmail.identity.displayName || consolidatedEmail.email}
+                      </h2>
+                      {consolidatedEmail.identity.displayName && (
+                        <div className="text-xs text-slate-500 dark:text-slate-400 osint-mono truncate">
+                          {consolidatedEmail.email}
+                          {consolidatedEmail.identity.preferredUsername
+                            ? ` · @${consolidatedEmail.identity.preferredUsername}`
+                            : ''}
+                          {consolidatedEmail.identity.location ? ` · ${consolidatedEmail.identity.location}` : ''}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => copyText(consolidatedEmail.email, 'E-mail copiado.')}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      Copiar E-mail
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPaidOsintTab(activeResultTab)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      Aprofundar (Pago)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Infraestrutura & Segurança do Domínio */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Provedor MX
+                    </span>
+                    <span className="font-bold text-slate-900 dark:text-white block truncate">
+                      {consolidatedEmail.validation.mailProvider}
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      SPF / DMARC
+                    </span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200 osint-mono">
+                      SPF: {consolidatedEmail.validation.spfPresent ? 'Ativo' : 'Ausente'} · DMARC:{' '}
+                      {consolidatedEmail.validation.dmarcPresent ? 'Ativo' : 'Ausente'}
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Descartável / Infostealer
+                    </span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {consolidatedEmail.validation.disposable ? 'Temporário' : 'Permanente'} ·{' '}
+                      <span
+                        className={
+                          consolidatedEmail.breaches.hudsonRockCompromised
+                            ? 'text-rose-600 dark:text-rose-400 font-bold'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }
+                      >
+                        {consolidatedEmail.breaches.hudsonRockCompromised
+                          ? `${consolidatedEmail.breaches.hudsonRockStealersCount} stealer(s)`
+                          : 'Limpo (Hudson Rock)'}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      {consolidatedEmail.domainIntel.isBrDomain ? 'Registro.br' : 'EmailRep'}
+                    </span>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {consolidatedEmail.domainIntel.isBrDomain
+                        ? consolidatedEmail.domainIntel.registroBrStatus || 'Consultado'
+                        : consolidatedEmail.reputation.available
+                        ? `${consolidatedEmail.reputation.reputation} (${consolidatedEmail.reputation.references} refs)`
+                        : 'Via consulta web'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Perfis Públicos Descobertos (Gravatar, GitHub, EmailRep) */}
+                {(consolidatedEmail.identity.gravatarAccounts.length > 0 ||
+                  consolidatedEmail.identity.githubUsers.length > 0 ||
+                  consolidatedEmail.reputation.profiles.length > 0 ||
+                  consolidatedEmail.identity.gravatarUrl) && (
+                  <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Contas &amp; Rastros Públicos Localizados
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {safeHttpUrl(consolidatedEmail.identity.gravatarUrl) && (
+                        <a
+                          href={safeHttpUrl(consolidatedEmail.identity.gravatarUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-blue-200 dark:border-blue-800 bg-blue-50/50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 hover:border-blue-400"
+                        >
+                          Gravatar
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {consolidatedEmail.identity.githubUsers.map((gh, idx) => {
+                        const safeProfile = safeHttpUrl(gh.profileUrl);
+                        return safeProfile ? (
+                          <a
+                            key={idx}
+                            href={safeProfile}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:border-blue-400"
+                          >
+                            GitHub: @{gh.login}
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          <span
+                            key={idx}
+                            className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200"
+                          >
+                            GitHub: @{gh.login}
+                          </span>
+                        );
+                      })}
+                      {consolidatedEmail.identity.gravatarAccounts.map((acc, idx) => {
+                        const safeAccUrl = safeHttpUrl(acc.url);
+                        return safeAccUrl ? (
+                          <a
+                            key={idx}
+                            href={safeAccUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400"
+                          >
+                            {acc.shortname}: {acc.username}
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          <span
+                            key={idx}
+                            className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+                          >
+                            {acc.shortname}: {acc.username}
+                          </span>
+                        );
+                      })}
+                      {consolidatedEmail.reputation.profiles.map((prof, idx) => (
+                        <span
+                          key={idx}
+                          className="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
+                        >
+                          {prof}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Vazamentos em Fontes Abertas (XposedOrNot) */}
+                <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <ShieldAlert className="w-4 h-4 text-rose-500" />
+                      Exposição em Vazamentos Públicos (XposedOrNot)
+                    </div>
+                    <span className="text-xs font-semibold osint-mono text-slate-500 dark:text-slate-400">
+                      {consolidatedEmail.breaches.xposedRiskLabel}
+                      {consolidatedEmail.breaches.xposedRiskScore !== null
+                        ? ` · Score ${consolidatedEmail.breaches.xposedRiskScore}`
+                        : ''}
+                    </span>
+                  </div>
+
+                  {consolidatedEmail.breaches.xposedBreaches.length === 0 ? (
+                    <div className="p-3 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/50 text-xs text-emerald-800 dark:text-emerald-300">
+                      Nenhum vazamento público indexado para este endereço no XposedOrNot.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {consolidatedEmail.breaches.xposedBreaches.map((b, idx) => (
+                        <div
+                          key={idx}
+                          className="p-3 rounded-xl border border-rose-200/80 dark:border-rose-900/50 bg-rose-50/40 dark:bg-rose-950/20 text-xs space-y-1"
+                        >
+                          <div className="font-bold text-slate-900 dark:text-white truncate">{b.name}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 osint-mono">
+                            {b.date || 'Data n/d'}
+                            {b.domain ? ` · ${b.domain}` : ''}
+                          </div>
+                          {b.dataExposed && (
+                            <div className="text-[11px] text-rose-700 dark:text-rose-300 truncate" title={b.dataExposed}>
+                              Dados: {b.dataExposed}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Conectores Gratuitos de Aprofundamento */}
+                <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Conectores Gratuitos de Rastreamento (Caipora.pro)
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {consolidatedEmail.freeConnectors.map((conn, idx) => {
+                      const safeConnUrl = safeHttpUrl(conn.url);
+                      return safeConnUrl ? (
+                        <a
+                          key={idx}
+                          href={safeConnUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
+                        >
+                          <span>{conn.label}</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      ) : null;
+                    })}
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* D.2C. Painel Consolidado de Telefone & Rastro (Agregação Gratuita) */}
+            {consolidatedPhone && (
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span
+                        className={`font-bold ${
+                          consolidatedPhone.validator?.valid
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {consolidatedPhone.validator?.valid ? 'Número Válido' : 'Verificação Estrutural'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>{consolidatedPhone.aggregate?.anatelHeuristic?.category || consolidatedPhone.validator?.type}</span>
+                      {consolidatedPhone.aggregate?.dddInfo && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-semibold text-blue-600 dark:text-blue-400 osint-mono">
+                            DDD {consolidatedPhone.aggregate.dddInfo.ddd} ({consolidatedPhone.aggregate.dddInfo.state})
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <h2 className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-white osint-mono">
+                      {consolidatedPhone.validator?.national || consolidatedPhone.aggregate?.phone}
+                    </h2>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {consolidatedPhone.aggregate?.messagingPresence?.whatsappDirectUrl && (
+                      <a
+                        href={consolidatedPhone.aggregate.messagingPresence.whatsappDirectUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition whitespace-nowrap shrink-0"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        WhatsApp
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    {consolidatedPhone.aggregate?.messagingPresence?.telegramDirectUrl && (
+                      <a
+                        href={consolidatedPhone.aggregate.messagingPresence.telegramDirectUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 transition whitespace-nowrap shrink-0"
+                      >
+                        <Send className="w-3.5 h-3.5 text-sky-500" />
+                        Telegram
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPaidOsintTab(activeResultTab)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      Aprofundar (Pago)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Estrutura, DDD & Portabilidade */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Formato E.164 / País
+                    </span>
+                    <div className="font-bold osint-mono text-slate-900 dark:text-white">
+                      {consolidatedPhone.validator?.e164 || consolidatedPhone.aggregate?.cleanDigits || '—'}
+                    </div>
+                    <div className="text-slate-500 dark:text-slate-400">
+                      País: {consolidatedPhone.validator?.country || (consolidatedPhone.aggregate?.isBrazil ? 'BR' : '—')}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Operadora / Linha
+                    </span>
+                    <div className="font-bold text-slate-900 dark:text-white">
+                      {consolidatedPhone.aggregate?.carrierIntel?.carrier ||
+                        'Consultar portabilidade (ABR Telecom)'}
+                    </div>
+                    <div className="text-slate-500 dark:text-slate-400">
+                      {consolidatedPhone.aggregate?.carrierIntel?.portabilityNote}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Área de Cobertura (BrasilAPI DDD)
+                    </span>
+                    {consolidatedPhone.aggregate?.dddInfo ? (
+                      <>
+                        <div className="font-bold text-slate-900 dark:text-white">
+                          Estado: {consolidatedPhone.aggregate.dddInfo.state} ·{' '}
+                          <span className="osint-mono">
+                            {consolidatedPhone.aggregate.dddInfo.citiesCount} município(s)
+                          </span>
+                        </div>
+                        <div className="text-slate-500 dark:text-slate-400 truncate" title={consolidatedPhone.aggregate.dddInfo.citiesSample.join(', ')}>
+                          Ex: {consolidatedPhone.aggregate.dddInfo.citiesSample.slice(0, 5).join(', ')}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="text-slate-500 dark:text-slate-400">Sem cobertura DDD brasileira</div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Variações Dorks & Conectores Gratuitos */}
+                {consolidatedPhone.aggregate && (
+                  <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Conectores Gratuitos &amp; Google Dorks Multi-formato
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 osint-mono">
+                      Variações indexadas: {consolidatedPhone.aggregate.messagingPresence.dorkVariants.join(' · ')}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {consolidatedPhone.aggregate.freeConnectors.map((conn, idx) => {
+                        const safeConnUrl = safeHttpUrl(conn.url);
+                        return safeConnUrl ? (
+                          <a
+                            key={idx}
+                            href={safeConnUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
+                          >
+                            <span>{conn.label}</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : null;
+                      })}
+                    </div>
+                  </div>
+                )}
               </section>
             )}
 
@@ -2769,27 +4394,86 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                             </div>
                           )}
 
-                          {/* MailCheck */}
-                          {mod.status === 'success' && mod.id === 'mailcheck' && mod.data && (
-                            <div className="grid grid-cols-2 gap-3 text-xs">
-                              <div>
-                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Domínio</span>
-                                <span className="osint-mono font-semibold">{mod.data.domain || '—'}</span>
+                          {/* Email Aggregate */}
+                          {mod.status === 'success' && mod.id === 'email_aggregate' && mod.data && (
+                            <div className="space-y-3 text-xs">
+                              <div className="grid grid-cols-2 gap-3">
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Domínio</span>
+                                  <span className="osint-mono font-semibold">{mod.data.domain || '—'}</span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Provedor MX</span>
+                                  <span className="font-semibold">{mod.data.validation?.mailProvider || '—'}</span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Vazamentos (Xposed)</span>
+                                  <span
+                                    className={`font-bold osint-mono ${
+                                      mod.data.breaches?.xposedCount > 0 ? 'text-rose-600' : 'text-emerald-600'
+                                    }`}
+                                  >
+                                    {mod.data.breaches?.xposedCount ?? 0} registro(s)
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Identidade</span>
+                                  <span className="font-semibold">
+                                    {mod.data.identity?.displayName ||
+                                      (mod.data.identity?.githubUsers?.length
+                                        ? `GitHub (@${mod.data.identity.githubUsers[0].login})`
+                                        : 'Sem perfil público')}
+                                  </span>
+                                </div>
                               </div>
-                              <div>
-                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Registro MX</span>
-                                <span className={`font-bold ${mod.data.mx ? 'text-emerald-600' : 'text-rose-600'}`}>
-                                  {mod.data.mx ? 'MX Ativo' : 'Sem MX'}
-                                </span>
+                              {Array.isArray(mod.data.sourcesStatus) && (
+                                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                                  {mod.data.sourcesStatus.map((src: any) => (
+                                    <div key={src.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="font-medium text-slate-700 dark:text-slate-300 truncate">
+                                        {src.name}
+                                      </span>
+                                      <span className="osint-mono text-slate-500 dark:text-slate-400 truncate">
+                                        {src.summary}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Phone Aggregate */}
+                          {mod.status === 'success' && mod.id === 'phone_aggregate' && mod.data && (
+                            <div className="space-y-3 text-xs">
+                              <div className="grid grid-cols-2 gap-3">
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Região / DDD</span>
+                                  <span className="font-semibold osint-mono">
+                                    {mod.data.dddInfo
+                                      ? `DDD ${mod.data.dddInfo.ddd} (${mod.data.dddInfo.state})`
+                                      : 'Internacional / N/D'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Categoria Anatel</span>
+                                  <span className="font-semibold">{mod.data.anatelHeuristic?.category || '—'}</span>
+                                </div>
                               </div>
-                              <div>
-                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Descartável</span>
-                                <span className="font-semibold">{mod.data.disposable ? 'Sim (Temporário)' : 'Não'}</span>
-                              </div>
-                              <div>
-                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Sugestão</span>
-                                <span className="font-semibold">{mod.data.did_you_mean || 'Nenhuma'}</span>
-                              </div>
+                              {Array.isArray(mod.data.sourcesStatus) && (
+                                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                                  {mod.data.sourcesStatus.map((src: any) => (
+                                    <div key={src.id} className="flex items-center justify-between gap-2 text-[11px]">
+                                      <span className="font-medium text-slate-700 dark:text-slate-300 truncate">
+                                        {src.name}
+                                      </span>
+                                      <span className="osint-mono text-slate-500 dark:text-slate-400 truncate">
+                                        {src.summary}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           )}
 
@@ -3062,6 +4746,88 @@ export const OsintTool: React.FC<OsintToolProps> = ({
             </div>
           )}
 
+          {consolidatedEmail && (
+            <div className="space-y-2 osint-print-avoid-break">
+              <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
+                2B. Agregação Gratuita de E-mail
+              </div>
+              <div className="border border-black p-3 text-xs space-y-1">
+                <div>
+                  <strong>E-mail:</strong> {consolidatedEmail.email} · <strong>Domínio:</strong> {consolidatedEmail.domain}
+                </div>
+                <div>
+                  <strong>Provedor MX:</strong> {consolidatedEmail.validation.mailProvider} ·{' '}
+                  <strong>Descartável:</strong> {consolidatedEmail.validation.disposable ? 'Sim' : 'Não'} ·{' '}
+                  <strong>SPF/DMARC:</strong> {consolidatedEmail.validation.spfPresent ? 'SPF OK' : 'Sem SPF'} /{' '}
+                  {consolidatedEmail.validation.dmarcPresent ? 'DMARC OK' : 'Sem DMARC'}
+                </div>
+                <div>
+                  <strong>Vazamentos (XposedOrNot):</strong> {consolidatedEmail.breaches.xposedCount} ·{' '}
+                  <strong>Infostealers (Hudson Rock):</strong> {consolidatedEmail.breaches.hudsonRockStealersCount}
+                </div>
+                {consolidatedEmail.identity.displayName && (
+                  <div>
+                    <strong>Identidade Pública:</strong> {consolidatedEmail.identity.displayName}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {consolidatedPhone && (
+            <div className="space-y-2 osint-print-avoid-break">
+              <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
+                2C. Agregação Gratuita de Telefone
+              </div>
+              <div className="border border-black p-3 text-xs space-y-1">
+                <div>
+                  <strong>Número:</strong> {consolidatedPhone.validator?.national || consolidatedPhone.aggregate?.phone} ·{' '}
+                  <strong>E.164:</strong> {consolidatedPhone.validator?.e164 || '—'}
+                </div>
+                <div>
+                  <strong>Categoria Anatel:</strong> {consolidatedPhone.aggregate?.anatelHeuristic?.category || '—'} ·{' '}
+                  <strong>DDD/UF:</strong>{' '}
+                  {consolidatedPhone.aggregate?.dddInfo
+                    ? `${consolidatedPhone.aggregate.dddInfo.ddd} (${consolidatedPhone.aggregate.dddInfo.state})`
+                    : '—'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {activeResultTab.tabKind === 'paid' && activeResultTab.paidReport && (
+            <div className="space-y-2 osint-print-avoid-break">
+              <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
+                Briefing OSINT Completo (Pago)
+              </div>
+              {activeResultTab.freeSnapshot && (
+                <div className="border border-black p-3 text-xs space-y-1">
+                  {activeResultTab.freeSnapshot.summaryBullets.map((b, i) => (
+                    <div key={i}>• {b}</div>
+                  ))}
+                </div>
+              )}
+              <table className="w-full border-collapse text-[11px]">
+                <thead>
+                  <tr className="bg-gray-200">
+                    <th className="border border-black p-1.5 text-left">Plataforma</th>
+                    <th className="border border-black p-1.5 text-left">Categoria</th>
+                    <th className="border border-black p-1.5 text-left">Escopo</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeResultTab.paidReport.paidCatalog.map(item => (
+                    <tr key={item.id}>
+                      <td className="border border-black p-1.5 font-bold">{item.name}</td>
+                      <td className="border border-black p-1.5">{item.category}</td>
+                      <td className="border border-black p-1.5">{item.unlocksWhat}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           {activeResultTab.results.length > 0 && (
             <div className="space-y-2 osint-print-avoid-break">
               <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
@@ -3088,8 +4854,14 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                             ? `${r.data?.matchesCount || 0} registro(s) na base local`
                             : r.id === 'phone_validator'
                             ? `${r.data?.national || ''} (${r.data?.type || ''})`
-                            : r.id === 'mailcheck'
-                            ? `Domínio ${r.data?.domain || ''} | MX: ${r.data?.mx ? 'Sim' : 'Não'}`
+                            : r.id === 'phone_aggregate'
+                            ? `${r.data?.dddInfo ? `DDD ${r.data.dddInfo.ddd} (${r.data.dddInfo.state})` : ''} · ${
+                                r.data?.anatelHeuristic?.category || 'Consultado'
+                              }`
+                            : r.id === 'email_aggregate'
+                            ? `MX: ${r.data?.validation?.mailProvider || '—'} · Vazamentos: ${
+                                r.data?.breaches?.xposedCount ?? 0
+                              } · Perfil: ${r.data?.identity?.displayName || 'n/d'}`
                             : r.id === 'viacep'
                             ? `${r.data?.logradouro || ''}, ${r.data?.localidade || ''}/${r.data?.uf || ''}`
                             : r.id === 'brasilapi_cep'
