@@ -347,9 +347,23 @@ export function clientFields(item: { record: DataRow }, clientHeaders: string[] 
   };
 }
 
-export function qrUrl(code: string): string {
-  const loginUrl = 'https://incentivojovem.github.io/Buscadeprodutos/';
-  return 'https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(loginUrl);
+export function getControlePedidosPublicUrl(): string {
+  if (typeof window !== 'undefined' && window.location) {
+    try {
+      const url = new URL(window.location.href);
+      url.search = '?pagina=controle-pedidos';
+      url.hash = '';
+      return url.toString();
+    } catch {
+      // fallback below
+    }
+  }
+  return 'https://incentivojovem.github.io/Buscadeprodutos/?pagina=controle-pedidos';
+}
+
+export function qrUrl(_code: string): string {
+  const targetUrl = getControlePedidosPublicUrl();
+  return 'https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(targetUrl);
 }
 
 export async function getQrImage(code: string): Promise<HTMLImageElement | null> {
@@ -367,8 +381,8 @@ export async function getQrImage(code: string): Promise<HTMLImageElement | null>
     img.onload = () => finish(img);
     img.onerror = () => finish(null);
 
-    // Timeout de 1.5s para evitar travamento em conexões lentas
-    setTimeout(() => finish(null), 1500);
+    // Timeout de 3s para evitar travamento em conexões lentas
+    setTimeout(() => finish(null), 3000);
 
     img.src = qrUrl(code);
   });
@@ -472,7 +486,7 @@ export async function generateCardCanvas(f: ClientPrintFields): Promise<string> 
   ctx.fillStyle = '#000';
   ctx.font = '900 22px monospace';
   ctx.textBaseline = 'alphabetic';
-  ctx.fillText('ACESSE O SITE', 255, qy + qs - 20);
+  ctx.fillText('LISTA DE PEDIDOS', 255, qy + qs - 20);
 
   // Right details
   const rx = 550, maxW = 1180;

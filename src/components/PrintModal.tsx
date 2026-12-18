@@ -95,9 +95,10 @@ export const PrintModal: React.FC<PrintModalProps> = ({
                     <img
                       className="pp-qr"
                       src={qrUrl(currentPrint.code || '')}
-                      alt="QR"
+                      alt="QR Code Lista de Pedidos"
+                      title="QR Code para abrir o Controle de Pedidos"
                     />
-                    <div className="access">ACESSE O SITE</div>
+                    <div className="access">LISTA DE PEDIDOS</div>
                   </div>
                 </div>
 

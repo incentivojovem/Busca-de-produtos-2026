@@ -1,8 +1,8 @@
 import React from 'react';
-import { ShieldCheck, FileText, Sun, Moon, LifeBuoy, MessageSquare } from 'lucide-react';
+import { ShieldCheck, FileText, Sun, Moon, LifeBuoy, MessageSquare, ClipboardList } from 'lucide-react';
 import { UserAccessMode } from '../types';
 
-export type MainNavTab = 'search' | 'osint' | 'identificacao';
+export type MainNavTab = 'search' | 'osint' | 'identificacao' | 'controle_pedidos';
 
 interface HeaderProps {
   userEmail: string;
@@ -109,6 +109,26 @@ export const Header: React.FC<HeaderProps> = ({
 
           {!isOsintOnly && (
             <>
+              {isAdmin && (
+                <button
+                  id="controlePedidosBtn"
+                  type="button"
+                  onClick={() =>
+                    onTabChange(activeTab === 'controle_pedidos' ? 'search' : 'controle_pedidos')
+                  }
+                  title="Controle de Pedidos (Planilha 60 linhas — ADM)"
+                  aria-label="Controle de Pedidos"
+                  className={`h-8 sm:h-9 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition cursor-pointer ${
+                    activeTab === 'controle_pedidos'
+                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-500/20'
+                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600 hover:text-blue-600 dark:hover:text-blue-400'
+                  }`}
+                >
+                  <ClipboardList className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden lg:inline">Pedidos</span>
+                </button>
+              )}
+
               <button
                 id="identificacaoBtn"
                 type="button"

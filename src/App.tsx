@@ -54,7 +54,30 @@ import { PrintModal } from './components/PrintModal';
 import { RecordModal } from './components/RecordModal';
 import { OsintTool } from './components/OsintTool';
 import { IdentificacaoView } from './components/IdentificacaoView';
+import { ControlePedidosView } from './components/ControlePedidosView';
 import { SupportModal, SupportModalTab, parseSupportDoc } from './components/SupportModal';
+import { RegisterOrderModal, RegisterClientTarget } from './components/RegisterOrderModal';
+import { fetchCurrentOrderControl } from './utils/orderControlService';
+
+function checkControlePedidosRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const pagina = (params.get('pagina') || params.get('view') || params.get('page') || '')
+      .trim()
+      .toLowerCase();
+    const hash = window.location.hash.replace(/^#\/?/, '').trim().toLowerCase();
+    return (
+      pagina === 'controle-pedidos' ||
+      pagina === 'controle_pedidos' ||
+      pagina === 'pedidos' ||
+      hash === 'controle-pedidos' ||
+      hash === 'pedidos'
+    );
+  } catch {
+    return false;
+  }
+}
 
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -78,6 +101,9 @@ export default function App() {
     accessMode: UserAccessMode;
   } | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [publicPedidosRoute, setPublicPedidosRoute] = useState<boolean>(() =>
+    checkControlePedidosRoute()
+  );
   const [activeNavTab, setActiveNavTab] = useState<MainNavTab>('search');
   const [products, setProducts] = useState<DataRow[]>([]);
   const [clients, setClients] = useState<DataRow[]>([]);
@@ -117,6 +143,7 @@ export default function App() {
 
   // Modals & Overlays
   const [currentPrint, setCurrentPrint] = useState<ClientPrintFields | null>(null);
+  const [registerTarget, setRegisterTarget] = useState<RegisterClientTarget | null>(null);
   const [showRecordModal, setShowRecordModal] = useState(false);
   const [showSupportModal, setShowSupportModal] = useState(false);
   const [supportModalTab, setSupportModalTab] = useState<SupportModalTab>('compose');
@@ -173,6 +200,49 @@ export default function App() {
 
   const toggleTheme = useCallback(() => {
     setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  // Sync browser back/forward with public QR route
+  useEffect(() => {
+    const onPopState = () => {
+      setPublicPedidosRoute(checkControlePedidosRoute());
+    };
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('hashchange', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('hashchange', onPopState);
+    };
+  }, []);
+
+  const openPublicPedidosPage = useCallback(() => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('pagina', 'controle-pedidos');
+      window.history.pushState({}, '', url.toString());
+    } catch {
+      // ignore history errors
+    }
+    setPublicPedidosRoute(true);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  const closePublicPedidosPage = useCallback((goToTab?: MainNavTab) => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('pagina');
+      url.searchParams.delete('view');
+      url.searchParams.delete('page');
+      if (url.hash.toLowerCase().includes('controle-pedidos') || url.hash.toLowerCase().includes('pedidos')) {
+        url.hash = '';
+      }
+      window.history.pushState({}, '', url.toString());
+    } catch {
+      // ignore history errors
+    }
+    setPublicPedidosRoute(false);
+    if (goToTab) setActiveNavTab(goToTab);
+    window.scrollTo({ top: 0 });
   }, []);
 
   // Close search dropdown when clicking outside search-wrap
@@ -513,6 +583,7 @@ export default function App() {
             setProducts([]);
             setClients([]);
             setLoaded(true);
+            fetchCurrentOrderControl({ isAdmin }).catch(() => null);
             window.scrollTo({ top: 0 });
           } else {
             setCurrentUser({
@@ -524,6 +595,7 @@ export default function App() {
               accessMode: 'full'
             });
             await loadData();
+            fetchCurrentOrderControl({ isAdmin }).catch(() => null);
             window.scrollTo({ top: 0 });
             setTimeout(() => searchInputRef.current?.focus(), 100);
           }
@@ -552,6 +624,7 @@ export default function App() {
             accessMode: 'full'
           });
           await loadData();
+          fetchCurrentOrderControl({ isAdmin: true }).catch(() => null);
           window.scrollTo({ top: 0 });
         } finally {
           hideAppLoader();
@@ -572,7 +645,9 @@ export default function App() {
 
   // Firebase Auth listener
   useEffect(() => {
-    showAppLoader('Verificando acesso', 'Validando sua sessão e preparando o sistema...');
+    if (!checkControlePedidosRoute()) {
+      showAppLoader('Verificando acesso', 'Validando sua sessão e preparando o sistema...');
+    }
     const unsubscribe = onAuthStateChanged(auth, async user => {
       if (!user) {
         // If not authenticated via real Firebase, remain on login view
@@ -802,6 +877,22 @@ export default function App() {
     };
   }, [clients, clientHeaders]);
 
+  const clientSuggestionNames = useMemo(() => {
+    if (!clients || clients.length === 0) return [];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    clients.forEach(c => {
+      const n = getName({ category: 'clientes', record: c }, prodHeaders, clientHeaders)
+        .trim()
+        .toUpperCase();
+      if (n && !seen.has(n)) {
+        seen.add(n);
+        list.push(n);
+      }
+    });
+    return list;
+  }, [clients, prodHeaders, clientHeaders]);
+
   // Automatic return to Smart Search after printing a client complete
   const handlePrintSuccess = useCallback(() => {
     setCurrentPrint(null);
@@ -939,6 +1030,7 @@ export default function App() {
       setMySupportMessagesError(null);
       setAdminOpenTicketsCount(0);
       setCurrentPrint(null);
+      setRegisterTarget(null);
       setAuthError(null);
       setLoaded(false);
       hideAppLoader();
@@ -972,7 +1064,19 @@ export default function App() {
       <GlobalLoader show={loader.show} title={loader.title} text={loader.text} />
       <Toast message={toastMessage} />
 
-      {!currentUser ? (
+      {publicPedidosRoute ? (
+        <ControlePedidosView
+          isAdmin={Boolean(currentUser?.isAdmin)}
+          isPublicRoute={true}
+          isLoggedIn={Boolean(currentUser)}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onBack={currentUser ? () => closePublicPedidosPage(isOsintOnly ? 'osint' : 'search') : undefined}
+          onGoToLogin={!currentUser ? () => closePublicPedidosPage() : undefined}
+          onToast={showToast}
+          clientSuggestions={currentUser?.isAdmin ? clientSuggestionNames : []}
+        />
+      ) : !currentUser ? (
         <LoginView
           onLoginSuccess={handleLoginSuccess}
           showAppLoader={showAppLoader}
@@ -981,6 +1085,7 @@ export default function App() {
           onToggleTheme={toggleTheme}
           externalError={authError}
           onClearExternalError={() => setAuthError(null)}
+          onOpenPublicPedidos={openPublicPedidosPage}
         />
       ) : (
         <div id="appView">
@@ -994,6 +1099,9 @@ export default function App() {
             onTabChange={tab => {
               if (isOsintOnly) {
                 setActiveNavTab('osint');
+                return;
+              }
+              if (tab === 'controle_pedidos' && !currentUser.isAdmin) {
                 return;
               }
               setActiveNavTab(tab);
@@ -1129,6 +1237,23 @@ export default function App() {
                                 >
                                   Copiar CNPJ
                                 </button>
+                                {currentUser.isAdmin && (
+                                  <button
+                                    className="small register"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      saveRecentClient(liveRecord);
+                                      setRegisterTarget({
+                                        code: rc.code || getClientCode(liveRecord, clientHeaders),
+                                        name: rc.name
+                                      });
+                                    }}
+                                    title="Registrar cliente no Controle de Pedidos"
+                                    type="button"
+                                  >
+                                    Registrar
+                                  </button>
+                                )}
                                 <button
                                   className="small print"
                                   onClick={e => {
@@ -1242,6 +1367,23 @@ export default function App() {
                                       type="button"
                                     >
                                       Copiar CNPJ
+                                    </button>
+                                  )}
+                                  {!isP && currentUser.isAdmin && (
+                                    <button
+                                      className="small register"
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        saveRecentClient(it.record);
+                                        setRegisterTarget({
+                                          code,
+                                          name
+                                        });
+                                      }}
+                                      title="Registrar cliente no Controle de Pedidos"
+                                      type="button"
+                                    >
+                                      Registrar
                                     </button>
                                   )}
                                   {!isP && (
@@ -1393,6 +1535,24 @@ export default function App() {
               />
             </main>
           )}
+
+          {effectiveNavTab === 'controle_pedidos' && currentUser.isAdmin && (
+            <main className="w-full print:p-0 print:m-0">
+              <ControlePedidosView
+                isAdmin={true}
+                isPublicRoute={false}
+                isLoggedIn={true}
+                theme={theme}
+                onToggleTheme={toggleTheme}
+                onBack={() => {
+                  setActiveNavTab('search');
+                  setTimeout(() => searchInputRef.current?.focus(), 150);
+                }}
+                onToast={showToast}
+                clientSuggestions={clientSuggestionNames}
+              />
+            </main>
+          )}
         </div>
       )}
 
@@ -1420,6 +1580,18 @@ export default function App() {
           onClose={() => setCurrentPrint(null)}
           onToast={showToast}
           onPrintComplete={handlePrintSuccess}
+        />
+      )}
+
+      {/* Confirmation Modal to register client in Controle de Pedidos (ADM only) */}
+      {!isOsintOnly && currentUser?.isAdmin && (
+        <RegisterOrderModal
+          target={registerTarget}
+          onClose={() => setRegisterTarget(null)}
+          onSuccess={(assignedPedido, clienteText) => {
+            setRegisterTarget(null);
+            showToast(`Pedido Nº ${assignedPedido} registrado: ${clienteText}`);
+          }}
         />
       )}
 

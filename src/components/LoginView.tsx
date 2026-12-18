@@ -13,7 +13,8 @@ import {
   Loader2,
   AlertCircle,
   CheckCircle2,
-  ArrowLeft
+  ArrowLeft,
+  ClipboardList
 } from 'lucide-react';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import { initializeApp, deleteApp } from 'firebase/app';
@@ -73,6 +74,7 @@ interface LoginViewProps {
   onToggleTheme: () => void;
   externalError?: string | null;
   onClearExternalError?: () => void;
+  onOpenPublicPedidos?: () => void;
 }
 
 type AuthMode = 'login' | 'signup' | 'signupOsint' | 'recover' | 'oobReset';
@@ -100,7 +102,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
   theme,
   onToggleTheme,
   externalError,
-  onClearExternalError
+  onClearExternalError,
+  onOpenPublicPedidos
 }) => {
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
@@ -641,6 +644,19 @@ export const LoginView: React.FC<LoginViewProps> = ({
             aria-hidden="true"
             className="pointer-events-none absolute inset-x-10 top-0 h-px bg-gradient-to-r from-transparent via-blue-500/45 to-transparent"
           />
+
+          {/* Quick public shortcut to Controle de Pedidos (no login required) */}
+          {onOpenPublicPedidos && (
+            <button
+              type="button"
+              onClick={onOpenPublicPedidos}
+              title="Controle de Pedidos (sem login)"
+              aria-label="Abrir Controle de Pedidos sem login"
+              className="absolute top-4 left-4 h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-800/80 text-slate-500 dark:text-blue-400 hover:text-blue-600 dark:hover:text-blue-300 hover:bg-slate-100 dark:hover:bg-slate-700/80 active:scale-95 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              <ClipboardList className="w-4 h-4" />
+            </button>
+          )}
 
           {/* Compact theme toggle */}
           <button
@@ -1230,6 +1246,19 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 </button>
               </div>
             </motion.form>
+          )}
+
+          {onOpenPublicPedidos && (
+            <div className="mt-4 pt-3.5 border-t border-slate-200/70 dark:border-slate-800 flex justify-center">
+              <button
+                type="button"
+                onClick={onOpenPublicPedidos}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer py-1"
+              >
+                <ClipboardList className="w-3.5 h-3.5" />
+                <span>Lista de Controle de Pedidos (sem login)</span>
+              </button>
+            </div>
           )}
         </motion.div>
       </div>

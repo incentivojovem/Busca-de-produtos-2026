@@ -1,0 +1,652 @@
+import {
+  doc,
+  getDoc,
+  setDoc,
+  getDocs,
+  deleteDoc,
+  collection,
+  query,
+  orderBy,
+  limit
+} from 'firebase/firestore';
+import { auth, db } from '../firebase';
+import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
+
+const CURRENT_DOC_COLLECTION = 'orderControlDaily';
+const CURRENT_DOC_ID = 'current';
+const HISTORY_COLLECTION = 'orderControlHistory';
+const LOCAL_CACHE_KEY = 'sf_order_control_current_v1';
+const LOCAL_HISTORY_KEY = 'sf_order_control_history_v1';
+
+export function getSaoPauloDateKey(date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(date);
+    const y = parts.find(p => p.type === 'year')?.value;
+    const m = parts.find(p => p.type === 'month')?.value;
+    const d = parts.find(p => p.type === 'day')?.value;
+    if (y && m && d) return `${y}-${m}-${d}`;
+  } catch {
+    // fallback to local calendar date
+  }
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function formatPtBrDateFromKey(dateKey: string): string {
+  const [y, m, d] = String(dateKey || '').split('-');
+  if (!y || !m || !d) return dateKey;
+  return `${d}/${m}/${y}`;
+}
+
+export function createEmptyDailyOrderRows(count = 60): DailyOrderRow[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    pedido: idx + 1,
+    cliente: '',
+    separador: '',
+    obs: ''
+  }));
+}
+
+export function createBlankDailyOrderData(dateKey = getSaoPauloDateKey()): DailyOrderControlData {
+  return {
+    dateKey,
+    dateLabel: formatPtBrDateFromKey(dateKey),
+    notaAnterior: '',
+    rows: createEmptyDailyOrderRows(60),
+    updatedAt: new Date().toISOString()
+  };
+}
+
+export function normalizeDailyOrderRows(rawRows: unknown): DailyOrderRow[] {
+  const empty = createEmptyDailyOrderRows(60);
+  if (!Array.isArray(rawRows)) return empty;
+  return empty.map((_, idx) => {
+    const item = (rawRows[idx] || {}) as Partial<DailyOrderRow>;
+    return {
+      pedido: idx + 1,
+      cliente: String(item.cliente ?? '').slice(0, 140).toUpperCase(),
+      separador: String(item.separador ?? '').slice(0, 80).toUpperCase(),
+      obs: String(item.obs ?? '').slice(0, 120).toUpperCase()
+    };
+  });
+}
+
+export function hasDailyOrderContent(data: Pick<DailyOrderControlData, 'notaAnterior' | 'rows'>): boolean {
+  if (String(data.notaAnterior || '').trim() !== '') return true;
+  return (
+    Array.isArray(data.rows) &&
+    data.rows.some(
+      r =>
+        r.cliente.trim() !== '' ||
+        r.separador.trim() !== '' ||
+        String(r.obs ?? '').trim() !== ''
+    )
+  );
+}
+
+export function countFilledDailyOrderRows(rows: DailyOrderRow[]): number {
+  return rows.filter(
+    r =>
+      r.cliente.trim() !== '' ||
+      r.separador.trim() !== '' ||
+      String(r.obs ?? '').trim() !== ''
+  ).length;
+}
+
+function saveLocalCurrent(data: DailyOrderControlData): void {
+  try {
+    localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(data));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readLocalCurrent(): DailyOrderControlData | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DailyOrderControlData;
+    if (!parsed?.dateKey) return null;
+    return {
+      dateKey: parsed.dateKey,
+      dateLabel: parsed.dateLabel || formatPtBrDateFromKey(parsed.dateKey),
+      notaAnterior: String(parsed.notaAnterior ?? ''),
+      rows: normalizeDailyOrderRows(parsed.rows),
+      updatedAt: String(parsed.updatedAt || new Date().toISOString()),
+      updatedBy: parsed.updatedBy
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalHistory(history: DailyOrderHistoryRecord[]): void {
+  try {
+    localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(history.slice(0, 60)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readLocalHistory(): DailyOrderHistoryRecord[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function getIdTokenOrNull(): Promise<string | null> {
+  try {
+    if (!auth.currentUser) return null;
+    return await auth.currentUser.getIdToken();
+  } catch {
+    return null;
+  }
+}
+
+async function syncRolloverToFirestoreIfAdmin(
+  isAdmin: boolean,
+  todayKey: string
+): Promise<string | null> {
+  if (!isAdmin || !auth.currentUser) return null;
+  try {
+    const currentRef = doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID);
+    const snap = await getDoc(currentRef);
+    if (!snap.exists()) return null;
+
+    const fsData = snap.data() as Partial<DailyOrderControlData>;
+    const fsDateKey = String(fsData?.dateKey || '').trim();
+    if (!fsDateKey || fsDateKey === todayKey) return null;
+
+    const oldRows = normalizeDailyOrderRows(fsData?.rows);
+    const oldNota = String(fsData?.notaAnterior ?? '');
+    if (hasDailyOrderContent({ notaAnterior: oldNota, rows: oldRows })) {
+      const historyEntry: DailyOrderHistoryRecord = {
+        id: fsDateKey,
+        dateKey: fsDateKey,
+        dateLabel: String(fsData?.dateLabel || formatPtBrDateFromKey(fsDateKey)),
+        notaAnterior: oldNota,
+        rows: oldRows,
+        updatedAt: String(fsData?.updatedAt || new Date().toISOString()),
+        updatedBy: fsData?.updatedBy ? String(fsData.updatedBy) : undefined,
+        archivedAt: new Date().toISOString(),
+        filledCount: countFilledDailyOrderRows(oldRows)
+      };
+      await setDoc(doc(db, HISTORY_COLLECTION, historyEntry.id), historyEntry, { merge: true });
+    }
+
+    const blank = createBlankDailyOrderData(todayKey);
+    await setDoc(currentRef, {
+      ...blank,
+      updatedBy: 'auto-rollover-00h'
+    });
+    return fsDateKey;
+  } catch {
+    // Silent fallback if Firestore rules are not yet published for this collection
+    return null;
+  }
+}
+
+export async function fetchCurrentOrderControl(options?: {
+  isAdmin?: boolean;
+}): Promise<{ data: DailyOrderControlData; rolledOverFrom: string | null }> {
+  const todayKey = getSaoPauloDateKey();
+  let rolledOverFrom: string | null = null;
+
+  // 1. Primary: Server API (handles atomic 00h rollover even without login)
+  try {
+    const res = await fetch('/api/order-control', {
+      method: 'GET',
+      cache: 'no-store'
+    });
+    if (res.ok) {
+      const json = await res.json();
+      if (json?.success && json?.data) {
+        const normalized: DailyOrderControlData = {
+          dateKey: String(json.data.dateKey || todayKey),
+          dateLabel: String(json.data.dateLabel || formatPtBrDateFromKey(todayKey)),
+          notaAnterior: String(json.data.notaAnterior ?? ''),
+          rows: normalizeDailyOrderRows(json.data.rows),
+          updatedAt: String(json.data.updatedAt || new Date().toISOString()),
+          updatedBy: json.data.updatedBy ? String(json.data.updatedBy) : undefined
+        };
+        rolledOverFrom = json.rolledOverFrom || null;
+        saveLocalCurrent(normalized);
+
+        // Keep Firestore mirror synced on rollover when ADM opens/logs in
+        const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
+        if (!rolledOverFrom && fsRolled) rolledOverFrom = fsRolled;
+
+        return { data: normalized, rolledOverFrom };
+      }
+    }
+  } catch {
+    // Fall through to Firestore / localStorage fallback
+  }
+
+  // 2. Fallback: Firestore (if static deployment without Express backend)
+  try {
+    const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
+    if (fsRolled) rolledOverFrom = fsRolled;
+
+    const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
+    if (snap.exists()) {
+      const raw = snap.data() as Partial<DailyOrderControlData>;
+      const fsKey = String(raw?.dateKey || todayKey);
+      if (fsKey === todayKey) {
+        const data: DailyOrderControlData = {
+          dateKey: fsKey,
+          dateLabel: String(raw?.dateLabel || formatPtBrDateFromKey(fsKey)),
+          notaAnterior: String(raw?.notaAnterior ?? ''),
+          rows: normalizeDailyOrderRows(raw?.rows),
+          updatedAt: String(raw?.updatedAt || new Date().toISOString()),
+          updatedBy: raw?.updatedBy ? String(raw.updatedBy) : undefined
+        };
+        saveLocalCurrent(data);
+        return { data, rolledOverFrom };
+      } else {
+        // Day changed on read-only static host
+        return { data: createBlankDailyOrderData(todayKey), rolledOverFrom: fsKey };
+      }
+    }
+  } catch {
+    // Fall through to local cache
+  }
+
+  // 3. Fallback: localStorage with rollover check
+  const local = readLocalCurrent();
+  if (local) {
+    if (local.dateKey !== todayKey) {
+      if (hasDailyOrderContent(local)) {
+        const hist = readLocalHistory();
+        const entry: DailyOrderHistoryRecord = {
+          ...local,
+          id: local.dateKey,
+          archivedAt: new Date().toISOString(),
+          filledCount: countFilledDailyOrderRows(local.rows)
+        };
+        saveLocalHistory([entry, ...hist.filter(h => h.id !== entry.id)]);
+      }
+      const blank = createBlankDailyOrderData(todayKey);
+      saveLocalCurrent(blank);
+      return { data: blank, rolledOverFrom: local.dateKey };
+    }
+    return { data: local, rolledOverFrom: null };
+  }
+
+  const fresh = createBlankDailyOrderData(todayKey);
+  saveLocalCurrent(fresh);
+  return { data: fresh, rolledOverFrom: null };
+}
+
+export async function saveCurrentOrderControl(payload: {
+  dateKey: string;
+  notaAnterior: string;
+  rows: DailyOrderRow[];
+}): Promise<{ data: DailyOrderControlData; rolledOverFrom?: string | null; conflictRollover?: boolean }> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para salvar alterações.');
+  }
+
+  let serverSaved: DailyOrderControlData | null = null;
+
+  try {
+    const res = await fetch('/api/order-control', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        dateKey: payload.dateKey,
+        notaAnterior: payload.notaAnterior,
+        rows: payload.rows
+      })
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (res.status === 409 && json?.code === 'DAY_ROLLED_OVER' && json?.data) {
+      const rolledData: DailyOrderControlData = {
+        ...json.data,
+        rows: normalizeDailyOrderRows(json.data.rows)
+      };
+      saveLocalCurrent(rolledData);
+      return {
+        data: rolledData,
+        rolledOverFrom: json.rolledOverFrom || payload.dateKey,
+        conflictRollover: true
+      };
+    }
+
+    if (!res.ok) {
+      throw new Error(json?.error || 'Erro ao salvar Controle de Pedidos.');
+    }
+
+    if (json?.data) {
+      serverSaved = {
+        dateKey: String(json.data.dateKey),
+        dateLabel: String(json.data.dateLabel),
+        notaAnterior: String(json.data.notaAnterior ?? ''),
+        rows: normalizeDailyOrderRows(json.data.rows),
+        updatedAt: String(json.data.updatedAt || new Date().toISOString()),
+        updatedBy: json.data.updatedBy ? String(json.data.updatedBy) : undefined
+      };
+      saveLocalCurrent(serverSaved);
+    }
+  } catch (err: any) {
+    // Only fall back to Firestore if server endpoint itself was unreachable (network error / 404 on static host)
+    const msg = String(err?.message || '');
+    if (msg.includes('administradores') || msg.includes('Sessão') || msg.includes('DAY_ROLLED_OVER')) {
+      throw err;
+    }
+  }
+
+  const todayKey = getSaoPauloDateKey();
+  const effectiveData: DailyOrderControlData = serverSaved || {
+    dateKey: todayKey,
+    dateLabel: formatPtBrDateFromKey(todayKey),
+    notaAnterior: String(payload.notaAnterior ?? '').toUpperCase(),
+    rows: normalizeDailyOrderRows(payload.rows),
+    updatedAt: new Date().toISOString(),
+    updatedBy: auth.currentUser?.email || undefined
+  };
+
+  // Best-effort Firestore mirror (succeeds when updated firestore.rules are deployed)
+  try {
+    await setDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID), effectiveData);
+  } catch {
+    // Non-blocking if firestore.rules hasn't been deployed yet on productsearch231
+  }
+
+  saveLocalCurrent(effectiveData);
+  return { data: effectiveData };
+}
+
+export async function archiveAndClearCurrentOrderControl(): Promise<{
+  data: DailyOrderControlData;
+  history: DailyOrderHistoryRecord[];
+}> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária.');
+  }
+
+  let serverResult: { data: DailyOrderControlData; history: DailyOrderHistoryRecord[] } | null = null;
+  try {
+    const res = await fetch('/api/order-control/archive', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      }
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json?.error || 'Erro ao arquivar lista atual.');
+    }
+    if (json?.data) {
+      serverResult = {
+        data: {
+          ...json.data,
+          rows: normalizeDailyOrderRows(json.data.rows)
+        },
+        history: Array.isArray(json.history) ? json.history : []
+      };
+      saveLocalCurrent(serverResult.data);
+      saveLocalHistory(serverResult.history);
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('administradores') || msg.includes('Sessão')) {
+      throw err;
+    }
+  }
+
+  // Best-effort Firestore mirror
+  try {
+    const currentRef = doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID);
+    const snap = await getDoc(currentRef);
+    if (snap.exists()) {
+      const prev = snap.data() as DailyOrderControlData;
+      const prevRows = normalizeDailyOrderRows(prev.rows);
+      if (hasDailyOrderContent({ notaAnterior: prev.notaAnterior || '', rows: prevRows })) {
+        const entryId = `${prev.dateKey}_${Date.now()}`;
+        const entry: DailyOrderHistoryRecord = {
+          id: entryId,
+          dateKey: prev.dateKey,
+          dateLabel: prev.dateLabel || formatPtBrDateFromKey(prev.dateKey),
+          notaAnterior: prev.notaAnterior || '',
+          rows: prevRows,
+          updatedAt: prev.updatedAt || new Date().toISOString(),
+          updatedBy: prev.updatedBy || auth.currentUser?.email || undefined,
+          archivedAt: new Date().toISOString(),
+          filledCount: countFilledDailyOrderRows(prevRows)
+        };
+        await setDoc(doc(db, HISTORY_COLLECTION, entryId), entry);
+      }
+    }
+    const blank = createBlankDailyOrderData(getSaoPauloDateKey());
+    await setDoc(currentRef, blank);
+  } catch {
+    // non-blocking
+  }
+
+  if (serverResult) return serverResult;
+
+  const blank = createBlankDailyOrderData(getSaoPauloDateKey());
+  saveLocalCurrent(blank);
+  return { data: blank, history: readLocalHistory() };
+}
+
+export async function fetchOrderControlHistory(): Promise<DailyOrderHistoryRecord[]> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para consultar o histórico.');
+  }
+
+  const merged = new Map<string, DailyOrderHistoryRecord>();
+
+  try {
+    const res = await fetch('/api/order-control/history', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`
+      },
+      cache: 'no-store'
+    });
+    if (res.ok) {
+      const json = await res.json();
+      if (Array.isArray(json?.history)) {
+        json.history.forEach((item: DailyOrderHistoryRecord) => {
+          merged.set(item.id, {
+            ...item,
+            rows: normalizeDailyOrderRows(item.rows)
+          });
+        });
+      }
+    }
+  } catch {
+    // ignore if static host
+  }
+
+  // Merge Firestore history if accessible
+  try {
+    const snap = await getDocs(
+      query(collection(db, HISTORY_COLLECTION), orderBy('archivedAt', 'desc'), limit(90))
+    );
+    snap.docs.forEach(d => {
+      const item = d.data() as DailyOrderHistoryRecord;
+      const id = item.id || d.id;
+      if (!merged.has(id)) {
+        merged.set(id, {
+          ...item,
+          id,
+          rows: normalizeDailyOrderRows(item.rows)
+        });
+      }
+    });
+  } catch {
+    // non-blocking if rules aren't deployed yet
+  }
+
+  if (merged.size === 0) {
+    readLocalHistory().forEach(item => merged.set(item.id, item));
+  }
+
+  const list = Array.from(merged.values()).sort((a, b) =>
+    String(b.archivedAt || b.dateKey).localeCompare(String(a.archivedAt || a.dateKey))
+  );
+  saveLocalHistory(list);
+  return list;
+}
+
+export async function deleteOrderControlHistoryItem(id: string): Promise<void> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária.');
+  }
+
+  try {
+    await fetch(`/api/order-control/history/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+  } catch {
+    // ignore if static host
+  }
+
+  try {
+    await deleteDoc(doc(db, HISTORY_COLLECTION, id));
+  } catch {
+    // non-blocking
+  }
+
+  saveLocalHistory(readLocalHistory().filter(item => item.id !== id));
+}
+
+export async function registerClientInOrderControl(payload: {
+  code?: string;
+  name: string;
+  separador?: string;
+}): Promise<{
+  data: DailyOrderControlData;
+  assignedPedido: number;
+  clienteText: string;
+}> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para registrar pedidos.');
+  }
+
+  const cleanCode = String(payload.code ?? '').trim().toUpperCase();
+  const cleanName = String(payload.name ?? '').trim().toUpperCase();
+  const cleanSep = String(payload.separador ?? '').trim().toUpperCase();
+
+  if (!cleanName) {
+    throw new Error('Nome do cliente é obrigatório.');
+  }
+
+  const fallbackClienteText = (cleanCode ? `${cleanCode} - ${cleanName}` : cleanName).slice(0, 140);
+
+  try {
+    const res = await fetch('/api/order-control/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        code: cleanCode,
+        name: cleanName,
+        separador: cleanSep
+      })
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(json?.error || 'Erro ao registrar cliente na lista.');
+    }
+
+    if (json?.data && typeof json?.assignedPedido === 'number') {
+      const normalizedData: DailyOrderControlData = {
+        dateKey: String(json.data.dateKey),
+        dateLabel: String(json.data.dateLabel),
+        notaAnterior: String(json.data.notaAnterior ?? ''),
+        rows: normalizeDailyOrderRows(json.data.rows),
+        updatedAt: String(json.data.updatedAt || new Date().toISOString()),
+        updatedBy: json.data.updatedBy ? String(json.data.updatedBy) : undefined
+      };
+
+      try {
+        await setDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID), normalizedData);
+      } catch {
+        // non-blocking Firestore mirror
+      }
+      saveLocalCurrent(normalizedData);
+
+      return {
+        data: normalizedData,
+        assignedPedido: json.assignedPedido,
+        clienteText: String(json.clienteText || fallbackClienteText)
+      };
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (
+      msg.includes('administradores') ||
+      msg.includes('Sessão') ||
+      msg.includes('60 linhas') ||
+      msg.includes('obrigatório')
+    ) {
+      throw err;
+    }
+  }
+
+  // Fallback for static deployment without Express backend
+  const currentRes = await fetchCurrentOrderControl({ isAdmin: true });
+  const currentData = currentRes.data;
+  const slotIdx = currentData.rows.findIndex(
+    r =>
+      r.cliente.trim() === '' &&
+      r.separador.trim() === '' &&
+      String(r.obs ?? '').trim() === ''
+  );
+
+  if (slotIdx === -1) {
+    throw new Error('A lista de Controle de Pedidos já está com todas as 60 linhas preenchidas hoje.');
+  }
+
+  const nextRows = [...currentData.rows];
+  nextRows[slotIdx] = {
+    pedido: slotIdx + 1,
+    cliente: fallbackClienteText,
+    separador: cleanSep.slice(0, 80),
+    obs: ''
+  };
+
+  const savedRes = await saveCurrentOrderControl({
+    dateKey: currentData.dateKey,
+    notaAnterior: currentData.notaAnterior,
+    rows: nextRows
+  });
+
+  return {
+    data: savedRes.data,
+    assignedPedido: slotIdx + 1,
+    clienteText: fallbackClienteText
+  };
+}

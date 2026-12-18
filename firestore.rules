@@ -217,6 +217,15 @@ service cloud.firestore {
           isValidSupportMessageUserReadUpdate(request.resource.data, resource.data));
       allow delete: if isAdminUser();
     }
+
+    match /orderControlDaily/{docId} {
+      allow read: if true;
+      allow write: if isAdminUser();
+    }
+
+    match /orderControlHistory/{docId} {
+      allow read, write: if isAdminUser();
+    }
   }
 }
 

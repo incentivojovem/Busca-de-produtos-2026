@@ -1,0 +1,1380 @@
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import {
+  ArrowLeft,
+  ClipboardList,
+  Search,
+  History,
+  Printer,
+  QrCode,
+  Copy,
+  Check,
+  RefreshCw,
+  Trash2,
+  Save,
+  Sun,
+  Moon,
+  LogIn,
+  Lock,
+  Calendar,
+  ExternalLink,
+  X,
+  ChevronDown,
+  ChevronUp,
+  RotateCcw
+} from 'lucide-react';
+import QRCode from 'react-qr-code';
+import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
+import { getControlePedidosPublicUrl } from '../utils/searchEngine';
+import {
+  fetchCurrentOrderControl,
+  saveCurrentOrderControl,
+  archiveAndClearCurrentOrderControl,
+  fetchOrderControlHistory,
+  deleteOrderControlHistoryItem,
+  getSaoPauloDateKey,
+  createBlankDailyOrderData,
+  countFilledDailyOrderRows,
+  hasDailyOrderContent
+} from '../utils/orderControlService';
+
+interface ControlePedidosViewProps {
+  isAdmin: boolean;
+  isPublicRoute?: boolean;
+  isLoggedIn?: boolean;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+  onBack?: () => void;
+  onGoToLogin?: () => void;
+  onToast?: (msg: string) => void;
+  clientSuggestions?: string[];
+}
+
+type ViewTab = 'lista' | 'historico';
+type RowFilter = 'all' | 'filled' | 'pending_sep';
+
+export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
+  isAdmin,
+  isPublicRoute = false,
+  isLoggedIn = false,
+  theme,
+  onToggleTheme,
+  onBack,
+  onGoToLogin,
+  onToast,
+  clientSuggestions = []
+}) => {
+  const [orderData, setOrderData] = useState<DailyOrderControlData>(() => createBlankDailyOrderData());
+  const [loading, setLoading] = useState<boolean>(true);
+  const [saving, setSaving] = useState<boolean>(false);
+  const [saveState, setSaveState] = useState<'saved' | 'dirty' | 'saving' | 'error'>('saved');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [rolloverNotice, setRolloverNotice] = useState<string | null>(null);
+
+  const [activeSubTab, setActiveSubTab] = useState<ViewTab>('lista');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [rowFilter, setRowFilter] = useState<RowFilter>('all');
+
+  // QR Modal & Archive Confirmation
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+
+  // History state (ADM only)
+  const [historyList, setHistoryList] = useState<DailyOrderHistoryRecord[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
+  const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
+  const [confirmDeleteHistoryId, setConfirmDeleteHistoryId] = useState<string | null>(null);
+
+  const dirtyRef = useRef(false);
+  const latestDataRef = useRef<DailyOrderControlData>(orderData);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clientInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const sepInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const obsInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+
+  useEffect(() => {
+    latestDataRef.current = orderData;
+  }, [orderData]);
+
+  const publicUrl = useMemo(() => getControlePedidosPublicUrl(), []);
+
+  const loadCurrent = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      setErrorMessage(null);
+      try {
+        const res = await fetchCurrentOrderControl({ isAdmin });
+        if (!dirtyRef.current || res.rolledOverFrom) {
+          setOrderData(res.data);
+          dirtyRef.current = false;
+          setSaveState('saved');
+        }
+        if (res.rolledOverFrom) {
+          const [y, m, d] = res.rolledOverFrom.split('-');
+          const formattedOld = y && m && d ? `${d}/${m}/${y}` : res.rolledOverFrom;
+          setRolloverNotice(
+            `Novo dia após 00h: os pedidos de ${formattedOld} foram salvos no histórico e a lista de 60 linhas foi limpa automaticamente.`
+          );
+        }
+      } catch (err: any) {
+        if (!silent) {
+          setErrorMessage(err?.message || 'Não foi possível carregar o Controle de Pedidos.');
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [isAdmin]
+  );
+
+  useEffect(() => {
+    loadCurrent(false);
+  }, [loadCurrent]);
+
+  // Automatic midnight 00h check & public live sync every 30s + window focus
+  useEffect(() => {
+    const checkDateOrRefresh = () => {
+      const todayKey = getSaoPauloDateKey();
+      const loadedKey = latestDataRef.current?.dateKey;
+      if (loadedKey && loadedKey !== todayKey) {
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        dirtyRef.current = false;
+        loadCurrent(true);
+        return;
+      }
+      if (!isAdmin && !dirtyRef.current) {
+        loadCurrent(true);
+      }
+    };
+
+    const interval = setInterval(checkDateOrRefresh, 30_000);
+    const onFocus = () => checkDateOrRefresh();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') checkDateOrRefresh();
+    };
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isAdmin, loadCurrent]);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, []);
+
+  const persistNow = useCallback(
+    async (dataToSave: DailyOrderControlData, showToastOnSuccess = false) => {
+      if (!isAdmin) return;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      setSaving(true);
+      setSaveState('saving');
+      setErrorMessage(null);
+
+      try {
+        const res = await saveCurrentOrderControl({
+          dateKey: dataToSave.dateKey,
+          notaAnterior: dataToSave.notaAnterior,
+          rows: dataToSave.rows
+        });
+
+        dirtyRef.current = false;
+        setOrderData(res.data);
+        setSaveState('saved');
+
+        if (res.conflictRollover) {
+          setRolloverNotice(
+            'Virada de dia (00h) detectada: a lista anterior foi salva no histórico e uma nova planilha limpa foi aberta para hoje.'
+          );
+          onToast?.('Dia virado após 00h — nova lista limpa iniciada.');
+        } else if (showToastOnSuccess) {
+          onToast?.('Lista de Controle de Pedidos salva.');
+        }
+      } catch (err: any) {
+        setSaveState('error');
+        setErrorMessage(err?.message || 'Erro ao salvar alterações.');
+      } finally {
+        setSaving(false);
+      }
+    },
+    [isAdmin, onToast]
+  );
+
+  const scheduleAutoSave = useCallback(
+    (nextData: DailyOrderControlData) => {
+      if (!isAdmin) return;
+      dirtyRef.current = true;
+      setSaveState('dirty');
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => {
+        persistNow(latestDataRef.current, false);
+      }, 900);
+    },
+    [isAdmin, persistNow]
+  );
+
+  const handleNotaChange = (val: string) => {
+    if (!isAdmin) return;
+    const updated: DailyOrderControlData = {
+      ...orderData,
+      notaAnterior: val.toUpperCase()
+    };
+    setOrderData(updated);
+    scheduleAutoSave(updated);
+  };
+
+  const handleRowFieldChange = (
+    index: number,
+    field: 'cliente' | 'separador' | 'obs',
+    value: string
+  ) => {
+    if (!isAdmin) return;
+    const nextRows = [...orderData.rows];
+    nextRows[index] = {
+      ...nextRows[index],
+      [field]: value.toUpperCase()
+    };
+    const updated: DailyOrderControlData = {
+      ...orderData,
+      rows: nextRows
+    };
+    setOrderData(updated);
+    scheduleAutoSave(updated);
+  };
+
+  const handleClearRow = (index: number) => {
+    if (!isAdmin) return;
+    const nextRows = [...orderData.rows];
+    const targetRow = nextRows[index];
+    if (!targetRow) return;
+    nextRows[index] = {
+      pedido: targetRow.pedido,
+      cliente: '',
+      separador: '',
+      obs: ''
+    };
+    const updated: DailyOrderControlData = {
+      ...orderData,
+      rows: nextRows
+    };
+    setOrderData(updated);
+    scheduleAutoSave(updated);
+    onToast?.(`Linha ${targetRow.pedido} limpa para lançamento manual.`);
+    requestAnimationFrame(() => {
+      clientInputRefs.current[index]?.focus();
+    });
+  };
+
+  const handleCellKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    rowIdx: number,
+    col: 'cliente' | 'separador' | 'obs'
+  ) => {
+    if (e.key === 'Enter' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      const targetRefs =
+        col === 'cliente'
+          ? clientInputRefs.current
+          : col === 'separador'
+          ? sepInputRefs.current
+          : obsInputRefs.current;
+      const nextInput = targetRefs[rowIdx + 1];
+      if (nextInput) {
+        nextInput.focus();
+      } else if (col === 'cliente') {
+        sepInputRefs.current[0]?.focus();
+      } else if (col === 'separador') {
+        obsInputRefs.current[0]?.focus();
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const targetRefs =
+        col === 'cliente'
+          ? clientInputRefs.current
+          : col === 'separador'
+          ? sepInputRefs.current
+          : obsInputRefs.current;
+      targetRefs[rowIdx - 1]?.focus();
+    }
+  };
+
+  const loadHistory = useCallback(async () => {
+    if (!isAdmin) return;
+    setHistoryLoading(true);
+    try {
+      const list = await fetchOrderControlHistory();
+      setHistoryList(list);
+    } catch (err: any) {
+      onToast?.(err?.message || 'Erro ao carregar histórico.');
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [isAdmin, onToast]);
+
+  const handleSwitchSubTab = (tab: ViewTab) => {
+    setActiveSubTab(tab);
+    if (tab === 'historico' && isAdmin) {
+      loadHistory();
+    }
+  };
+
+  const handleArchiveAndClear = async () => {
+    if (!isAdmin || archiving) return;
+    setArchiving(true);
+    try {
+      const res = await archiveAndClearCurrentOrderControl();
+      dirtyRef.current = false;
+      setOrderData(res.data);
+      setHistoryList(res.history);
+      setSaveState('saved');
+      setConfirmArchive(false);
+      onToast?.('Lista arquivada no histórico e limpa para novos lançamentos.');
+    } catch (err: any) {
+      onToast?.(err?.message || 'Falha ao arquivar lista.');
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const handleDeleteHistory = async (id: string) => {
+    if (!isAdmin) return;
+    try {
+      await deleteOrderControlHistoryItem(id);
+      setHistoryList(prev => prev.filter(item => item.id !== id));
+      setConfirmDeleteHistoryId(null);
+      onToast?.('Registro removido do histórico.');
+    } catch (err: any) {
+      onToast?.(err?.message || 'Erro ao remover registro.');
+    }
+  };
+
+  const handleCopyPublicLink = async () => {
+    try {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(publicUrl);
+      } else {
+        const el = document.createElement('textarea');
+        el.value = publicUrl;
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        el.remove();
+      }
+      setCopiedLink(true);
+      onToast?.('Link da lista copiado!');
+      setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      onToast?.('Não foi possível copiar o link.');
+    }
+  };
+
+  const printSheet = (target: DailyOrderControlData) => {
+    const rowsHtml = target.rows
+      .map(
+        (r, idx) => `
+          <tr class="${idx % 2 === 0 ? 'zebra' : ''}">
+            <td class="col-num">${r.pedido}</td>
+            <td class="col-cli">${escapeHtml(r.cliente)}</td>
+            <td class="col-sep">${escapeHtml(r.separador)}</td>
+            <td class="col-obs">${escapeHtml(r.obs || '')}</td>
+          </tr>`
+      )
+      .join('');
+
+    const html = `<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Controle de Pedidos - ${escapeHtml(target.dateLabel)}</title>
+  <style>
+    @page { size: portrait; margin: 6mm; }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    body { font-family: Arial, Helvetica, sans-serif; color: #000; background: #fff; }
+    .sheet-head {
+      border: 2px solid #000;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      padding: 6px 10px;
+      margin-bottom: 4px;
+    }
+    .head-note { font-size: 11px; font-weight: 700; text-transform: uppercase; }
+    .head-title { font-size: 16px; font-weight: 900; letter-spacing: 0.04em; text-align: center; }
+    .head-date { font-size: 12px; font-weight: 900; text-align: right; font-variant-numeric: tabular-nums; }
+    table { width: 100%; border-collapse: collapse; border: 2px solid #000; table-layout: fixed; }
+    th {
+      border: 1px solid #000;
+      border-bottom: 2px solid #000;
+      background: #fff;
+      font-size: 10px;
+      font-weight: 900;
+      padding: 4px 6px;
+      text-align: left;
+    }
+    th.col-num { width: 48px; text-align: center; }
+    th.col-sep { width: 22%; }
+    th.col-obs { width: 24%; }
+    td {
+      border: 1px solid #000;
+      height: 15.2px;
+      font-size: 10px;
+      padding: 0 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      text-transform: uppercase;
+    }
+    tr.zebra td { background: #dcdcdc; }
+    td.col-num { text-align: center; font-weight: 800; font-variant-numeric: tabular-nums; }
+    td.col-cli { font-weight: 700; }
+    td.col-sep { font-weight: 600; }
+    td.col-obs { font-weight: 500; }
+  </style>
+</head>
+<body>
+  <div class="sheet-head">
+    <div class="head-note">${escapeHtml(target.notaAnterior || '')}</div>
+    <div class="head-title">CONTROLE DE PEDIDOS</div>
+    <div class="head-date">${escapeHtml(target.dateLabel)}</div>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th class="col-num">PEDIDO</th>
+        <th>CLIENTE:</th>
+        <th class="col-sep">SEPARADOR:</th>
+        <th class="col-obs">OBS:</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rowsHtml}
+    </tbody>
+  </table>
+</body>
+</html>`;
+
+    try {
+      const iframeId = 'controle-pedidos-60-print-frame';
+      let frame = document.getElementById(iframeId) as HTMLIFrameElement | null;
+      if (!frame) {
+        frame = document.createElement('iframe');
+        frame.id = iframeId;
+        frame.style.position = 'fixed';
+        frame.style.left = '-9999px';
+        frame.style.top = '-9999px';
+        frame.style.width = '0px';
+        frame.style.height = '0px';
+        frame.style.border = '0';
+        document.body.appendChild(frame);
+      }
+      const doc = frame.contentWindow?.document || frame.contentDocument;
+      if (!doc || !frame.contentWindow) {
+        window.print();
+        return;
+      }
+      doc.open();
+      doc.write(html);
+      doc.close();
+      setTimeout(() => {
+        frame?.contentWindow?.focus();
+        frame?.contentWindow?.print();
+      }, 220);
+    } catch {
+      window.print();
+    }
+  };
+
+  const filledCount = useMemo(() => countFilledDailyOrderRows(orderData.rows), [orderData.rows]);
+  const withSeparatorCount = useMemo(
+    () => orderData.rows.filter(r => r.separador.trim() !== '').length,
+    [orderData.rows]
+  );
+
+  const separatorSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    orderData.rows.forEach(r => {
+      const s = r.separador.trim();
+      if (s) set.add(s);
+    });
+    return Array.from(set).sort();
+  }, [orderData.rows]);
+
+  const filteredRows = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return orderData.rows
+      .map((row, index) => ({ row, index }))
+      .filter(({ row }) => {
+        if (rowFilter === 'filled') {
+          if (!row.cliente.trim() && !row.separador.trim() && !String(row.obs ?? '').trim()) {
+            return false;
+          }
+        } else if (rowFilter === 'pending_sep') {
+          if (!row.cliente.trim() || row.separador.trim()) return false;
+        }
+        if (!q) return true;
+        return (
+          String(row.pedido).includes(q) ||
+          row.cliente.toLowerCase().includes(q) ||
+          row.separador.toLowerCase().includes(q) ||
+          String(row.obs ?? '').toLowerCase().includes(q)
+        );
+      });
+  }, [orderData.rows, rowFilter, searchTerm]);
+
+  const filteredHistory = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return historyList;
+    return historyList.filter(item => {
+      if (item.dateLabel.toLowerCase().includes(q) || item.dateKey.includes(q)) return true;
+      if (item.notaAnterior.toLowerCase().includes(q)) return true;
+      return item.rows.some(
+        r =>
+          r.cliente.toLowerCase().includes(q) ||
+          r.separador.toLowerCase().includes(q) ||
+          String(r.obs ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [historyList, historySearch]);
+
+  const updatedTimeLabel = useMemo(() => {
+    if (!orderData.updatedAt) return '';
+    try {
+      return new Date(orderData.updatedAt).toLocaleTimeString('pt-BR', {
+        hour: '2-digit',
+        minute: '2-digit'
+      });
+    } catch {
+      return '';
+    }
+  }, [orderData.updatedAt]);
+
+  const isDark = theme === 'dark';
+
+  return (
+    <div
+      className={`min-h-screen w-full transition-colors ${
+        isPublicRoute && !isLoggedIn
+          ? 'bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100'
+          : ''
+      }`}
+    >
+      {/* Public Standalone Header (when accessed via QR code or login shortcut without full app header) */}
+      {isPublicRoute && !isLoggedIn && (
+        <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+          <div className="w-full max-w-6xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-blue-600 text-white flex items-center justify-center font-black text-xs shadow-sm shrink-0">
+                SF
+              </div>
+              <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap truncate">
+                Controle de Pedidos
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                title={isDark ? 'Modo claro' : 'Modo noturno'}
+                aria-label={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+                className="h-9 w-9 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-amber-400 hover:bg-slate-50 dark:hover:bg-slate-700 transition cursor-pointer"
+              >
+                {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+
+              {onGoToLogin && (
+                <button
+                  type="button"
+                  onClick={onGoToLogin}
+                  className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Entrar</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </header>
+      )}
+
+      <div className="w-full max-w-[1180px] mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-4">
+        {/* Top Control Panel */}
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              {onBack && (
+                <button
+                  type="button"
+                  onClick={onBack}
+                  className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Voltar</span>
+                </button>
+              )}
+
+              <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                <ClipboardList className="w-5 h-5" />
+              </div>
+
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif] leading-tight">
+                  Controle de Pedidos
+                </h1>
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                  <span>{orderData.dateLabel}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>60 linhas</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{filledCount} preenchido(s)</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{withSeparatorCount} com separador</span>
+                  {!isAdmin && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 font-sans font-medium">
+                        <Lock className="w-3 h-3" />
+                        Somente leitura
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Right Controls */}
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isAdmin && (
+                <div
+                  role="tablist"
+                  aria-label="Visualização do Controle de Pedidos"
+                  className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSubTab === 'lista'}
+                    onClick={() => handleSwitchSubTab('lista')}
+                    className={`h-8 px-3 rounded-lg text-xs font-bold whitespace-nowrap transition cursor-pointer ${
+                      activeSubTab === 'lista'
+                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Planilha (60)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeSubTab === 'historico'}
+                    onClick={() => handleSwitchSubTab('historico')}
+                    className={`h-8 px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
+                      activeSubTab === 'historico'
+                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span>Histórico</span>
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => loadCurrent(false)}
+                disabled={loading}
+                title="Atualizar lista"
+                className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>Atualizar</span>
+              </button>
+
+              {isAdmin && activeSubTab === 'lista' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowQrModal(true)}
+                    className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                  >
+                    <QrCode className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>QR / Link</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => printSheet(orderData)}
+                    className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Imprimir</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setConfirmArchive(true)}
+                    disabled={archiving}
+                    className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:border-rose-200 dark:hover:border-rose-800 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Arquivar e Limpar</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => persistNow(orderData, true)}
+                    disabled={saving}
+                    className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm shadow-blue-500/20 transition cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{saving ? 'Salvando...' : 'Salvar'}</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Notices */}
+          {rolloverNotice && (
+            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-800 dark:text-blue-200">
+              <span>{rolloverNotice}</span>
+              <button
+                type="button"
+                onClick={() => setRolloverNotice(null)}
+                aria-label="Fechar aviso"
+                className="p-1 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {errorMessage && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+              {errorMessage}
+            </div>
+          )}
+
+          {/* Inline Archive Confirmation (no window.confirm) */}
+          {confirmArchive && isAdmin && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+              <span>
+                {hasDailyOrderContent(orderData)
+                  ? 'Deseja salvar esta lista atual no Histórico e limpar todas as 60 linhas agora?'
+                  : 'Limpar os campos e reiniciar a planilha de hoje?'}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmArchive(false)}
+                  className="h-8 px-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleArchiveAndClear}
+                  disabled={archiving}
+                  className="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                >
+                  {archiving ? 'Arquivando...' : 'Confirmar'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Search & Filter Row (when viewing Lista) */}
+          {activeSubTab === 'lista' && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={e => setSearchTerm(e.target.value)}
+                  placeholder="Buscar por pedido, cliente, separador ou obs..."
+                  className="w-full h-9 pl-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition"
+                />
+                {searchTerm && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchTerm('')}
+                    aria-label="Limpar busca"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3">
+                <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => setRowFilter('all')}
+                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                      rowFilter === 'all'
+                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Todas (60)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRowFilter('filled')}
+                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                      rowFilter === 'filled'
+                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Preenchidos ({filledCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRowFilter('pending_sep')}
+                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                      rowFilter === 'pending_sep'
+                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Sem separador
+                  </button>
+                </div>
+
+                {isAdmin ? (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium whitespace-nowrap">
+                    {saveState === 'saving'
+                      ? 'Salvando alterações...'
+                      : saveState === 'dirty'
+                      ? 'Alterações não salvas...'
+                      : saveState === 'error'
+                      ? 'Falha ao salvar'
+                      : updatedTimeLabel
+                      ? `Salvo às ${updatedTimeLabel}`
+                      : 'Sincronizado'}
+                  </span>
+                ) : (
+                  updatedTimeLabel && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums whitespace-nowrap">
+                      Atualizado às {updatedTimeLabel}
+                    </span>
+                  )
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* SUBTAB 1: 60-ROW ORDER SHEET (MATCHING ATTACHED IMAGE STRUCTURE) */}
+        {activeSubTab === 'lista' && (
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
+            {/* Sheet Banner mirroring image header (+ 15 DE ONTEM | CONTROLE DE PEDIDOS | 18/12/2026) */}
+            <div className="px-4 sm:px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2.5">
+              <div className="min-w-0">
+                {isAdmin ? (
+                  <input
+                    type="text"
+                    aria-label="Observação ou pendência anterior"
+                    placeholder="Ex: + 15 DE ONTEM"
+                    value={orderData.notaAnterior}
+                    onChange={e => handleNotaChange(e.target.value)}
+                    maxLength={80}
+                    className="w-full sm:max-w-[240px] h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold uppercase text-slate-800 dark:text-slate-100 placeholder:text-slate-400 placeholder:font-normal outline-none focus:border-blue-500 transition"
+                  />
+                ) : (
+                  <span className="text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300">
+                    {orderData.notaAnterior || ''}
+                  </span>
+                )}
+              </div>
+
+              <div className="text-center">
+                <span className="text-sm sm:text-base font-black tracking-wider uppercase text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif]">
+                  CONTROLE DE PEDIDOS
+                </span>
+              </div>
+
+              <div className="sm:text-right flex items-center sm:justify-end gap-2 text-xs font-bold text-slate-700 dark:text-slate-200 font-['JetBrains_Mono',monospace] tabular-nums">
+                <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span>{orderData.dateLabel}</span>
+              </div>
+            </div>
+
+            {isAdmin && (
+              <>
+                <datalist id="controle-pedidos-clientes-list">
+                  {clientSuggestions.slice(0, 400).map((name, i) => (
+                    <option key={i} value={name} />
+                  ))}
+                </datalist>
+                <datalist id="controle-pedidos-separadores-list">
+                  {separatorSuggestions.map((sep, i) => (
+                    <option key={i} value={sep} />
+                  ))}
+                </datalist>
+              </>
+            )}
+
+            {/* Table Grid (4 Columns: PEDIDO | CLIENTE: | SEPARADOR: | OBS:) */}
+            {loading ? (
+              <div className="p-4 space-y-2">
+                {Array.from({ length: 12 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="h-9 rounded-lg bg-slate-100 dark:bg-slate-800/70 animate-pulse"
+                  />
+                ))}
+              </div>
+            ) : filteredRows.length === 0 ? (
+              <div className="py-14 px-4 text-center space-y-2">
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Nenhuma linha encontrada com o filtro atual.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchTerm('');
+                    setRowFilter('all');
+                  }}
+                  className="h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-slate-50 cursor-pointer"
+                >
+                  Mostrar todas as 60 linhas
+                </button>
+              </div>
+            ) : (
+              <div className="w-full overflow-x-auto">
+                <table className="w-full min-w-[680px] table-fixed border-collapse text-left">
+                  <colgroup>
+                    <col className="w-[54px] sm:w-[70px]" />
+                    <col />
+                    <col className="w-[23%] sm:w-[22%]" />
+                    <col className="w-[24%] sm:w-[24%]" />
+                  </colgroup>
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-950 border-b-2 border-slate-300 dark:border-slate-700 text-[11px] font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                      <th className="py-2.5 px-2 text-center border-r border-slate-200 dark:border-slate-800">
+                        PEDIDO
+                      </th>
+                      <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                        CLIENTE:
+                      </th>
+                      <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                        SEPARADOR:
+                      </th>
+                      <th className="py-2.5 px-3">OBS:</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredRows.map(({ row, index }) => {
+                      const isZebra = index % 2 === 0;
+                      const hasRowContent = Boolean(
+                        row.cliente.trim() || row.separador.trim() || String(row.obs ?? '').trim()
+                      );
+                      return (
+                        <tr
+                          key={row.pedido}
+                          className={`border-b border-slate-200/90 dark:border-slate-800 last:border-b-0 transition-colors ${
+                            isZebra
+                              ? 'bg-slate-100/80 dark:bg-slate-800/45'
+                              : 'bg-white dark:bg-slate-900'
+                          } hover:bg-blue-50/60 dark:hover:bg-blue-950/25`}
+                        >
+                          <td className="h-10 px-2 text-center border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums font-bold text-xs text-slate-700 dark:text-slate-200 select-none">
+                            {row.pedido}
+                          </td>
+
+                          <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
+                            {isAdmin ? (
+                              <div className="relative flex items-center h-10 w-full">
+                                <input
+                                  ref={el => {
+                                    clientInputRefs.current[index] = el;
+                                  }}
+                                  type="text"
+                                  list="controle-pedidos-clientes-list"
+                                  aria-label={`Cliente pedido ${row.pedido}`}
+                                  value={row.cliente}
+                                  onChange={e => handleRowFieldChange(index, 'cliente', e.target.value)}
+                                  onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
+                                  placeholder=""
+                                  className={`w-full h-10 pl-3 ${
+                                    hasRowContent ? 'pr-9' : 'pr-3'
+                                  } bg-transparent text-xs sm:text-[13px] font-bold uppercase text-slate-900 dark:text-slate-100 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
+                                />
+                                {hasRowContent && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleClearRow(index)}
+                                    title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
+                                    aria-label={`Limpar linha ${row.pedido}`}
+                                    className="absolute right-1.5 h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="h-10 px-3 flex items-center text-xs sm:text-[13px] font-bold uppercase text-slate-900 dark:text-slate-100 truncate">
+                                {row.cliente}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
+                            {isAdmin ? (
+                              <input
+                                ref={el => {
+                                  sepInputRefs.current[index] = el;
+                                }}
+                                type="text"
+                                list="controle-pedidos-separadores-list"
+                                aria-label={`Separador pedido ${row.pedido}`}
+                                value={row.separador}
+                                onChange={e => handleRowFieldChange(index, 'separador', e.target.value)}
+                                onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
+                                placeholder=""
+                                className="w-full h-10 px-3 bg-transparent text-xs sm:text-[13px] font-semibold uppercase text-slate-800 dark:text-slate-200 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
+                              />
+                            ) : (
+                              <div className="h-10 px-3 flex items-center text-xs sm:text-[13px] font-semibold uppercase text-slate-700 dark:text-slate-300 truncate">
+                                {row.separador}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="h-10 p-0">
+                            {isAdmin ? (
+                              <input
+                                ref={el => {
+                                  obsInputRefs.current[index] = el;
+                                }}
+                                type="text"
+                                aria-label={`Observação pedido ${row.pedido}`}
+                                value={row.obs || ''}
+                                onChange={e => handleRowFieldChange(index, 'obs', e.target.value)}
+                                onKeyDown={e => handleCellKeyDown(e, index, 'obs')}
+                                maxLength={120}
+                                placeholder=""
+                                className="w-full h-10 px-3 bg-transparent text-xs sm:text-[13px] font-medium uppercase text-slate-700 dark:text-slate-300 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
+                              />
+                            ) : (
+                              <div className="h-10 px-3 flex items-center text-xs sm:text-[13px] font-medium uppercase text-slate-600 dark:text-slate-300 truncate">
+                                {row.obs || ''}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* SUBTAB 2: HISTÓRICO PÓS-00H (ADM ONLY) */}
+        {isAdmin && activeSubTab === 'historico' && (
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif]">
+                  Histórico de Pedidos Arquivados
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Listas salvas automaticamente após 00h na virada do dia ou arquivadas manualmente.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={e => setHistorySearch(e.target.value)}
+                    placeholder="Buscar data ou cliente..."
+                    className="h-9 pl-8 pr-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={loadHistory}
+                  className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RotateCcw className={`w-3.5 h-3.5 ${historyLoading ? 'animate-spin' : ''}`} />
+                  <span>Recarregar</span>
+                </button>
+              </div>
+            </div>
+
+            {historyLoading ? (
+              <div className="space-y-2.5">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="h-16 rounded-xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
+                ))}
+              </div>
+            ) : filteredHistory.length === 0 ? (
+              <div className="py-12 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-xl space-y-1.5">
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Nenhum histórico registrado ainda
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Após 00h de cada dia com pedidos lançados, a lista será arquivada aqui automaticamente.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                {filteredHistory.map(item => {
+                  const isExpanded = expandedHistoryId === item.id;
+                  const filledRows = item.rows.filter(
+                    r =>
+                      r.cliente.trim() !== '' ||
+                      r.separador.trim() !== '' ||
+                      String(r.obs ?? '').trim() !== ''
+                  );
+                  return (
+                    <div key={item.id} className="bg-white dark:bg-slate-900">
+                      <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-bold text-slate-900 dark:text-white font-['JetBrains_Mono',monospace] tabular-nums">
+                              {item.dateLabel}
+                            </span>
+                            {item.notaAnterior && (
+                              <span className="text-xs font-semibold uppercase text-slate-600 dark:text-slate-300">
+                                · {item.notaAnterior}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-['JetBrains_Mono',monospace] tabular-nums">
+                            {item.filledCount} pedido(s) registrado(s)
+                            {item.updatedBy ? ` · ${item.updatedBy}` : ''}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => printSheet(item)}
+                            className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Imprimir</span>
+                          </button>
+
+                          {confirmDeleteHistoryId === item.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteHistory(item.id)}
+                                className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                              >
+                                Excluir
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteHistoryId(null)}
+                                className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 cursor-pointer"
+                              >
+                                Não
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteHistoryId(item.id)}
+                              title="Excluir registro do histórico"
+                              className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 hover:border-rose-200 dark:hover:border-rose-800 transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => setExpandedHistoryId(isExpanded ? null : item.id)}
+                            className="h-8 px-3 rounded-lg bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <span>{isExpanded ? 'Ocultar' : 'Ver Lista'}</span>
+                            {isExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="px-4 pb-4 pt-1 bg-slate-50/70 dark:bg-slate-950/40">
+                          <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto bg-white dark:bg-slate-900">
+                            <table className="w-full min-w-[620px] table-fixed border-collapse text-left">
+                              <colgroup>
+                                <col className="w-[60px]" />
+                                <col />
+                                <col className="w-[22%]" />
+                                <col className="w-[24%]" />
+                              </colgroup>
+                              <thead>
+                                <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                                  <th className="py-2 px-2 text-center border-r border-slate-200 dark:border-slate-700">
+                                    PEDIDO
+                                  </th>
+                                  <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-700">
+                                    CLIENTE:
+                                  </th>
+                                  <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-700">
+                                    SEPARADOR:
+                                  </th>
+                                  <th className="py-2 px-3">OBS:</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {filledRows.length === 0 ? (
+                                  <tr>
+                                    <td
+                                      colSpan={4}
+                                      className="py-4 px-3 text-center text-xs text-slate-500"
+                                    >
+                                      Sem linhas preenchidas.
+                                    </td>
+                                  </tr>
+                                ) : (
+                                  filledRows.map((r, idx) => (
+                                    <tr
+                                      key={r.pedido}
+                                      className={`border-b border-slate-200/80 dark:border-slate-800 last:border-b-0 ${
+                                        idx % 2 === 0
+                                          ? 'bg-slate-50 dark:bg-slate-800/40'
+                                          : 'bg-white dark:bg-slate-900'
+                                      }`}
+                                    >
+                                      <td className="py-2 px-2 text-center border-r border-slate-200/80 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold text-slate-700 dark:text-slate-200">
+                                        {r.pedido}
+                                      </td>
+                                      <td className="py-2 px-3 border-r border-slate-200/80 dark:border-slate-800 text-xs font-bold uppercase text-slate-900 dark:text-slate-100 truncate">
+                                        {r.cliente}
+                                      </td>
+                                      <td className="py-2 px-3 border-r border-slate-200/80 dark:border-slate-800 text-xs font-semibold uppercase text-slate-700 dark:text-slate-300 truncate">
+                                        {r.separador}
+                                      </td>
+                                      <td className="py-2 px-3 text-xs font-medium uppercase text-slate-600 dark:text-slate-300 truncate">
+                                        {r.obs || ''}
+                                      </td>
+                                    </tr>
+                                  ))
+                                )}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+      </div>
+
+      {/* QR Code & Public Link Modal (ADM) */}
+      {showQrModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <QrCode className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  QR Code da Lista de Pedidos
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowQrModal(false)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 flex flex-col items-center text-center space-y-4">
+              <div className="p-4 bg-white rounded-xl border border-slate-200">
+                <QRCode value={publicUrl} size={184} />
+              </div>
+
+              <div className="space-y-1">
+                <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                  Acesso público sem login (somente leitura)
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Este mesmo QR Code é impresso automaticamente na ficha de identificação do cliente.
+                </p>
+              </div>
+
+              <div className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] font-['JetBrains_Mono',monospace] text-slate-700 dark:text-slate-300 break-all">
+                {publicUrl}
+              </div>
+
+              <div className="w-full grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleCopyPublicLink}
+                  className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedLink ? 'Copiado' : 'Copiar Link'}</span>
+                </button>
+                <a
+                  href={publicUrl}
+                  className="h-9 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Abrir Lista</span>
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+function escapeHtml(text: string): string {
+  return String(text ?? '').replace(/[&<>"']/g, ch => {
+    switch (ch) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      case "'":
+        return '&#039;';
+      default:
+        return ch;
+    }
+  });
+}

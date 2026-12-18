@@ -123,4 +123,24 @@ export interface SupportMessageRecord {
   createdAtFormatted: string;
 }
 
+export interface DailyOrderRow {
+  pedido: number;
+  cliente: string;
+  separador: string;
+  obs: string;
+}
 
+export interface DailyOrderControlData {
+  dateKey: string;
+  dateLabel: string;
+  notaAnterior: string;
+  rows: DailyOrderRow[];
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface DailyOrderHistoryRecord extends DailyOrderControlData {
+  id: string;
+  archivedAt: string;
+  filledCount: number;
+}

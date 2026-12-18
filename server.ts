@@ -1,6 +1,7 @@
 import express, { Request, Response } from 'express';
 import cors from 'cors';
 import path from 'path';
+import fs from 'fs/promises';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
@@ -1276,6 +1277,626 @@ Schema esperado:
   } catch (err: any) {
     console.warn('Gemini interpret-order failed, using robust fallback:', err.message || err);
     return res.json(buildLocalInterpretation());
+  }
+});
+
+// -------------------------------------------------------------
+// 3B. CONTROLE DE PEDIDOS (60 LINHAS + HISTÓRICO PÓS 00H)
+// -------------------------------------------------------------
+const FIREBASE_PROJECT_ID = 'productsearch231';
+const FIREBASE_WEB_API_KEY =
+  process.env.FIREBASE_WEB_API_KEY?.trim() || 'AIzaSyB5EVqvQUqHzOZAIGTaihQ8NW56i-Xr0bA';
+const OWNER_ADMIN_EMAIL = 'juniorfran777@gmail.com';
+const ORDER_CONTROL_DIR = path.resolve(__dirname, '.data');
+const ORDER_CONTROL_FILE = path.join(ORDER_CONTROL_DIR, 'order-control.json');
+
+interface ServerOrderRow {
+  pedido: number;
+  cliente: string;
+  separador: string;
+  obs: string;
+}
+
+interface ServerOrderDay {
+  dateKey: string;
+  dateLabel: string;
+  notaAnterior: string;
+  rows: ServerOrderRow[];
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+interface ServerOrderHistoryEntry extends ServerOrderDay {
+  id: string;
+  archivedAt: string;
+  filledCount: number;
+}
+
+interface OrderControlStore {
+  current: ServerOrderDay;
+  history: ServerOrderHistoryEntry[];
+}
+
+function getSaoPauloDateKey(date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(date);
+  const y = parts.find(p => p.type === 'year')?.value || String(date.getFullYear());
+  const m = parts.find(p => p.type === 'month')?.value || String(date.getMonth() + 1).padStart(2, '0');
+  const d = parts.find(p => p.type === 'day')?.value || String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatPtBrDateFromKey(dateKey: string): string {
+  const [y, m, d] = String(dateKey || '').split('-');
+  if (!y || !m || !d) return dateKey;
+  return `${d}/${m}/${y}`;
+}
+
+function createEmptyOrderRows(count = 60): ServerOrderRow[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    pedido: idx + 1,
+    cliente: '',
+    separador: '',
+    obs: ''
+  }));
+}
+
+function sanitizeOrderRows(rawRows: any): ServerOrderRow[] {
+  const empty = createEmptyOrderRows(60);
+  if (!Array.isArray(rawRows)) return empty;
+  return empty.map((base, idx) => {
+    const incoming = rawRows[idx] || {};
+    return {
+      pedido: idx + 1,
+      cliente: String(incoming.cliente ?? '')
+        .slice(0, 140)
+        .toUpperCase()
+        .trimStart(),
+      separador: String(incoming.separador ?? '')
+        .slice(0, 80)
+        .toUpperCase()
+        .trimStart(),
+      obs: String(incoming.obs ?? '')
+        .slice(0, 120)
+        .toUpperCase()
+        .trimStart()
+    };
+  });
+}
+
+function hasOrderDayContent(day: ServerOrderDay): boolean {
+  if (String(day.notaAnterior || '').trim() !== '') return true;
+  return (
+    Array.isArray(day.rows) &&
+    day.rows.some(
+      r =>
+        r.cliente.trim() !== '' ||
+        r.separador.trim() !== '' ||
+        String(r.obs ?? '').trim() !== ''
+    )
+  );
+}
+
+function countFilledOrderRows(rows: ServerOrderRow[]): number {
+  return rows.filter(
+    r =>
+      r.cliente.trim() !== '' ||
+      r.separador.trim() !== '' ||
+      String(r.obs ?? '').trim() !== ''
+  ).length;
+}
+
+let orderControlMutex: Promise<any> = Promise.resolve();
+function runWithOrderControlLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = orderControlMutex.then(task, task);
+  orderControlMutex = next.catch(() => undefined);
+  return next;
+}
+
+async function readOrderStoreRaw(): Promise<OrderControlStore> {
+  const todayKey = getSaoPauloDateKey();
+  try {
+    const raw = await fs.readFile(ORDER_CONTROL_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<OrderControlStore>;
+    const currentDateKey = typeof parsed?.current?.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.current.dateKey)
+      ? parsed.current.dateKey
+      : todayKey;
+    const current: ServerOrderDay = {
+      dateKey: currentDateKey,
+      dateLabel: formatPtBrDateFromKey(currentDateKey),
+      notaAnterior: String(parsed?.current?.notaAnterior ?? '').slice(0, 120),
+      rows: sanitizeOrderRows(parsed?.current?.rows),
+      updatedAt: String(parsed?.current?.updatedAt || new Date().toISOString()),
+      updatedBy: parsed?.current?.updatedBy ? String(parsed.current.updatedBy) : undefined
+    };
+    const history: ServerOrderHistoryEntry[] = Array.isArray(parsed?.history)
+      ? parsed.history.map((h: any) => {
+          const dk = typeof h?.dateKey === 'string' ? h.dateKey : todayKey;
+          const rows = sanitizeOrderRows(h?.rows);
+          return {
+            id: String(h?.id || dk),
+            dateKey: dk,
+            dateLabel: String(h?.dateLabel || formatPtBrDateFromKey(dk)),
+            notaAnterior: String(h?.notaAnterior ?? '').slice(0, 120),
+            rows,
+            updatedAt: String(h?.updatedAt || h?.archivedAt || new Date().toISOString()),
+            updatedBy: h?.updatedBy ? String(h.updatedBy) : undefined,
+            archivedAt: String(h?.archivedAt || new Date().toISOString()),
+            filledCount: typeof h?.filledCount === 'number' ? h.filledCount : countFilledOrderRows(rows)
+          };
+        })
+      : [];
+    return { current, history };
+  } catch {
+    return {
+      current: {
+        dateKey: todayKey,
+        dateLabel: formatPtBrDateFromKey(todayKey),
+        notaAnterior: '',
+        rows: createEmptyOrderRows(60),
+        updatedAt: new Date().toISOString()
+      },
+      history: []
+    };
+  }
+}
+
+async function writeOrderStore(store: OrderControlStore): Promise<void> {
+  await fs.mkdir(ORDER_CONTROL_DIR, { recursive: true });
+  const tmpFile = `${ORDER_CONTROL_FILE}.tmp-${Date.now()}`;
+  await fs.writeFile(tmpFile, JSON.stringify(store, null, 2), 'utf-8');
+  await fs.rename(tmpFile, ORDER_CONTROL_FILE);
+}
+
+async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolledOverFrom: string | null }> {
+  const store = await readOrderStoreRaw();
+  const todayKey = getSaoPauloDateKey();
+  let rolledOverFrom: string | null = null;
+
+  if (store.current.dateKey !== todayKey) {
+    rolledOverFrom = store.current.dateKey;
+    if (hasOrderDayContent(store.current)) {
+      const filledCount = countFilledOrderRows(store.current.rows);
+      const archiveEntry: ServerOrderHistoryEntry = {
+        id: store.current.dateKey,
+        dateKey: store.current.dateKey,
+        dateLabel: store.current.dateLabel || formatPtBrDateFromKey(store.current.dateKey),
+        notaAnterior: store.current.notaAnterior,
+        rows: store.current.rows,
+        updatedAt: store.current.updatedAt,
+        updatedBy: store.current.updatedBy,
+        archivedAt: new Date().toISOString(),
+        filledCount
+      };
+      const existingIdx = store.history.findIndex(h => h.id === archiveEntry.id);
+      if (existingIdx >= 0) {
+        store.history[existingIdx] = archiveEntry;
+      } else {
+        store.history.unshift(archiveEntry);
+      }
+      store.history.sort((a, b) => b.archivedAt.localeCompare(a.archivedAt));
+      store.history = store.history.slice(0, 180);
+    }
+
+    store.current = {
+      dateKey: todayKey,
+      dateLabel: formatPtBrDateFromKey(todayKey),
+      notaAnterior: '',
+      rows: createEmptyOrderRows(60),
+      updatedAt: new Date().toISOString(),
+      updatedBy: 'auto-rollover-00h'
+    };
+    await writeOrderStore(store);
+  }
+
+  return { store, rolledOverFrom };
+}
+
+const adminAuthCache = new Map<string, { uid: string; email: string; isAdmin: boolean; expiresAt: number }>();
+
+function extractFirestoreStringField(fields: Record<string, any> | undefined, keys: string[]): string {
+  if (!fields || typeof fields !== 'object') return '';
+  for (const k of keys) {
+    const val = fields[k]?.stringValue;
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return '';
+}
+
+function isAdminRoleString(s: string): boolean {
+  const cleaned = s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+  return ['adm', 'admin', 'administrador', 'adm02', 'adm2'].includes(cleaned);
+}
+
+async function verifyAdminRequest(req: Request): Promise<{ ok: true; uid: string; email: string } | { ok: false; status: number; error: string }> {
+  const authHeader = String(req.headers.authorization || '');
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  const idToken = match?.[1]?.trim();
+  if (!idToken) {
+    return { ok: false, status: 401, error: 'Autenticação administrativa necessária.' };
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(idToken).digest('hex');
+  const cached = adminAuthCache.get(tokenHash);
+  if (cached && cached.expiresAt > Date.now()) {
+    if (!cached.isAdmin) {
+      return { ok: false, status: 403, error: 'Apenas administradores podem preencher ou editar esta lista.' };
+    }
+    return { ok: true, uid: cached.uid, email: cached.email };
+  }
+
+  try {
+    const lookupRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+        signal: AbortSignal.timeout(7000)
+      }
+    );
+
+    if (!lookupRes.ok) {
+      return { ok: false, status: 401, error: 'Sessão inválida ou expirada. Faça login novamente.' };
+    }
+
+    const lookupData = (await lookupRes.json()) as any;
+    const userObj = Array.isArray(lookupData?.users) ? lookupData.users[0] : null;
+    const uid = String(userObj?.localId || '').trim();
+    const email = String(userObj?.email || '').trim();
+    const displayName = String(userObj?.displayName || '').trim();
+
+    if (!uid || !email) {
+      return { ok: false, status: 401, error: 'Usuário não identificado.' };
+    }
+
+    let isAdmin = email.toLowerCase() === OWNER_ADMIN_EMAIL;
+
+    if (!isAdmin) {
+      const candidateDocIds = Array.from(
+        new Set(
+          [
+            uid,
+            email.toLowerCase(),
+            email,
+            displayName ? `${displayName} - ${email.toLowerCase()}` : ''
+          ].filter(Boolean)
+        )
+      );
+
+      for (const docId of candidateDocIds) {
+        try {
+          const fsRes = await fetch(
+            `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents/users/${encodeURIComponent(docId)}`,
+            {
+              headers: { Authorization: `Bearer ${idToken}` },
+              signal: AbortSignal.timeout(5000)
+            }
+          );
+          if (fsRes.ok) {
+            const fsDoc = (await fsRes.json()) as any;
+            const statusVal = extractFirestoreStringField(fsDoc?.fields, ['status', 'Status', 'role', 'tipoConta']);
+            if (isAdminRoleString(statusVal)) {
+              isAdmin = true;
+              break;
+            }
+          }
+        } catch {
+          // continue checking candidate IDs
+        }
+      }
+
+      if (!isAdmin) {
+        try {
+          const queryRes = await fetch(
+            `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents:runQuery`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                structuredQuery: {
+                  from: [{ collectionId: 'users' }],
+                  where: {
+                    fieldFilter: {
+                      field: { fieldPath: 'uid' },
+                      op: 'EQUAL',
+                      value: { stringValue: uid }
+                    }
+                  },
+                  limit: 5
+                }
+              }),
+              signal: AbortSignal.timeout(5000)
+            }
+          );
+          if (queryRes.ok) {
+            const rows = (await queryRes.json()) as any[];
+            for (const row of Array.isArray(rows) ? rows : []) {
+              const statusVal = extractFirestoreStringField(row?.document?.fields, ['status', 'Status', 'role', 'tipoConta']);
+              if (isAdminRoleString(statusVal)) {
+                isAdmin = true;
+                break;
+              }
+            }
+          }
+        } catch {
+          // ignore query fallback error
+        }
+      }
+    }
+
+    adminAuthCache.set(tokenHash, {
+      uid,
+      email,
+      isAdmin,
+      expiresAt: Date.now() + 60_000
+    });
+
+    if (!isAdmin) {
+      return { ok: false, status: 403, error: 'Apenas administradores podem preencher ou editar esta lista.' };
+    }
+
+    return { ok: true, uid, email };
+  } catch (err: any) {
+    return { ok: false, status: 500, error: 'Erro ao validar permissões de administrador.' };
+  }
+}
+
+// Public read-only endpoint for QR Code and initial check (auto-rolls over after 00h)
+app.get('/api/order-control', async (_req: Request, res: Response) => {
+  try {
+    const result = await runWithOrderControlLock(() => ensureOrderRollover());
+    return res.json({
+      success: true,
+      data: result.store.current,
+      rolledOverFrom: result.rolledOverFrom
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao carregar Controle de Pedidos.' });
+  }
+});
+
+// ADM-only save endpoint
+app.put('/api/order-control', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  try {
+    const { notaAnterior = '', rows = [], dateKey: clientDateKey } = req.body || {};
+    const result = await runWithOrderControlLock(async () => {
+      const { store, rolledOverFrom } = await ensureOrderRollover();
+      const todayKey = getSaoPauloDateKey();
+
+      if (clientDateKey && typeof clientDateKey === 'string' && clientDateKey !== todayKey) {
+        return {
+          conflictRollover: true,
+          data: store.current,
+          rolledOverFrom: clientDateKey
+        };
+      }
+
+      store.current = {
+        dateKey: todayKey,
+        dateLabel: formatPtBrDateFromKey(todayKey),
+        notaAnterior: String(notaAnterior ?? '').slice(0, 120).toUpperCase(),
+        rows: sanitizeOrderRows(rows),
+        updatedAt: new Date().toISOString(),
+        updatedBy: authCheck.email
+      };
+
+      await writeOrderStore(store);
+      return {
+        conflictRollover: false,
+        data: store.current,
+        rolledOverFrom
+      };
+    });
+
+    if (result.conflictRollover) {
+      return res.status(409).json({
+        error: 'O dia virou após 00h. A lista anterior foi arquivada no histórico e a nova planilha do dia foi carregada.',
+        code: 'DAY_ROLLED_OVER',
+        data: result.data,
+        rolledOverFrom: result.rolledOverFrom
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: result.data,
+      rolledOverFrom: result.rolledOverFrom
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao salvar Controle de Pedidos.' });
+  }
+});
+
+// ADM-only manual archive & clear
+app.post('/api/order-control/archive', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  try {
+    const result = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      const todayKey = getSaoPauloDateKey();
+      const filledCount = countFilledOrderRows(store.current.rows);
+
+      if (hasOrderDayContent(store.current)) {
+        const suffix = new Date().toLocaleTimeString('pt-BR', {
+          timeZone: 'America/Sao_Paulo',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        });
+        const entryId = store.history.some(h => h.id === store.current.dateKey)
+          ? `${store.current.dateKey}_${Date.now()}`
+          : store.current.dateKey;
+        const archiveEntry: ServerOrderHistoryEntry = {
+          id: entryId,
+          dateKey: store.current.dateKey,
+          dateLabel: `${store.current.dateLabel || formatPtBrDateFromKey(store.current.dateKey)} (${suffix})`,
+          notaAnterior: store.current.notaAnterior,
+          rows: store.current.rows,
+          updatedAt: store.current.updatedAt,
+          updatedBy: store.current.updatedBy || authCheck.email,
+          archivedAt: new Date().toISOString(),
+          filledCount
+        };
+        store.history.unshift(archiveEntry);
+        store.history = store.history.slice(0, 180);
+      }
+
+      store.current = {
+        dateKey: todayKey,
+        dateLabel: formatPtBrDateFromKey(todayKey),
+        notaAnterior: '',
+        rows: createEmptyOrderRows(60),
+        updatedAt: new Date().toISOString(),
+        updatedBy: authCheck.email
+      };
+
+      await writeOrderStore(store);
+      return store;
+    });
+
+    return res.json({
+      success: true,
+      data: result.current,
+      history: result.history
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao arquivar lista atual.' });
+  }
+});
+
+// ADM-only quick register from Search into next available slot (1..60)
+app.post('/api/order-control/register', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  const rawCode = String(req.body?.code ?? '').trim().toUpperCase();
+  const rawName = String(req.body?.name ?? '').trim().toUpperCase();
+  const rawSeparador = String(req.body?.separador ?? '').trim().toUpperCase();
+
+  if (!rawName) {
+    return res.status(400).json({ error: 'Nome do cliente é obrigatório para registrar na lista.' });
+  }
+
+  const clienteText = (rawCode ? `${rawCode} - ${rawName}` : rawName).slice(0, 140);
+  const separadorText = rawSeparador.slice(0, 80);
+
+  try {
+    const result = await runWithOrderControlLock(async () => {
+      const { store, rolledOverFrom } = await ensureOrderRollover();
+      const slotIdx = store.current.rows.findIndex(
+        r =>
+          r.cliente.trim() === '' &&
+          r.separador.trim() === '' &&
+          String(r.obs ?? '').trim() === ''
+      );
+
+      if (slotIdx === -1) {
+        return { full: true as const, data: store.current, rolledOverFrom };
+      }
+
+      const nextRows = [...store.current.rows];
+      nextRows[slotIdx] = {
+        pedido: slotIdx + 1,
+        cliente: clienteText,
+        separador: separadorText,
+        obs: ''
+      };
+
+      store.current = {
+        ...store.current,
+        rows: nextRows,
+        updatedAt: new Date().toISOString(),
+        updatedBy: authCheck.email
+      };
+
+      await writeOrderStore(store);
+      return {
+        full: false as const,
+        assignedPedido: slotIdx + 1,
+        clienteText,
+        data: store.current,
+        rolledOverFrom
+      };
+    });
+
+    if (result.full) {
+      return res.status(400).json({
+        error: 'A lista de Controle de Pedidos já está com todas as 60 linhas preenchidas hoje.'
+      });
+    }
+
+    return res.json({
+      success: true,
+      assignedPedido: result.assignedPedido,
+      clienteText: result.clienteText,
+      data: result.data,
+      rolledOverFrom: result.rolledOverFrom
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao registrar cliente na lista de Controle de Pedidos.' });
+  }
+});
+
+// ADM-only history listing
+app.get('/api/order-control/history', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  try {
+    const result = await runWithOrderControlLock(() => ensureOrderRollover());
+    return res.json({
+      success: true,
+      history: result.store.history,
+      rolledOverFrom: result.rolledOverFrom
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao carregar histórico de pedidos.' });
+  }
+});
+
+// ADM-only delete history item
+app.delete('/api/order-control/history/:id', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  const targetId = String(req.params.id || '').trim();
+  if (!targetId) {
+    return res.status(400).json({ error: 'ID do histórico é obrigatório.' });
+  }
+
+  try {
+    const history = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      store.history = store.history.filter(h => h.id !== targetId);
+      await writeOrderStore(store);
+      return store.history;
+    });
+    return res.json({ success: true, history });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao excluir registro do histórico.' });
   }
 });
 
