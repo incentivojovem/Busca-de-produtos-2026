@@ -1,18 +1,23 @@
 import React, { useState, useEffect } from 'react';
-import { Sun, Moon } from 'lucide-react';
+import { Sun, Moon, ShieldCheck, Lock } from 'lucide-react';
 import { initializeApp, deleteApp } from 'firebase/app';
 import { auth, db, firebaseConfig } from '../firebase';
+import { UserAccessMode } from '../types';
+import { buildUserFolderId } from '../utils/searchEngine';
 import {
   getAuth,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   sendPasswordResetEmail,
   updatePassword,
+  updateProfile,
   signOut,
   verifyPasswordResetCode,
   confirmPasswordReset
 } from 'firebase/auth';
 import {
+  getFirestore,
+  initializeFirestore,
   doc,
   setDoc,
   serverTimestamp,
@@ -23,15 +28,38 @@ import {
   getDocs
 } from 'firebase/firestore';
 
+function withTimeout<T>(promise: Promise<T>, ms = 6000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('TIMEOUT')), ms);
+    promise.then(
+      val => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      err => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 interface LoginViewProps {
-  onLoginSuccess: (user: { uid: string; email: string }) => void;
+  onLoginSuccess: (user: {
+    uid: string;
+    email: string;
+    accessMode?: UserAccessMode;
+    displayName?: string | null;
+  }) => Promise<void> | void;
   showAppLoader: (title: string, text: string) => void;
   hideAppLoader: () => void;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
+  externalError?: string | null;
+  onClearExternalError?: () => void;
 }
 
-type AuthMode = 'login' | 'signup' | 'recover' | 'oobReset';
+type AuthMode = 'login' | 'signup' | 'signupOsint' | 'recover' | 'oobReset';
 type RecoverStep = 'verify' | 'options';
 type RecoverAction = 'change' | 'email';
 
@@ -42,16 +70,24 @@ export const LoginView: React.FC<LoginViewProps> = ({
   showAppLoader,
   hideAppLoader,
   theme,
-  onToggleTheme
+  onToggleTheme,
+  externalError,
+  onClearExternalError
 }) => {
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmOsintPassword, setConfirmOsintPassword] = useState('');
   const [signupName, setSignupName] = useState('');
   const [signupCompany, setSignupCompany] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [createdOsintAccount, setCreatedOsintAccount] = useState<{
+    email: string;
+    nome: string;
+    uid: string;
+  } | null>(null);
 
   // Recovery & Password Change states
   const [recoverEmail, setRecoverEmail] = useState('');
@@ -91,10 +127,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const resetMessages = () => {
     setErrorMessage(null);
     setSuccessMessage(null);
+    onClearExternalError?.();
   };
 
   const openRecoverMode = () => {
     resetMessages();
+    setCreatedOsintAccount(null);
     setRecoverEmail(email.trim());
     setVerifiedEmail('');
     setRecoverStep('verify');
@@ -105,10 +143,21 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setAuthMode('recover');
   };
 
+  const openOsintSignupMode = () => {
+    resetMessages();
+    setCreatedOsintAccount(null);
+    setPassword('');
+    setConfirmOsintPassword('');
+    setAuthMode('signupOsint');
+  };
+
   const backToLogin = (prefillEmail?: string) => {
     setErrorMessage(null);
+    onClearExternalError?.();
+    setCreatedOsintAccount(null);
     if (prefillEmail) setEmail(prefillEmail);
     setPassword('');
+    setConfirmOsintPassword('');
     setAuthMode('login');
   };
 
@@ -127,74 +176,204 @@ export const LoginView: React.FC<LoginViewProps> = ({
       return;
     }
 
-    const signupMode = authMode === 'signup';
+    const isRegularSignup = authMode === 'signup';
+    const isOsintSignup = authMode === 'signupOsint';
+    const isAnySignup = isRegularSignup || isOsintSignup;
+
     setLoading(true);
     showAppLoader(
-      signupMode ? 'Criando conta' : 'Entrando no sistema',
-      signupMode ? 'Registrando seu acesso...' : 'Validando suas credenciais...'
+      isOsintSignup
+        ? 'Criando login OSINT'
+        : isRegularSignup
+        ? 'Criando conta'
+        : 'Entrando no sistema',
+      isOsintSignup
+        ? 'Configurando acesso exclusivo à aba OSINT...'
+        : isRegularSignup
+        ? 'Registrando seu acesso...'
+        : 'Validando suas credenciais...'
     );
 
+    let tempApp: ReturnType<typeof initializeApp> | null = null;
     try {
-      if (signupMode) {
+      if (isAnySignup) {
         const nome = signupName.trim();
         const empresa = signupCompany.trim();
         if (!nome || !empresa) {
-          throw { code: 'validation', message: 'Por favor, preencha seu nome e empresa.' };
+          throw { code: 'validation', message: 'Por favor, preencha seu nome e empresa ou setor.' };
         }
 
-        const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
-        const status = cleanEmail.toLowerCase() === OWNER_EMAIL ? 'adm' : 'bloqueado';
+        if (isOsintSignup) {
+          if (cleanEmail.toLowerCase() === OWNER_EMAIL) {
+            throw {
+              code: 'validation',
+              message: 'Este e-mail pertence ao administrador principal do sistema.'
+            };
+          }
+          if (confirmOsintPassword && confirmOsintPassword !== password) {
+            throw { code: 'validation', message: 'A confirmação de senha não confere.' };
+          }
+        }
+
+        // Isolated Firebase app ensures Firestore user profile is persisted before primary auth listener reacts
+        tempApp = initializeApp(firebaseConfig, `signup-${Date.now()}`);
+        const tempAuth = getAuth(tempApp);
+        let tempDb;
+        try {
+          tempDb = initializeFirestore(tempApp, {
+            experimentalAutoDetectLongPolling: true
+          });
+        } catch {
+          tempDb = getFirestore(tempApp);
+        }
+
+        const cred = await createUserWithEmailAndPassword(tempAuth, cleanEmail, password);
+        const userUid = cred.user.uid;
+        const isOwner = cleanEmail.toLowerCase() === OWNER_EMAIL;
+        const status = isOwner ? 'adm' : 'bloqueado';
+        const userFolderId = buildUserFolderId(nome, cleanEmail);
 
         try {
-          await setDoc(
-            doc(db, 'users', cred.user.uid),
-            {
-              uid: cred.user.uid,
-              email: cleanEmail.toLowerCase(),
-              nome,
-              empresa,
-              status,
-              grupo: '',
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp()
-            },
-            { merge: true }
+          await withTimeout(
+            updateProfile(cred.user, {
+              displayName: nome
+            }),
+            4000
           );
-        } catch (dbErr) {
-          console.warn('Firestore user doc write notice:', dbErr);
+        } catch {
+          // non-fatal if displayName update fails
         }
 
-        setSuccessMessage(
-          status === 'adm'
-            ? 'Cadastro concluído com sucesso!'
-            : 'Cadastro concluído! Sua conta está "Aguardando Liberação" de um administrador.'
-        );
+        // Ensure fresh ID token is attached before writing to Firestore (default)
+        await withTimeout(cred.user.getIdToken(true), 4000).catch(() => null);
 
-        onLoginSuccess({
-          uid: cred.user.uid,
-          email: cleanEmail
-        });
+        // Canonical schema matching users/{uid} in the (default) database
+        const canonicalPayload = {
+          uid: userUid,
+          email: cleanEmail.toLowerCase(),
+          nome,
+          empresa,
+          status,
+          grupo: isOsintSignup ? 'osint' : '',
+          googleAccessToken: null,
+          tokenSavedAt: null,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        };
+
+        // Extended payload adding explicit OSINT usage fields when permitted by rules
+        const extendedPayload = {
+          ...canonicalPayload,
+          tipoConta: isOsintSignup ? 'osint' : isOwner ? 'adm' : 'comum',
+          osintOnly: isOsintSignup,
+          accessMode: isOsintSignup ? 'osint' : 'full'
+        };
+
+        let profileSaved = false;
+        let lastDbError: any = null;
+
+        // 1. Primary write: users/{uid} with extended OSINT identification fields
+        try {
+          await withTimeout(
+            setDoc(doc(tempDb, 'users', userUid), extendedPayload, { merge: true }),
+            10000
+          );
+          profileSaved = true;
+        } catch (extErr) {
+          lastDbError = extErr;
+          // 2. Fallback: users/{uid} with strict canonical schema (still identifies OSINT via grupo: "osint")
+          try {
+            await withTimeout(
+              setDoc(doc(tempDb, 'users', userUid), canonicalPayload, { merge: true }),
+              10000
+            );
+            profileSaved = true;
+          } catch (canonErr) {
+            lastDbError = canonErr;
+            // 3. Secondary fallback: users/{Nome - email} if rules require folder ID
+            try {
+              await withTimeout(
+                setDoc(doc(tempDb, 'users', userFolderId), extendedPayload, { merge: true }),
+                8000
+              );
+              profileSaved = true;
+            } catch (folderErr) {
+              lastDbError = folderErr;
+            }
+          }
+        }
+
+        await signOut(tempAuth).catch(() => null);
+
+        if (!profileSaved) {
+          const errCode = String(lastDbError?.code || lastDbError?.message || 'erro desconhecido');
+          throw {
+            code: 'validation',
+            message: `Login criado na Autenticação (${userUid}), mas não foi possível gravar na coleção "users" do banco (default): ${errCode}. Verifique as regras do Firestore para permitir criação em users/{uid}.`
+          };
+        }
+
+        if (isOsintSignup) {
+          setCreatedOsintAccount({
+            email: cleanEmail,
+            nome,
+            uid: userUid
+          });
+          setSuccessMessage(
+            'Solicitação OSINT registrada na coleção users! Por segurança, o acesso inicia bloqueado até o administrador liberar seu status no Firebase.'
+          );
+          hideAppLoader();
+        } else if (isOwner) {
+          const mainCred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+          await onLoginSuccess({
+            uid: mainCred.user.uid,
+            email: mainCred.user.email || cleanEmail,
+            accessMode: 'full',
+            displayName: mainCred.user.displayName
+          });
+        } else {
+          setSuccessMessage(
+            `Cadastro concluído (${userUid})! Seu acesso está BLOQUEADO até a liberação do administrador no Firebase.`
+          );
+          setPassword('');
+          setAuthMode('login');
+          hideAppLoader();
+        }
       } else {
         const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-        onLoginSuccess({
+        await onLoginSuccess({
           uid: cred.user.uid,
-          email: cred.user.email || cleanEmail
+          email: cred.user.email || cleanEmail,
+          displayName: cred.user.displayName
         });
       }
     } catch (e: any) {
-      let m = e.message || 'Falha na autenticação.';
-      if (e.code === 'validation') m = e.message;
-      else if (e.code === 'auth/email-already-in-use') m = 'Este e-mail já está em uso.';
-      else if (e.code === 'auth/invalid-email') m = 'E-mail inválido.';
-      else if (
-        ['auth/wrong-password', 'auth/user-not-found', 'auth/invalid-credential'].includes(e.code)
+      let m = e?.message || 'Falha na autenticação.';
+      if (e?.code === 'validation') m = e.message;
+      else if (e?.code === 'auth/email-already-in-use') m = 'Este e-mail já está em uso.';
+      else if (e?.code === 'auth/invalid-email') m = 'E-mail inválido.';
+      else if (e?.code === 'auth/weak-password') m = 'A senha precisa ter pelo menos 6 caracteres.';
+      else if (e?.code === 'auth/user-disabled') m = 'Esta conta foi desativada pelo administrador.';
+      else if (e?.code === 'auth/too-many-requests') {
+        m = 'Muitas tentativas seguidas. Aguarde alguns minutos antes de tentar novamente.';
+      } else if (e?.code === 'auth/network-request-failed') {
+        m = 'Falha de conexão com a rede. Verifique sua internet e tente novamente.';
+      } else if (
+        ['auth/wrong-password', 'auth/user-not-found', 'auth/invalid-credential'].includes(e?.code)
       ) {
         m = 'E-mail ou senha incorretos.';
       }
       setErrorMessage(m);
-    } finally {
-      setLoading(false);
       hideAppLoader();
+    } finally {
+      if (tempApp) {
+        try {
+          await deleteApp(tempApp);
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      setLoading(false);
     }
   };
 
@@ -216,8 +395,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
       const usersRef = collection(db, 'users');
       const normalized = cleanEmail.toLowerCase();
 
-      const snapExact = await getDocs(
-        query(usersRef, where('email', '==', cleanEmail), limit(1))
+      const snapExact = await withTimeout(
+        getDocs(query(usersRef, where('email', '==', cleanEmail), limit(1))),
+        6000
       );
 
       let found = !snapExact.empty;
@@ -226,8 +406,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
       if (found) {
         matchedEmail = String(snapExact.docs[0].data()?.email || cleanEmail);
       } else if (cleanEmail !== normalized) {
-        const snapLower = await getDocs(
-          query(usersRef, where('email', '==', normalized), limit(1))
+        const snapLower = await withTimeout(
+          getDocs(query(usersRef, where('email', '==', normalized), limit(1))),
+          6000
         );
         if (!snapLower.empty) {
           found = true;
@@ -254,8 +435,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
         'E-mail confirmado no banco de dados! Escolha como deseja trocar ou recuperar sua senha.'
       );
     } catch (err: any) {
-      if (err?.code === 'permission-denied') {
-        // Fallback when public read on users is restricted by Firestore rules
+      if (err?.code === 'permission-denied' || err?.message === 'TIMEOUT') {
+        // Fallback when public read on users is restricted or slow
         setVerifiedEmail(cleanEmail);
         setRecoverStep('options');
         setSuccessMessage(
@@ -401,6 +582,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const titleText =
     authMode === 'signup'
       ? 'Criar Conta'
+      : authMode === 'signupOsint'
+      ? 'Criar Login OSINT'
       : authMode === 'recover'
       ? 'Recuperar / Trocar Senha'
       : authMode === 'oobReset'
@@ -410,11 +593,17 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const subtitleText =
     authMode === 'signup'
       ? 'Cadastre-se para acessar o sistema de produtos e clientes.'
+      : authMode === 'signupOsint'
+      ? 'Crie um acesso exclusivo para a aba de Inteligência Cadastral (OSINT), sem acesso a produtos, clientes ou cadastros.'
       : authMode === 'recover'
       ? 'Verifique seu e-mail no banco de usuários para trocar sua senha ou solicitar recuperação.'
       : authMode === 'oobReset'
       ? `Defina uma nova senha de acesso para ${verifiedEmail}.`
       : 'Entre com a mesma conta do sistema original. Os dados só são carregados depois da autenticação e validação do perfil.';
+
+  const displayedError = errorMessage || externalError;
+  const isAuthFormMode =
+    authMode === 'login' || authMode === 'signup' || authMode === 'signupOsint';
 
   return (
     <div id="loginView" className="login-shell">
@@ -425,7 +614,9 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <div className="min-w-0">
               <h1 id="authTitle">{titleText}</h1>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                Busca de Produtos e Clientes
+                {authMode === 'signupOsint'
+                  ? 'Acesso Restrito — Inteligência Cadastral'
+                  : 'Busca de Produtos e Clientes'}
               </div>
             </div>
           </div>
@@ -442,7 +633,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
         <p id="authSubtitle">{subtitleText}</p>
 
-        {(authMode === 'login' || authMode === 'signup') && (
+        {isAuthFormMode && (
           <div className="auth-tabs">
             <button
               type="button"
@@ -450,6 +641,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               id="tabLogin"
               onClick={() => {
                 setAuthMode('login');
+                setCreatedOsintAccount(null);
                 resetMessages();
               }}
             >
@@ -461,17 +653,29 @@ export const LoginView: React.FC<LoginViewProps> = ({
               id="tabSignup"
               onClick={() => {
                 setAuthMode('signup');
+                setCreatedOsintAccount(null);
                 resetMessages();
               }}
             >
               Cadastrar
             </button>
+            <button
+              type="button"
+              className={`auth-tab inline-flex items-center justify-center gap-1 ${
+                authMode === 'signupOsint' ? 'active' : ''
+              }`}
+              id="tabSignupOsint"
+              onClick={openOsintSignupMode}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>Acesso OSINT</span>
+            </button>
           </div>
         )}
 
-        {errorMessage && (
+        {displayedError && (
           <div id="loginError">
-            <div className="error">{errorMessage}</div>
+            <div className="error">{displayedError}</div>
           </div>
         )}
 
@@ -481,75 +685,151 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </div>
         )}
 
-        {(authMode === 'login' || authMode === 'signup') && (
-          <form onSubmit={handleSubmit}>
-            {authMode === 'signup' && (
-              <div id="signupExtra" className="signup-extra">
-                <input
-                  id="signupName"
-                  type="text"
-                  placeholder="Seu nome"
-                  autoComplete="name"
-                  value={signupName}
-                  onChange={e => setSignupName(e.target.value)}
-                />
-                <input
-                  id="signupCompany"
-                  type="text"
-                  placeholder="Empresa"
-                  value={signupCompany}
-                  onChange={e => setSignupCompany(e.target.value)}
-                />
+        {authMode === 'signupOsint' && createdOsintAccount ? (
+          <div className="mt-3 space-y-3">
+            <div className="rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 space-y-2">
+              <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 text-xs font-extrabold">
+                <Lock className="w-4 h-4 shrink-0" />
+                <span>Acesso Bloqueado — Aguardando Liberação</span>
               </div>
-            )}
-
-            <input
-              id="email"
-              type="email"
-              placeholder="E-mail"
-              autoComplete="username"
-              value={email}
-              onChange={e => setEmail(e.target.value)}
-            />
-
-            <input
-              id="password"
-              type="password"
-              placeholder="Senha (mínimo 6 caracteres)"
-              autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
-              value={password}
-              onChange={e => setPassword(e.target.value)}
-            />
-
-            {authMode === 'login' && (
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '2px' }}>
-                <button
-                  type="button"
-                  id="forgotPasswordBtn"
-                  className="login-link-btn"
-                  onClick={openRecoverMode}
-                >
-                  Esqueci ou quero trocar minha senha
-                </button>
+              <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
+                <div>
+                  <span className="font-semibold">Responsável:</span> {createdOsintAccount.nome}
+                </div>
+                <div>
+                  <span className="font-semibold">E-mail:</span> {createdOsintAccount.email}
+                </div>
+                <div>
+                  <span className="font-semibold">Documento em users (UID):</span>{' '}
+                  <span className="font-mono text-[10px]">{createdOsintAccount.uid}</span>
+                </div>
+                <div>
+                  <span className="font-semibold">Identificação no banco:</span>{' '}
+                  <span className="font-mono text-[10px]">grupo: &quot;osint&quot;</span>
+                </div>
+                <div>
+                  <span className="font-semibold">Permissão após liberação:</span> Apenas Aba OSINT
+                </div>
               </div>
-            )}
+            </div>
 
             <button
-              id="loginBtn"
-              className="primary"
-              style={{ width: '100%', marginTop: '8px' }}
-              type="submit"
-              disabled={loading}
+              type="button"
+              className="primary w-full"
+              onClick={() => backToLogin(createdOsintAccount.email)}
             >
-              {loading
-                ? authMode === 'signup'
-                  ? 'Criando...'
-                  : 'Entrando...'
-                : authMode === 'signup'
-                ? 'Criar Conta'
-                : 'Entrar no Sistema'}
+              Voltar para o Login
             </button>
-          </form>
+          </div>
+        ) : (
+          isAuthFormMode && (
+            <form onSubmit={handleSubmit}>
+              {authMode === 'signupOsint' && (
+                <div className="mb-2.5 px-3 py-2.5 rounded-xl bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 text-[11px] text-blue-800 dark:text-blue-200 flex items-start gap-2 leading-relaxed">
+                  <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-blue-600 dark:text-blue-400" />
+                  <span>
+                    Este login terá acesso restrito <b>exclusivamente à aba OSINT</b>, sem acesso à pesquisa de produtos/clientes, identificação ou cadastros.
+                  </span>
+                </div>
+              )}
+
+              {(authMode === 'signup' || authMode === 'signupOsint') && (
+                <div id="signupExtra" className="signup-extra">
+                  <input
+                    id="signupName"
+                    type="text"
+                    placeholder="Seu nome"
+                    autoComplete="name"
+                    value={signupName}
+                    onChange={e => setSignupName(e.target.value)}
+                  />
+                  <input
+                    id="signupCompany"
+                    type="text"
+                    placeholder={authMode === 'signupOsint' ? 'Empresa / Setor' : 'Empresa'}
+                    value={signupCompany}
+                    onChange={e => setSignupCompany(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <input
+                id="email"
+                type="email"
+                placeholder="E-mail"
+                autoComplete="username"
+                value={email}
+                onChange={e => setEmail(e.target.value)}
+              />
+
+              <input
+                id="password"
+                type="password"
+                placeholder="Senha (mínimo 6 caracteres)"
+                autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+                value={password}
+                onChange={e => setPassword(e.target.value)}
+              />
+
+              {authMode === 'signupOsint' && (
+                <input
+                  id="confirmOsintPassword"
+                  type="password"
+                  placeholder="Confirmar senha"
+                  autoComplete="new-password"
+                  value={confirmOsintPassword}
+                  onChange={e => setConfirmOsintPassword(e.target.value)}
+                />
+              )}
+
+              {authMode === 'login' && (
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '2px' }}>
+                  <button
+                    type="button"
+                    id="forgotPasswordBtn"
+                    className="login-link-btn"
+                    onClick={openRecoverMode}
+                  >
+                    Esqueci ou quero trocar minha senha
+                  </button>
+                </div>
+              )}
+
+              <button
+                id="loginBtn"
+                className="primary"
+                style={{ width: '100%', marginTop: '8px' }}
+                type="submit"
+                disabled={loading}
+              >
+                {loading
+                  ? authMode === 'signupOsint'
+                    ? 'Criando acesso OSINT...'
+                    : authMode === 'signup'
+                    ? 'Criando...'
+                    : 'Entrando...'
+                  : authMode === 'signupOsint'
+                  ? 'Criar Login Exclusivo OSINT'
+                  : authMode === 'signup'
+                  ? 'Criar Conta'
+                  : 'Entrar no Sistema'}
+              </button>
+
+              {authMode === 'login' && (
+                <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    id="createOsintLoginBtn"
+                    type="button"
+                    onClick={openOsintSignupMode}
+                    className="w-full h-10 px-3 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100/80 dark:hover:bg-blue-900/40 text-blue-700 dark:text-blue-300 text-xs font-bold inline-flex items-center justify-center gap-2 transition cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4 shrink-0" />
+                    <span>Criar login exclusivo para aba OSINT</span>
+                  </button>
+                </div>
+              )}
+            </form>
+          )
         )}
 
         {authMode === 'recover' && (
@@ -729,8 +1009,15 @@ export const LoginView: React.FC<LoginViewProps> = ({
         )}
 
         <div className="hint">
-          Novos cadastros seguem o padrão do sistema original: usuários comuns ficam{' '}
-          <b>Aguardando Liberação</b> até a aprovação do administrador.
+          {authMode === 'signupOsint' ? (
+            <>
+              Por segurança, todo novo cadastro inicia <b>Bloqueado</b> na coleção <b>users</b> (identificado como <b>osint</b>). Após o administrador liberar seu status no Firebase, o login dará acesso apenas à aba <b>OSINT</b>.
+            </>
+          ) : (
+            <>
+              Todo novo cadastro (comum ou <b>Acesso OSINT</b>) inicia com status <b>bloqueado</b> na coleção <b>users</b> até que o administrador faça a liberação no Firebase.
+            </>
+          )}
         </div>
       </div>
     </div>

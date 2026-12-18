@@ -1,5 +1,13 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { DataRow, CategoryType, SearchResultItem, ClientPrintFields, RecordCategory } from './types';
+import {
+  DataRow,
+  CategoryType,
+  SearchResultItem,
+  ClientPrintFields,
+  RecordCategory,
+  UserAccessMode,
+  SupportMessageRecord
+} from './types';
 import {
   scoreRow,
   getProductCode,
@@ -11,12 +19,32 @@ import {
   cleanData,
   buildHeaders,
   allowedStatus,
+  isAdminStatus,
+  extractUserStatus,
+  buildUserFolderId,
+  isOsintOnlyProfile,
   sampleProducts,
   sampleClients
 } from './utils/searchEngine';
 import { auth, db } from './firebase';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { doc, getDoc, collection, getDocs, query, where } from 'firebase/firestore';
+import { doc, getDoc, collection, getDocs, query, where, limit, onSnapshot } from 'firebase/firestore';
+
+function withTimeout<T>(promise: Promise<T>, ms = 6500): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('FIRESTORE_TIMEOUT')), ms);
+    promise.then(
+      val => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      err => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 import { GlobalLoader } from './components/GlobalLoader';
 import { Toast } from './components/Toast';
@@ -26,6 +54,7 @@ import { PrintModal } from './components/PrintModal';
 import { RecordModal } from './components/RecordModal';
 import { OsintTool } from './components/OsintTool';
 import { IdentificacaoView } from './components/IdentificacaoView';
+import { SupportModal, SupportModalTab, parseSupportDoc } from './components/SupportModal';
 
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -40,7 +69,15 @@ export default function App() {
     }
     return 'light';
   });
-  const [currentUser, setCurrentUser] = useState<{ uid: string; email: string } | null>(null);
+  const [currentUser, setCurrentUser] = useState<{
+    uid: string;
+    email: string;
+    nome?: string;
+    status: string;
+    isAdmin: boolean;
+    accessMode: UserAccessMode;
+  } | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [activeNavTab, setActiveNavTab] = useState<MainNavTab>('search');
   const [products, setProducts] = useState<DataRow[]>([]);
   const [clients, setClients] = useState<DataRow[]>([]);
@@ -81,6 +118,11 @@ export default function App() {
   // Modals & Overlays
   const [currentPrint, setCurrentPrint] = useState<ClientPrintFields | null>(null);
   const [showRecordModal, setShowRecordModal] = useState(false);
+  const [showSupportModal, setShowSupportModal] = useState(false);
+  const [supportModalTab, setSupportModalTab] = useState<SupportModalTab>('compose');
+  const [mySupportMessages, setMySupportMessages] = useState<SupportMessageRecord[]>([]);
+  const [mySupportMessagesError, setMySupportMessagesError] = useState<string | null>(null);
+  const [adminOpenTicketsCount, setAdminOpenTicketsCount] = useState(0);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [loader, setLoader] = useState<{ show: boolean; title: string; text: string }>({
     show: false,
@@ -204,20 +246,23 @@ export default function App() {
     setStatusMessage('Carregando dados autorizados...');
     try {
       const targetGroup = 'default';
-      const [pm, cm, pSnap, cSnap] = await Promise.all([
-        getDoc(doc(db, 'spreadsheetSyncMetadata', 'produtos')).catch(() => null),
-        getDoc(doc(db, 'spreadsheetSyncMetadata', 'clientes')).catch(() => null),
-        getDocs(query(collection(db, 'syncedProducts'), where('groupName', '==', targetGroup))).catch(() => null),
-        getDocs(query(collection(db, 'syncedClients'), where('groupName', '==', targetGroup))).catch(() => null)
-      ]);
+      const [pm, cm, pSnap, cSnap] = await withTimeout(
+        Promise.all([
+          getDoc(doc(db, 'spreadsheetSyncMetadata', 'produtos')).catch(() => null),
+          getDoc(doc(db, 'spreadsheetSyncMetadata', 'clientes')).catch(() => null),
+          getDocs(query(collection(db, 'syncedProducts'), where('groupName', '==', targetGroup))).catch(() => null),
+          getDocs(query(collection(db, 'syncedClients'), where('groupName', '==', targetGroup))).catch(() => null)
+        ]),
+        7000
+      );
 
       let ps = pSnap;
       let cs = cSnap;
       if (!ps || ps.empty) {
-        ps = await getDocs(collection(db, 'syncedProducts')).catch(() => null);
+        ps = await withTimeout(getDocs(collection(db, 'syncedProducts')), 5000).catch(() => null);
       }
       if (!cs || cs.empty) {
-        cs = await getDocs(collection(db, 'syncedClients')).catch(() => null);
+        cs = await withTimeout(getDocs(collection(db, 'syncedClients')), 5000).catch(() => null);
       }
 
       let loadedProducts: DataRow[] = [];
@@ -268,6 +313,263 @@ export default function App() {
     }
   }, []);
 
+  const resolvingRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
+
+  const resolveUserSession = useCallback(
+    async (user: {
+      uid: string;
+      email: string;
+      accessMode?: UserAccessMode;
+      displayName?: string | null;
+    }) => {
+      if (resolvingRef.current && resolvingRef.current.uid === user.uid) {
+        await resolvingRef.current.promise;
+        return;
+      }
+
+      const runResolution = async () => {
+        const emailRaw = (user.email || '').trim();
+        const emailNorm = emailRaw.toLowerCase();
+        const isOwner = emailNorm === 'juniorfran777@gmail.com';
+
+        const isPermissionDenied = (err: any): boolean => {
+          const code = String(err?.code || '').toLowerCase();
+          const msg = String(err?.message || '').toLowerCase();
+          return (
+            code === 'permission-denied' ||
+            code === 'firestore/permission-denied' ||
+            msg.includes('permission-denied') ||
+            msg.includes('missing or insufficient permissions')
+          );
+        };
+
+        try {
+          type CandidateDoc = { id: string; source: string; data: Record<string, any> };
+          const candidates: CandidateDoc[] = [];
+          const seenIds = new Set<string>();
+          let anyLookupSucceeded = false;
+          let hadPermissionError = false;
+          let lastLookupError: any = null;
+
+          const addCandidate = (id: string, source: string, data: Record<string, any> | undefined) => {
+            if (!data || typeof data !== 'object') return;
+            if (seenIds.has(id)) return;
+            seenIds.add(id);
+            candidates.push({ id, source, data });
+          };
+
+          const hasAllowedCandidate = () =>
+            candidates.some(c => allowedStatus(extractUserStatus(c.data)));
+
+          const runStep = async (fn: () => Promise<void>) => {
+            if (hasAllowedCandidate()) return;
+            try {
+              await fn();
+              anyLookupSucceeded = true;
+            } catch (err: any) {
+              lastLookupError = err;
+              if (isPermissionDenied(err)) {
+                hadPermissionError = true;
+              }
+            }
+          };
+
+          // 1. Direct lookup by uid document ID (primary structure in (default) database)
+          await runStep(async () => {
+            const legacySnap = await withTimeout(getDoc(doc(db, 'users', user.uid)), 5000);
+            if (legacySnap.exists()) {
+              addCandidate(legacySnap.id, 'doc:uid', legacySnap.data());
+            }
+          });
+
+          // 2. Lookup by uid field (returns up to 10 docs so a blocked duplicate doesn't hide an active doc)
+          await runStep(async () => {
+            const uidSnap = await withTimeout(
+              getDocs(query(collection(db, 'users'), where('uid', '==', user.uid), limit(10))),
+              6000
+            );
+            uidSnap.docs.forEach(d => addCandidate(d.id, 'query:uid', d.data()));
+          });
+
+          // 3. Direct lookup by folder ID ("Nome - email") when displayName & email exist
+          if (user.displayName && emailNorm) {
+            const folderCandidates = Array.from(
+              new Set([
+                buildUserFolderId(user.displayName, emailNorm),
+                `${user.displayName.trim()} - ${emailRaw}`,
+                `${user.displayName.trim()} - ${emailNorm}`
+              ].filter(Boolean))
+            );
+            for (const folderId of folderCandidates) {
+              await runStep(async () => {
+                const folderSnap = await withTimeout(getDoc(doc(db, 'users', folderId)), 4500);
+                if (folderSnap.exists()) {
+                  addCandidate(folderSnap.id, 'doc:folderId', folderSnap.data());
+                }
+              });
+            }
+          }
+
+          // 4. Fallback lookup by email field (exact Auth casing first, then lowercase)
+          if (emailRaw) {
+            await runStep(async () => {
+              const emailSnap = await withTimeout(
+                getDocs(query(collection(db, 'users'), where('email', '==', emailRaw), limit(10))),
+                4500
+              );
+              emailSnap.docs.forEach(d => addCandidate(d.id, 'query:email', d.data()));
+            });
+          }
+
+          if (emailNorm && emailNorm !== emailRaw) {
+            await runStep(async () => {
+              const emailLowerSnap = await withTimeout(
+                getDocs(query(collection(db, 'users'), where('email', '==', emailNorm), limit(10))),
+                4500
+              );
+              emailLowerSnap.docs.forEach(d => addCandidate(d.id, 'query:emailNorm', d.data()));
+            });
+          }
+
+          // 5. Fallback for manually created docs using capitalized "Email" field or email as doc ID
+          if (candidates.length === 0 && emailRaw) {
+            await runStep(async () => {
+              const capSnap = await withTimeout(
+                getDocs(query(collection(db, 'users'), where('Email', '==', emailRaw), limit(10))),
+                4000
+              );
+              capSnap.docs.forEach(d => addCandidate(d.id, 'query:Email', d.data()));
+            });
+
+            const emailDocIds = Array.from(new Set([emailNorm, emailRaw].filter(Boolean)));
+            for (const eid of emailDocIds) {
+              await runStep(async () => {
+                const emailDocSnap = await withTimeout(getDoc(doc(db, 'users', eid)), 4000);
+                if (emailDocSnap.exists()) {
+                  addCandidate(emailDocSnap.id, 'doc:email', emailDocSnap.data());
+                }
+              });
+            }
+          }
+
+          const allowedCandidate = candidates.find(c => allowedStatus(extractUserStatus(c.data)));
+          const selectedCandidate = allowedCandidate || candidates[0] || null;
+          const docData = selectedCandidate?.data || null;
+
+          if (!docData && hadPermissionError && !isOwner) {
+            await signOut(auth).catch(() => null);
+            setCurrentUser(null);
+            setLoaded(false);
+            setAuthError(
+              'Acesso bloqueado pelas regras do Firebase (permission-denied ao ler a coleção "users"). Atualize as Firestore Rules para liberar a leitura do próprio documento por uid ou e-mail.'
+            );
+            return;
+          }
+
+          if (!anyLookupSucceeded && lastLookupError && !isOwner) {
+            throw lastLookupError;
+          }
+
+          const status = extractUserStatus(docData);
+
+          if (!isOwner && !allowedStatus(status)) {
+            await signOut(auth);
+            setCurrentUser(null);
+            setLoaded(false);
+            const normalizedStatus = status.trim().toLowerCase();
+            if (['bloqueado', 'pendente', 'aguardando'].includes(normalizedStatus)) {
+              setAuthError(
+                `Acesso bloqueado (Pasta "${selectedCandidate?.id || 'desconhecida'}" com status "${status}"). Aguarde o administrador liberar seu cadastro no Firebase alterando o status para "comum", "adm" ou "adm02".`
+              );
+            } else if (!docData) {
+              setAuthError(
+                'Cadastro não encontrado na coleção "users" do Firebase. Solicite ao administrador a criação ou liberação da sua pasta.'
+              );
+            } else {
+              setAuthError(
+                `Seu usuário está bloqueado no Firebase (Pasta: "${selectedCandidate?.id || 'desconhecida'}", Status atual: "${status || 'vazio'}"). Apenas contas com status "comum", "adm" ou "adm02" são liberadas.`
+              );
+            }
+            return;
+          }
+
+          const osintOnly = !isOwner && isOsintOnlyProfile(docData);
+          const resolvedStatus = status || (isOwner ? 'adm' : 'comum');
+          const isAdmin = isOwner || isAdminStatus(resolvedStatus);
+          const nome =
+            String(docData?.nome || docData?.Nome || user.displayName || '').trim() || undefined;
+
+          setAuthError(null);
+          if (osintOnly) {
+            setCurrentUser({
+              uid: user.uid,
+              email: emailRaw,
+              nome,
+              status: resolvedStatus,
+              isAdmin,
+              accessMode: 'osint'
+            });
+            setActiveNavTab('osint');
+            setProducts([]);
+            setClients([]);
+            setLoaded(true);
+            window.scrollTo({ top: 0 });
+          } else {
+            setCurrentUser({
+              uid: user.uid,
+              email: emailRaw,
+              nome,
+              status: resolvedStatus,
+              isAdmin,
+              accessMode: 'full'
+            });
+            await loadData();
+            window.scrollTo({ top: 0 });
+            setTimeout(() => searchInputRef.current?.focus(), 100);
+          }
+        } catch (e: any) {
+          console.error('Auth verify error:', e);
+          if (!isOwner) {
+            await signOut(auth).catch(() => null);
+            setCurrentUser(null);
+            setLoaded(false);
+            setAuthError(
+              isPermissionDenied(e)
+                ? 'Acesso bloqueado pelas regras do Firebase (permission-denied ao ler "users"). Verifique as Firestore Rules no console do Firebase.'
+                : 'Não foi possível verificar sua liberação no Firebase. Por segurança, o acesso permanece bloqueado até validação.'
+            );
+            return;
+          }
+
+          // Fallback strictly for owner when Firestore is unreachable
+          setAuthError(null);
+          setCurrentUser({
+            uid: user.uid,
+            email: emailRaw,
+            nome: user.displayName || undefined,
+            status: 'adm',
+            isAdmin: true,
+            accessMode: 'full'
+          });
+          await loadData();
+          window.scrollTo({ top: 0 });
+        } finally {
+          hideAppLoader();
+        }
+      };
+
+      const promise = runResolution().finally(() => {
+        if (resolvingRef.current?.promise === promise) {
+          resolvingRef.current = null;
+        }
+      });
+
+      resolvingRef.current = { uid: user.uid, promise };
+      await promise;
+    },
+    [loadData, hideAppLoader]
+  );
+
   // Firebase Auth listener
   useEffect(() => {
     showAppLoader('Verificando acesso', 'Validando sua sessão e preparando o sistema...');
@@ -280,35 +582,79 @@ export default function App() {
         return;
       }
 
-      const email = user.email || '';
-      const isOwner = email.toLowerCase() === 'juniorfran777@gmail.com';
-
-      try {
-        const snap = await getDoc(doc(db, 'users', user.uid));
-        const status = snap.exists() ? snap.data()?.status : '';
-
-        if (!isOwner && !allowedStatus(status)) {
-          await signOut(auth);
-          hideAppLoader();
-          alert(`Seu usuário não está liberado. Status atual: ${status || 'não cadastrado'}`);
-          return;
-        }
-
-        setCurrentUser({ uid: user.uid, email });
-        await loadData();
-        hideAppLoader();
-        setTimeout(() => searchInputRef.current?.focus(), 100);
-      } catch (e: any) {
-        console.error('Auth verify error:', e);
-        // Fallback for owner / authorized testing
-        setCurrentUser({ uid: user.uid, email });
-        await loadData();
-        hideAppLoader();
-      }
+      await resolveUserSession({
+        uid: user.uid,
+        email: user.email || '',
+        displayName: user.displayName
+      });
     });
 
     return () => unsubscribe();
-  }, [loadData, showAppLoader, hideAppLoader]);
+  }, [resolveUserSession, showAppLoader, hideAppLoader]);
+
+  // Real-time listener for the signed-in user's own support messages & ADM replies
+  useEffect(() => {
+    if (!currentUser?.uid) {
+      setMySupportMessages([]);
+      setMySupportMessagesError(null);
+      return;
+    }
+
+    const q = query(
+      collection(db, 'support_messages'),
+      where('uid', '==', currentUser.uid),
+      limit(50)
+    );
+
+    const unsubscribe = onSnapshot(
+      q,
+      snapshot => {
+        const list = snapshot.docs
+          .map(d => parseSupportDoc(d.id, (d.data() || {}) as Record<string, any>))
+          .sort((a, b) => b.createdAtMs - a.createdAtMs);
+        setMySupportMessages(list);
+        setMySupportMessagesError(null);
+      },
+      err => {
+        const msg = String(err?.message || '').toLowerCase();
+        if (msg.includes('permission') || msg.includes('insufficient')) {
+          setMySupportMessagesError(
+            'Permissão negada ao ler suas mensagens em "support_messages". Publique as regras atualizadas de firestore.rules.'
+          );
+        } else {
+          setMySupportMessagesError('Não foi possível sincronizar as respostas do suporte.');
+        }
+      }
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
+
+  // Real-time counter of open support tickets for ADM users
+  useEffect(() => {
+    if (!currentUser?.uid || !currentUser.isAdmin) {
+      setAdminOpenTicketsCount(0);
+      return;
+    }
+
+    const q = query(
+      collection(db, 'support_messages'),
+      where('status', '==', 'aberto'),
+      limit(50)
+    );
+
+    const unsubscribe = onSnapshot(
+      q,
+      snapshot => {
+        setAdminOpenTicketsCount(snapshot.size);
+      },
+      () => {
+        setAdminOpenTicketsCount(0);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [currentUser?.uid, currentUser?.isAdmin]);
 
   // Execute search
   const performSearch = useCallback(
@@ -585,19 +931,41 @@ export default function App() {
       console.error(e);
     } finally {
       setCurrentUser(null);
+      setActiveNavTab('search');
+      setShowRecordModal(false);
+      setShowSupportModal(false);
+      setSupportModalTab('compose');
+      setMySupportMessages([]);
+      setMySupportMessagesError(null);
+      setAdminOpenTicketsCount(0);
+      setCurrentPrint(null);
+      setAuthError(null);
       setLoaded(false);
       hideAppLoader();
     }
   };
 
   // Login success handler
-  const handleLoginSuccess = async (user: { uid: string; email: string }) => {
-    setCurrentUser(user);
-    showAppLoader('Carregando sistema', 'Inicializando base de dados...');
-    await loadData();
-    hideAppLoader();
-    setTimeout(() => searchInputRef.current?.focus(), 100);
-  };
+  const handleLoginSuccess = useCallback(
+    async (user: {
+      uid: string;
+      email: string;
+      accessMode?: UserAccessMode;
+      displayName?: string | null;
+    }) => {
+      showAppLoader('Carregando sistema', 'Validando perfil e preparando sua sessão...');
+      await resolveUserSession(user);
+    },
+    [resolveUserSession, showAppLoader]
+  );
+
+  const unreadSupportRepliesCount = useMemo(
+    () => mySupportMessages.filter(m => Boolean(m.adminReply?.trim()) && !m.userReadReply).length,
+    [mySupportMessages]
+  );
+
+  const isOsintOnly = currentUser?.accessMode === 'osint';
+  const effectiveNavTab: MainNavTab = isOsintOnly ? 'osint' : activeNavTab;
 
   return (
     <>
@@ -611,25 +979,47 @@ export default function App() {
           hideAppLoader={hideAppLoader}
           theme={theme}
           onToggleTheme={toggleTheme}
+          externalError={authError}
+          onClearExternalError={() => setAuthError(null)}
         />
       ) : (
         <div id="appView">
           <Header
             userEmail={currentUser.email}
-            activeTab={activeNavTab}
+            accessMode={currentUser.accessMode}
+            isAdmin={currentUser.isAdmin}
+            unreadSupportRepliesCount={unreadSupportRepliesCount}
+            adminOpenTicketsCount={adminOpenTicketsCount}
+            activeTab={effectiveNavTab}
             onTabChange={tab => {
+              if (isOsintOnly) {
+                setActiveNavTab('osint');
+                return;
+              }
               setActiveNavTab(tab);
               if (tab === 'search') {
                 setTimeout(() => searchInputRef.current?.focus(), 100);
               }
             }}
-            onOpenRecordModal={() => setShowRecordModal(true)}
+            onOpenRecordModal={() => {
+              if (!isOsintOnly) setShowRecordModal(true);
+            }}
+            onOpenSupport={() => {
+              setSupportModalTab(
+                currentUser.isAdmin && adminOpenTicketsCount > 0 ? 'inbox' : 'compose'
+              );
+              setShowSupportModal(true);
+            }}
+            onOpenSupportMessages={() => {
+              setSupportModalTab('my_messages');
+              setShowSupportModal(true);
+            }}
             onLogout={handleLogout}
             theme={theme}
             onToggleTheme={toggleTheme}
           />
 
-          {activeNavTab === 'search' && (
+          {effectiveNavTab === 'search' && (
             <main className="main">
               <section className="hero">
                 <h2>Pesquisa Inteligente</h2>
@@ -975,20 +1365,24 @@ export default function App() {
             </main>
           )}
 
-          {activeNavTab === 'osint' && (
+          {effectiveNavTab === 'osint' && (
             <main className="w-full min-h-[calc(100vh-4rem)] print:min-h-0 print:p-0 print:m-0">
               <OsintTool
-                onClose={() => {
-                  setActiveNavTab('search');
-                  setTimeout(() => searchInputRef.current?.focus(), 100);
-                }}
-                clientesData={clients}
+                onClose={
+                  isOsintOnly
+                    ? undefined
+                    : () => {
+                        setActiveNavTab('search');
+                        setTimeout(() => searchInputRef.current?.focus(), 100);
+                      }
+                }
+                clientesData={isOsintOnly ? [] : clients}
                 onToast={showToast}
               />
             </main>
           )}
 
-          {activeNavTab === 'identificacao' && (
+          {effectiveNavTab === 'identificacao' && (
             <main className="w-full max-w-[1160px] mx-auto px-3 sm:px-5 py-5 sm:py-7 print:p-0 print:m-0 print:max-w-none">
               <IdentificacaoView
                 onBack={() => {
@@ -1003,27 +1397,44 @@ export default function App() {
       )}
 
       {/* Record Modal (Novo / Editar Cadastro) */}
-      <RecordModal
-        show={showRecordModal}
-        onClose={() => setShowRecordModal(false)}
-        products={products}
-        clients={clients}
-        currentUser={currentUser}
-        onSaveRecord={handleSaveRecord}
-        onDeleteRecord={handleDeleteRecord}
-        onToast={showToast}
-        showAppLoader={showAppLoader}
-        hideAppLoader={hideAppLoader}
-      />
+      {!isOsintOnly && (
+        <RecordModal
+          show={showRecordModal}
+          onClose={() => setShowRecordModal(false)}
+          products={products}
+          clients={clients}
+          currentUser={currentUser}
+          onSaveRecord={handleSaveRecord}
+          onDeleteRecord={handleDeleteRecord}
+          onToast={showToast}
+          showAppLoader={showAppLoader}
+          hideAppLoader={hideAppLoader}
+        />
+      )}
 
       {/* Print Modal (Ficha de Identificação) */}
-      <PrintModal
-        key={currentPrint ? `${currentPrint.code || currentPrint.razao || 'print'}_${currentPrint.date || ''}` : 'no-print'}
-        currentPrint={currentPrint}
-        onClose={() => setCurrentPrint(null)}
-        onToast={showToast}
-        onPrintComplete={handlePrintSuccess}
-      />
+      {!isOsintOnly && (
+        <PrintModal
+          key={currentPrint ? `${currentPrint.code || currentPrint.razao || 'print'}_${currentPrint.date || ''}` : 'no-print'}
+          currentPrint={currentPrint}
+          onClose={() => setCurrentPrint(null)}
+          onToast={showToast}
+          onPrintComplete={handlePrintSuccess}
+        />
+      )}
+
+      {/* Support Modal (Disponível em todos os modos de login; ADM visualiza e responde; usuário vê respostas) */}
+      {currentUser && (
+        <SupportModal
+          show={showSupportModal}
+          initialTab={supportModalTab}
+          onClose={() => setShowSupportModal(false)}
+          currentUser={currentUser}
+          myMessages={mySupportMessages}
+          myMessagesError={mySupportMessagesError}
+          onToast={showToast}
+        />
+      )}
     </>
   );
 }

@@ -1,11 +1,10 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import { DataRow, OsintEmpresa } from '../types';
 import { formatCnpj, formatCep, cleanDigits } from '../utils/apiClient';
 import {
   ArrowLeft,
   X,
-  ShieldCheck,
   ShieldAlert,
   History,
   Copy,
@@ -25,11 +24,11 @@ import {
   Trash2,
   Code2,
   Database,
-  Sparkles,
   MessageCircle,
   Users,
   Scale,
-  FileSearch
+  FileSearch,
+  Plus
 } from 'lucide-react';
 import './OsintTool.css';
 
@@ -40,6 +39,8 @@ export interface OsintToolProps {
 }
 
 type VectorTab = 'all' | 'socio' | 'cnpj' | 'cep' | 'email' | 'telefone';
+type QuickFieldTarget = 'auto' | 'socio' | 'cnpj' | 'cep' | 'email' | 'telefone';
+type ResolvedQuickTarget = Exclude<QuickFieldTarget, 'auto'>;
 type ModuleCategory = 'SOCIO' | 'LOCAL' | 'CNPJ' | 'CEP' | 'EMAIL' | 'TELEFONE';
 type ModuleSourceTag = 'Via Proxy' | 'Direto' | 'Falha' | 'Sem Registro';
 type MatrixStatus = 'loading' | 'success' | 'error';
@@ -75,6 +76,17 @@ interface OsintModuleResult {
   durationMs: number;
   data: any;
   error?: string;
+}
+
+interface OsintResultTab {
+  id: string;
+  title: string;
+  fields: ScanFields;
+  scanning: boolean;
+  matrix: MatrixEntry[];
+  results: OsintModuleResult[];
+  protocolId: string;
+  protocolTimestamp: string;
 }
 
 interface ConsolidatedSocio {
@@ -120,62 +132,55 @@ const HISTORY_STORAGE_KEY = 'osint_search_history';
 const MAX_HISTORY_ITEMS = 20;
 
 const VECTOR_TABS: Array<{ id: VectorTab; label: string }> = [
-  { id: 'all', label: 'Todos os Vetores' },
-  { id: 'socio', label: 'Sócio / Presidente / QSA' },
-  { id: 'cnpj', label: 'CNPJ & Empresa' },
-  { id: 'cep', label: 'CEP & Endereço' },
-  { id: 'email', label: 'E-mail & MX' },
-  { id: 'telefone', label: 'Telefone & WhatsApp' }
+  { id: 'all', label: 'Todos' },
+  { id: 'socio', label: 'Sócio / QSA' },
+  { id: 'cnpj', label: 'CNPJ' },
+  { id: 'cep', label: 'CEP' },
+  { id: 'email', label: 'E-mail' },
+  { id: 'telefone', label: 'Telefone' }
 ];
 
-const OSINT_PRESETS: Array<{ label: string; badge: string; fields: ScanFields }> = [
+const QUICK_OPTIONS: Array<{
+  id: QuickFieldTarget;
+  label: string;
+  shortLabel: string;
+  placeholder: string;
+}> = [
   {
-    label: 'Jorge Paulo Lemann · Ambev',
-    badge: 'Sócio + CNPJ',
-    fields: {
-      nome: 'Jorge Paulo Lemann',
-      cnpj: '07.526.557/0001-00',
-      cep: '',
-      email: '',
-      telefone: '',
-      activeTab: 'all'
-    }
+    id: 'auto',
+    label: 'Automático',
+    shortLabel: 'Auto',
+    placeholder: 'Pesquise por Nome do Sócio, CNPJ, CEP, E-mail ou Telefone...'
   },
   {
-    label: 'Magda Chambriard · Petrobras',
-    badge: 'Presidente + CNPJ',
-    fields: {
-      nome: 'Magda Chambriard',
-      cnpj: '33.000.167/0001-01',
-      cep: '',
-      email: '',
-      telefone: '',
-      activeTab: 'all'
-    }
+    id: 'socio',
+    label: 'Sócio',
+    shortLabel: 'Sócio / QSA',
+    placeholder: 'Digite o nome completo do sócio ou presidente...'
   },
   {
-    label: 'Ambev S.A.',
-    badge: 'CNPJ',
-    fields: {
-      nome: '',
-      cnpj: '07.526.557/0001-00',
-      cep: '',
-      email: '',
-      telefone: '',
-      activeTab: 'cnpj'
-    }
+    id: 'cnpj',
+    label: 'CNPJ',
+    shortLabel: 'CNPJ',
+    placeholder: '00.000.000/0000-00'
   },
   {
-    label: 'Av. Paulista (CEP)',
-    badge: 'CEP',
-    fields: {
-      nome: '',
-      cnpj: '',
-      cep: '01310-100',
-      email: '',
-      telefone: '',
-      activeTab: 'cep'
-    }
+    id: 'cep',
+    label: 'CEP',
+    shortLabel: 'CEP',
+    placeholder: '00000-000'
+  },
+  {
+    id: 'email',
+    label: 'E-mail',
+    shortLabel: 'E-mail MX',
+    placeholder: 'contato@empresa.com.br'
+  },
+  {
+    id: 'telefone',
+    label: 'Telefone',
+    shortLabel: 'Telefone',
+    placeholder: '(11) 98765-4321'
   }
 ];
 
@@ -232,6 +237,19 @@ const parseCurrencyNumber = (raw: unknown): number | null => {
   return null;
 };
 
+const buildTabTitle = (fields: ScanFields): string => {
+  const parts = [
+    fields.nome.trim(),
+    fields.cnpj.trim(),
+    fields.cep.trim(),
+    fields.email.trim(),
+    fields.telefone.trim()
+  ].filter(Boolean);
+  if (parts.length === 0) return 'Consulta OSINT';
+  if (parts.length === 1) return parts[0];
+  return `${parts[0]} (+${parts.length - 1})`;
+};
+
 export const OsintTool: React.FC<OsintToolProps> = ({
   onClose,
   clientesData = [],
@@ -244,18 +262,28 @@ export const OsintTool: React.FC<OsintToolProps> = ({
   const [email, setEmail] = useState('');
   const [telefone, setTelefone] = useState('');
 
-  const [scanning, setScanning] = useState(false);
-  const [matrix, setMatrix] = useState<MatrixEntry[]>([]);
-  const [results, setResults] = useState<OsintModuleResult[]>([]);
+  // Quick search bar state
+  const [quickQuery, setQuickQuery] = useState('');
+  const [quickTarget, setQuickTarget] = useState<QuickFieldTarget>('auto');
+  const [quickAlert, setQuickAlert] = useState<string | null>(null);
+  const fullBuilderRef = useRef<HTMLElement>(null);
+  const fullNomeInputRef = useRef<HTMLInputElement>(null);
+  const quickInputRef = useRef<HTMLInputElement>(null);
+
+  // Result tabs state
+  const [openTabs, setOpenTabs] = useState<OsintResultTab[]>([]);
+  const [activeResultTabId, setActiveResultTabId] = useState<string | null>(null);
   const [expandedJsonIds, setExpandedJsonIds] = useState<Record<string, boolean>>({});
   const [validationAlert, setValidationAlert] = useState<string | null>(null);
   const [localFeedback, setLocalFeedback] = useState<string | null>(null);
 
   const [history, setHistory] = useState<OsintHistoryItem[]>([]);
   const [showHistory, setShowHistory] = useState(false);
-  const [lastScannedFields, setLastScannedFields] = useState<ScanFields | null>(null);
-  const [protocolId, setProtocolId] = useState<string>('');
-  const [protocolTimestamp, setProtocolTimestamp] = useState<string>('');
+
+  const activeResultTab = useMemo(
+    () => openTabs.find(t => t.id === activeResultTabId) || null,
+    [openTabs, activeResultTabId]
+  );
 
   const notify = useCallback(
     (msg: string) => {
@@ -360,11 +388,46 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     [clientesData]
   );
 
-  const updateMatrixStatus = useCallback((id: string, status: MatrixStatus, detail?: string) => {
-    setMatrix(prev =>
-      prev.map(item => (item.id === id ? { ...item, status, detail } : item))
-    );
-  }, []);
+  const updateTabMatrixStatus = useCallback(
+    (tabId: string, moduleId: string, status: MatrixStatus, detail?: string) => {
+      setOpenTabs(prev =>
+        prev.map(tab =>
+          tab.id === tabId
+            ? {
+                ...tab,
+                matrix: tab.matrix.map(entry =>
+                  entry.id === moduleId ? { ...entry, status, detail } : entry
+                )
+              }
+            : tab
+        )
+      );
+    },
+    []
+  );
+
+  const closeResultTab = useCallback(
+    (tabId: string) => {
+      setOpenTabs(prev => {
+        const idx = prev.findIndex(t => t.id === tabId);
+        if (idx === -1) return prev;
+        const next = prev.filter(t => t.id !== tabId);
+
+        setActiveResultTabId(currActive => {
+          if (currActive !== tabId) return currActive;
+          if (next.length === 0) {
+            setTimeout(() => quickInputRef.current?.focus(), 80);
+            return null;
+          }
+          const fallbackIdx = Math.min(idx, next.length - 1);
+          return next[fallbackIdx].id;
+        });
+
+        return next;
+      });
+    },
+    []
+  );
 
   const executeScan = useCallback(
     async (override?: Partial<ScanFields>) => {
@@ -394,7 +457,8 @@ export const OsintTool: React.FC<OsintToolProps> = ({
         (tab === 'all' || tab === 'socio' || tab === 'cnpj' || tab === 'email' || tab === 'telefone') &&
         Boolean(cleanNome || cleanCnpj.length === 14 || cleanEmail || cleanDigits(rawPhone).length >= 8);
 
-      // Build task list from the 9 parallel modules
+      const tabId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
       interface PlannedModule {
         id: string;
         name: string;
@@ -427,7 +491,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
               if (res.ok) {
                 const payload = await res.json().catch(() => ({}));
                 const data = payload && typeof payload === 'object' && 'data' in payload ? payload.data : payload;
-                updateMatrixStatus('socio_qsa', 'success', 'Dossiê societário processado');
+                updateTabMatrixStatus(tabId, 'socio_qsa', 'success', 'Dossiê societário processado');
                 return {
                   id: 'socio_qsa',
                   name: 'Validador de Sócios & QSA (Receita Federal / Fazenda)',
@@ -444,7 +508,6 @@ export const OsintTool: React.FC<OsintToolProps> = ({
               }
               throw new Error('PROXY_UNAVAILABLE');
             } catch (err: any) {
-              // Fallback for static hosting (e.g. GitHub Pages without Express backend)
               if (err?.message === 'PROXY_UNAVAILABLE' || err?.name === 'TypeError') {
                 const empresas: OsintEmpresa[] = localMatches.slice(0, 10).map(m => ({
                   cnpj: extractField(m, ['CNPJ', 'CPF/CNPJ', 'cnpj']) || scanFields.cnpj || 'Não informado',
@@ -473,7 +536,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                   ],
                   conexoesSocietarias: empresas.map(e => `${e.razaoSocial} (${e.cnpj}) — ${e.cargo}`)
                 };
-                updateMatrixStatus('socio_qsa', 'success', 'Modo direto concluído');
+                updateTabMatrixStatus(tabId, 'socio_qsa', 'success', 'Modo direto concluído');
                 return {
                   id: 'socio_qsa',
                   name: 'Validador de Sócios & QSA (Receita Federal / Fazenda)',
@@ -485,7 +548,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 };
               }
               const msg = err?.message || 'Erro na validação societária';
-              updateMatrixStatus('socio_qsa', 'error', msg);
+              updateTabMatrixStatus(tabId, 'socio_qsa', 'error', msg);
               return {
                 id: 'socio_qsa',
                 name: 'Validador de Sócios & QSA (Receita Federal / Fazenda)',
@@ -509,7 +572,8 @@ export const OsintTool: React.FC<OsintToolProps> = ({
           run: async () => {
             const t0 = performance.now();
             const hasMatches = localMatches.length > 0;
-            updateMatrixStatus(
+            updateTabMatrixStatus(
+              tabId,
               'local_clientes',
               'success',
               hasMatches ? `${localMatches.length} registro(s) encontrado(s)` : 'Sem correspondência direta'
@@ -550,7 +614,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 if (!res.ok) {
                   throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
                 }
-                updateMatrixStatus('brasilapi_cnpj', 'success', data.razao_social || 'Dados obtidos');
+                updateTabMatrixStatus(tabId, 'brasilapi_cnpj', 'success', data.razao_social || 'Dados obtidos');
                 return {
                   id: 'brasilapi_cnpj',
                   name: 'BrasilAPI (CNPJ)',
@@ -562,7 +626,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 };
               } catch (err: any) {
                 const msg = err?.message || 'Erro BrasilAPI CNPJ';
-                updateMatrixStatus('brasilapi_cnpj', 'error', msg);
+                updateTabMatrixStatus(tabId, 'brasilapi_cnpj', 'error', msg);
                 return {
                   id: 'brasilapi_cnpj',
                   name: 'BrasilAPI (CNPJ)',
@@ -593,7 +657,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 if (!res.ok) {
                   throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
                 }
-                updateMatrixStatus('minhareceita_cnpj', 'success', data.razao_social || 'Dados obtidos');
+                updateTabMatrixStatus(tabId, 'minhareceita_cnpj', 'success', data.razao_social || 'Dados obtidos');
                 return {
                   id: 'minhareceita_cnpj',
                   name: 'Minha Receita (CNPJ)',
@@ -605,7 +669,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 };
               } catch (err: any) {
                 const msg = err?.message || 'Erro Minha Receita';
-                updateMatrixStatus('minhareceita_cnpj', 'error', msg);
+                updateTabMatrixStatus(tabId, 'minhareceita_cnpj', 'error', msg);
                 return {
                   id: 'minhareceita_cnpj',
                   name: 'Minha Receita (CNPJ)',
@@ -634,7 +698,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 if (data?.status === 'ERROR') {
                   throw new Error(data?.message || 'ReceitaWS retornou erro na consulta');
                 }
-                updateMatrixStatus('receitaws_cnpj', 'success', data.nome || 'Dados obtidos');
+                updateTabMatrixStatus(tabId, 'receitaws_cnpj', 'success', data.nome || 'Dados obtidos');
                 return {
                   id: 'receitaws_cnpj',
                   name: 'ReceitaWS (CNPJ)',
@@ -646,7 +710,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 };
               } catch (err: any) {
                 const msg = err?.message || 'Erro ReceitaWS';
-                updateMatrixStatus('receitaws_cnpj', 'error', msg);
+                updateTabMatrixStatus(tabId, 'receitaws_cnpj', 'error', msg);
                 return {
                   id: 'receitaws_cnpj',
                   name: 'ReceitaWS (CNPJ)',
@@ -685,7 +749,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 if (data?.erro === true || data?.erro === 'true') {
                   throw new Error('CEP não encontrado na base ViaCEP');
                 }
-                updateMatrixStatus('viacep', 'success', `${data.localidade || ''}/${data.uf || ''}`);
+                updateTabMatrixStatus(tabId, 'viacep', 'success', `${data.localidade || ''}/${data.uf || ''}`);
                 return {
                   id: 'viacep',
                   name: 'ViaCEP (CEP)',
@@ -697,7 +761,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 };
               } catch (err: any) {
                 const msg = err?.message || 'Erro ViaCEP';
-                updateMatrixStatus('viacep', 'error', msg);
+                updateTabMatrixStatus(tabId, 'viacep', 'error', msg);
                 return {
                   id: 'viacep',
                   name: 'ViaCEP (CEP)',
@@ -728,7 +792,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 if (!res.ok) {
                   throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
                 }
-                updateMatrixStatus('brasilapi_cep', 'success', `${data.city || ''}/${data.state || ''}`);
+                updateTabMatrixStatus(tabId, 'brasilapi_cep', 'success', `${data.city || ''}/${data.state || ''}`);
                 return {
                   id: 'brasilapi_cep',
                   name: 'BrasilAPI (CEP)',
@@ -740,7 +804,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 };
               } catch (err: any) {
                 const msg = err?.message || 'Erro BrasilAPI CEP';
-                updateMatrixStatus('brasilapi_cep', 'error', msg);
+                updateTabMatrixStatus(tabId, 'brasilapi_cep', 'error', msg);
                 return {
                   id: 'brasilapi_cep',
                   name: 'BrasilAPI (CEP)',
@@ -770,7 +834,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
               if (!res.ok) {
                 throw new Error(data?.error || `HTTP ${res.status}`);
               }
-              updateMatrixStatus('mailcheck', 'success', data.mx ? 'MX válido' : 'Sem registro MX');
+              updateTabMatrixStatus(tabId, 'mailcheck', 'success', data.mx ? 'MX válido' : 'Sem registro MX');
               return {
                 id: 'mailcheck',
                 name: 'MailCheck.ai (Email)',
@@ -782,7 +846,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
               };
             } catch (err: any) {
               const msg = err?.message || 'Erro ao validar domínio de e-mail';
-              updateMatrixStatus('mailcheck', 'error', msg);
+              updateTabMatrixStatus(tabId, 'mailcheck', 'error', msg);
               return {
                 id: 'mailcheck',
                 name: 'MailCheck.ai (Email)',
@@ -823,7 +887,8 @@ export const OsintTool: React.FC<OsintToolProps> = ({
                 type: parsed.getType() || 'INDETERMINADO',
                 whatsappUrl: cleanNum ? `https://wa.me/${cleanNum}` : ''
               };
-              updateMatrixStatus(
+              updateTabMatrixStatus(
+                tabId,
                 'phone_validator',
                 payload.valid ? 'success' : 'error',
                 payload.valid ? payload.national : 'Número inválido'
@@ -840,7 +905,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
               };
             } catch (err: any) {
               const msg = err?.message || 'Erro ao validar telefone';
-              updateMatrixStatus('phone_validator', 'error', msg);
+              updateTabMatrixStatus(tabId, 'phone_validator', 'error', msg);
               return {
                 id: 'phone_validator',
                 name: 'Validador de Telefone (libphonenumber)',
@@ -858,58 +923,58 @@ export const OsintTool: React.FC<OsintToolProps> = ({
 
       if (planned.length === 0) {
         if (cleanCnpj.length > 0 && cleanCnpj.length < 14) {
-          setValidationAlert('O CNPJ precisa conter exatamente 14 dígitos para consulta nos provedores.');
+          setValidationAlert('O CNPJ precisa conter exatamente 14 dígitos para consulta.');
         } else if (cleanCep.length > 0 && cleanCep.length < 8) {
           setValidationAlert('O CEP precisa conter exatamente 8 dígitos.');
         } else {
           setValidationAlert(
-            'Preencha ao menos um campo compatível com o vetor selecionado (Nome do Sócio, CNPJ completo, CEP, E-mail ou Telefone).'
+            'Preencha ao menos um campo compatível (Nome do Sócio, CNPJ completo, CEP, E-mail ou Telefone).'
           );
         }
         return;
       }
 
       setValidationAlert(null);
-      setScanning(true);
-      setResults([]);
-      setExpandedJsonIds({});
-      setLastScannedFields(scanFields);
-      setProtocolId(`SF-OSINT-${Date.now().toString(36).toUpperCase()}`);
-      setProtocolTimestamp(new Date().toLocaleString('pt-BR'));
+      setQuickAlert(null);
 
-      setMatrix(
-        planned.map(m => ({
+      const newTab: OsintResultTab = {
+        id: tabId,
+        title: buildTabTitle(scanFields),
+        fields: scanFields,
+        scanning: true,
+        matrix: planned.map(m => ({
           id: m.id,
           name: m.name,
           category: m.category,
           status: 'loading',
           detail: 'Consultando...'
-        }))
-      );
+        })),
+        results: [],
+        protocolId: `SF-OSINT-${Date.now().toString(36).toUpperCase()}`,
+        protocolTimestamp: new Date().toLocaleString('pt-BR')
+      };
 
+      setOpenTabs(prev => [...prev, newTab]);
+      setActiveResultTabId(tabId);
+      setShowHistory(false);
       persistHistoryItem(scanFields);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
 
       try {
         const settled = await Promise.all(planned.map(m => m.run()));
-        setResults(settled);
+        setOpenTabs(prev =>
+          prev.map(t => (t.id === tabId ? { ...t, scanning: false, results: settled } : t))
+        );
         const okCount = settled.filter(r => r.status === 'success').length;
-        notify(`Varredura concluída: ${okCount}/${settled.length} módulos responderam.`);
-      } finally {
-        setScanning(false);
+        notify(`Consulta concluída: ${okCount}/${settled.length} fontes responderam.`);
+      } catch {
+        setOpenTabs(prev =>
+          prev.map(t => (t.id === tabId ? { ...t, scanning: false } : t))
+        );
       }
     },
-    [nome, cnpj, cep, email, telefone, activeTab, findLocalClientMatches, clientesData.length, updateMatrixStatus, persistHistoryItem, notify]
+    [nome, cnpj, cep, email, telefone, activeTab, findLocalClientMatches, clientesData.length, updateTabMatrixStatus, persistHistoryItem, notify]
   );
-
-  const handlePresetClick = (preset: (typeof OSINT_PRESETS)[number]) => {
-    setNome(preset.fields.nome);
-    setCnpj(preset.fields.cnpj);
-    setCep(preset.fields.cep);
-    setEmail(preset.fields.email);
-    setTelefone(preset.fields.telefone);
-    setActiveTab(preset.fields.activeTab);
-    executeScan(preset.fields);
-  };
 
   const handleLoadHistory = (item: OsintHistoryItem) => {
     setNome(item.nome);
@@ -928,10 +993,152 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     setCep('');
     setEmail('');
     setTelefone('');
+    setQuickQuery('');
+    setQuickAlert(null);
     setValidationAlert(null);
-    setMatrix([]);
-    setResults([]);
-    setLastScannedFields(null);
+  };
+
+  const hasMultipleQuickValues = useCallback(
+    (raw: string, target: QuickFieldTarget): boolean => {
+      const val = raw.trim();
+      if (!val) return false;
+      if (/[,;|\t\r\n]/.test(val)) return true;
+      if (val.includes('@') && /\s+/.test(val)) return true;
+
+      const hasLetters = /[a-zA-ZÀ-ÿ]/.test(val);
+      const digits = cleanDigits(val);
+
+      if (hasLetters && !val.includes('@') && digits.length >= 4) return true;
+
+      if (!hasLetters) {
+        if (target === 'cep' && digits.length > 8) return true;
+        if (target === 'telefone' && digits.length > 13) return true;
+        if (digits.length > 14) return true;
+      }
+
+      return false;
+    },
+    []
+  );
+
+  const detectQuickVector = useCallback(
+    (raw: string, target: QuickFieldTarget): ResolvedQuickTarget | null => {
+      const val = raw.trim();
+      if (!val) return null;
+      if (target !== 'auto') return target;
+      if (val.includes('@')) return 'email';
+      if (/[a-zA-ZÀ-ÿ]/.test(val)) return 'socio';
+
+      const digits = cleanDigits(val);
+      if (digits.length === 14) return 'cnpj';
+      if (digits.length === 8) return 'cep';
+      if (digits.length >= 10 && digits.length <= 13) return 'telefone';
+      if (digits.length > 0 && digits.length < 8) return 'cep';
+      if (digits.length === 9) return 'telefone';
+      return 'socio';
+    },
+    []
+  );
+
+  const detectedQuickVector = useMemo(
+    () => detectQuickVector(quickQuery, quickTarget),
+    [quickQuery, quickTarget, detectQuickVector]
+  );
+
+  const handleQuickInputChange = (rawValue: string) => {
+    const singleLine = rawValue.replace(/[\r\n\t]+/g, ' ');
+    let nextValue = singleLine;
+
+    if (quickTarget === 'cnpj') {
+      nextValue = formatCnpj(singleLine);
+    } else if (quickTarget === 'cep') {
+      nextValue = formatCep(singleLine);
+    }
+
+    if (hasMultipleQuickValues(nextValue, quickTarget)) {
+      setQuickAlert(
+        'Digite apenas 1 dado por vez na pesquisa rápida. Use os campos abaixo para combinar vários dados.'
+      );
+      return;
+    }
+
+    setQuickAlert(null);
+    setQuickQuery(nextValue);
+  };
+
+  const handleSelectQuickTarget = (nextTarget: QuickFieldTarget) => {
+    setQuickTarget(nextTarget);
+    setQuickAlert(null);
+    if (nextTarget === 'cnpj' && quickQuery) {
+      setQuickQuery(formatCnpj(quickQuery));
+    } else if (nextTarget === 'cep' && quickQuery) {
+      setQuickQuery(formatCep(quickQuery));
+    }
+  };
+
+  const scrollToFullSearch = () => {
+    setQuickAlert(null);
+    fullBuilderRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setTimeout(() => fullNomeInputRef.current?.focus(), 300);
+  };
+
+  const handleQuickSearchSubmit = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const raw = quickQuery.trim();
+    if (!raw) {
+      setQuickAlert('Digite um Nome do Sócio, CNPJ, CEP, E-mail ou Telefone para pesquisar.');
+      return;
+    }
+
+    if (hasMultipleQuickValues(raw, quickTarget)) {
+      setQuickAlert(
+        'Na pesquisa rápida é permitido apenas 1 dado por vez. Use os campos abaixo para pesquisa combinada.'
+      );
+      return;
+    }
+
+    const vector = detectQuickVector(raw, quickTarget);
+    if (!vector) {
+      setQuickAlert('Informe um valor válido para pesquisar.');
+      return;
+    }
+
+    const digits = cleanDigits(raw);
+    if (vector === 'cnpj' && digits.length !== 14) {
+      setQuickAlert('O CNPJ precisa ter exatamente 14 dígitos.');
+      return;
+    }
+    if (vector === 'cep' && digits.length !== 8) {
+      setQuickAlert('O CEP precisa ter exatamente 8 dígitos.');
+      return;
+    }
+    if (vector === 'email' && (!raw.includes('@') || !raw.includes('.'))) {
+      setQuickAlert('Informe um e-mail corporativo válido (ex: contato@empresa.com.br).');
+      return;
+    }
+    if (vector === 'telefone' && digits.length < 10) {
+      setQuickAlert('Informe o telefone com DDD + número (ex: (11) 98765-4321).');
+      return;
+    }
+
+    setQuickAlert(null);
+
+    const nextFields: ScanFields = {
+      nome: vector === 'socio' ? raw : '',
+      cnpj: vector === 'cnpj' ? formatCnpj(digits) : '',
+      cep: vector === 'cep' ? formatCep(digits) : '',
+      email: vector === 'email' ? raw : '',
+      telefone: vector === 'telefone' ? raw : '',
+      activeTab: vector
+    };
+
+    setNome(nextFields.nome);
+    setCnpj(nextFields.cnpj);
+    setCep(nextFields.cep);
+    setEmail(nextFields.email);
+    setTelefone(nextFields.telefone);
+    setActiveTab(nextFields.activeTab);
+    executeScan(nextFields);
   };
 
   const handleDeepDiveCnpj = (targetCnpj: string) => {
@@ -940,15 +1147,25 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       notify('CNPJ inválido para aprofundamento.');
       return;
     }
-    setCnpj(formatted);
-    setActiveTab('all');
-    executeScan({ cnpj: formatted, activeTab: 'all' });
+    executeScan({
+      nome: '',
+      cnpj: formatted,
+      cep: '',
+      email: '',
+      telefone: '',
+      activeTab: 'cnpj'
+    });
   };
 
   const handleInvestigatePartner = (partnerName: string) => {
-    setNome(partnerName);
-    setActiveTab('all');
-    executeScan({ nome: partnerName, activeTab: 'all' });
+    executeScan({
+      nome: partnerName,
+      cnpj: '',
+      cep: '',
+      email: '',
+      telefone: '',
+      activeTab: 'socio'
+    });
   };
 
   const handleKeyDownSubmit = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -958,12 +1175,14 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     }
   };
 
-  // Consolidated Company: Minha Receita -> BrasilAPI -> ReceitaWS -> Base Local
+  // Consolidated Company for the active result tab
   const consolidatedCompany = useMemo<ConsolidatedCompany | null>(() => {
-    const mr = results.find(r => r.id === 'minhareceita_cnpj' && r.status === 'success')?.data;
-    const ba = results.find(r => r.id === 'brasilapi_cnpj' && r.status === 'success')?.data;
-    const rw = results.find(r => r.id === 'receitaws_cnpj' && r.status === 'success')?.data;
-    const localRes = results.find(r => r.id === 'local_clientes')?.data;
+    if (!activeResultTab) return null;
+    const tabResults = activeResultTab.results;
+    const mr = tabResults.find(r => r.id === 'minhareceita_cnpj' && r.status === 'success')?.data;
+    const ba = tabResults.find(r => r.id === 'brasilapi_cnpj' && r.status === 'success')?.data;
+    const rw = tabResults.find(r => r.id === 'receitaws_cnpj' && r.status === 'success')?.data;
+    const localRes = tabResults.find(r => r.id === 'local_clientes')?.data;
     const localRecords: DataRow[] = Array.isArray(localRes?.matches) ? localRes.matches : [];
 
     if (!mr && !ba && !rw) {
@@ -971,9 +1190,9 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     }
 
     const primary = mr || ba;
-    let sourceName = mr ? 'Minha Receita' : ba ? 'BrasilAPI' : 'ReceitaWS';
+    const sourceName = mr ? 'Minha Receita' : ba ? 'BrasilAPI' : 'ReceitaWS';
 
-    const rawCnpj = String(primary?.cnpj || rw?.cnpj || lastScannedFields?.cnpj || '');
+    const rawCnpj = String(primary?.cnpj || rw?.cnpj || activeResultTab.fields.cnpj || '');
     const formattedCnpj = cleanDigits(rawCnpj).length === 14 ? formatCnpj(rawCnpj) : rawCnpj;
 
     const razaoSocial = String(
@@ -1057,20 +1276,22 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       inLocalBase: localRecords.length > 0,
       localRecords
     };
-  }, [results, lastScannedFields]);
+  }, [activeResultTab]);
 
-  // Consolidated Socio: crosses Socio Validator + CNPJ QSA + Local Matches
+  // Consolidated Socio for the active result tab
   const consolidatedSocio = useMemo<ConsolidatedSocio | null>(() => {
-    const socioRes = results.find(r => r.id === 'socio_qsa' && r.status === 'success')?.data;
-    const localRes = results.find(r => r.id === 'local_clientes')?.data;
+    if (!activeResultTab) return null;
+    const tabResults = activeResultTab.results;
+    const socioRes = tabResults.find(r => r.id === 'socio_qsa' && r.status === 'success')?.data;
+    const localRes = tabResults.find(r => r.id === 'local_clientes')?.data;
     const localMatchesCount = Number(localRes?.matchesCount || 0);
 
-    if (!socioRes && !(lastScannedFields?.nome?.trim() && consolidatedCompany?.qsa.length)) {
+    if (!socioRes && !(activeResultTab.fields.nome?.trim() && consolidatedCompany?.qsa.length)) {
       return null;
     }
 
     const targetName = String(
-      socioRes?.nomeConsultado || lastScannedFields?.nome || ''
+      socioRes?.nomeConsultado || activeResultTab.fields.nome || ''
     ).trim().toUpperCase();
     const normTarget = normalizeText(targetName);
     const targetTokens = normTarget.split(/\s+/).filter(t => t.length >= 2);
@@ -1089,7 +1310,6 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     let qualificacao = String(socioRes?.qualificacaoPrincipal || 'Sócio / Administrador');
     let status: ConsolidatedSocio['status'] = socioRes?.status || 'validado';
 
-    // Cross-reference with QSA from CNPJ APIs
     if (consolidatedCompany && consolidatedCompany.qsa.length > 0 && targetTokens.length > 0) {
       const qsaMatch = consolidatedCompany.qsa.find(member => {
         const mNorm = normalizeText(member.nome);
@@ -1143,7 +1363,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       new Set(
         [
           ...(Array.isArray(socioRes?.telefonesConsolidados) ? socioRes.telefonesConsolidados : []),
-          ...(lastScannedFields?.telefone ? [lastScannedFields.telefone] : []),
+          ...(activeResultTab.fields.telefone ? [activeResultTab.fields.telefone] : []),
           ...(consolidatedCompany?.telefone ? [consolidatedCompany.telefone] : []),
           ...empresas.flatMap(e => e.telefones || [])
         ]
@@ -1156,7 +1376,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       new Set(
         [
           ...(Array.isArray(socioRes?.emailsConsolidados) ? socioRes.emailsConsolidados : []),
-          ...(lastScannedFields?.email ? [lastScannedFields.email] : []),
+          ...(activeResultTab.fields.email ? [activeResultTab.fields.email] : []),
           ...(consolidatedCompany?.email ? [consolidatedCompany.email] : []),
           ...empresas.flatMap(e => e.emails || [])
         ]
@@ -1179,7 +1399,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
       alertasConformidade: alertas,
       conexoesSocietarias: conexoes
     };
-  }, [results, consolidatedCompany, lastScannedFields]);
+  }, [activeResultTab, consolidatedCompany]);
 
   const copyText = useCallback(
     (text: string, label = 'Texto copiado.') => {
@@ -1202,27 +1422,25 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     [notify]
   );
 
-  // Copy formatted full dossier
   const handleCopyDossier = () => {
-    if (results.length === 0) return;
+    if (!activeResultTab || activeResultTab.results.length === 0) return;
 
     const lines: string[] = [
       '====================================================================',
       'DOSSIÊ DE INTELIGÊNCIA CADASTRAL & DUE DILIGENCE (OSINT)',
-      `PROTOCOLO: ${protocolId} | EMISSÃO: ${protocolTimestamp}`,
+      `PROTOCOLO: ${activeResultTab.protocolId} | EMISSÃO: ${activeResultTab.protocolTimestamp}`,
       '====================================================================',
       ''
     ];
 
-    if (lastScannedFields) {
-      lines.push('PARÂMETROS CONSULTADOS:');
-      if (lastScannedFields.nome) lines.push(`- Sócio / Presidente: ${lastScannedFields.nome}`);
-      if (lastScannedFields.cnpj) lines.push(`- CNPJ: ${lastScannedFields.cnpj}`);
-      if (lastScannedFields.cep) lines.push(`- CEP: ${lastScannedFields.cep}`);
-      if (lastScannedFields.email) lines.push(`- E-mail: ${lastScannedFields.email}`);
-      if (lastScannedFields.telefone) lines.push(`- Telefone: ${lastScannedFields.telefone}`);
-      lines.push('');
-    }
+    const f = activeResultTab.fields;
+    lines.push('PARÂMETROS CONSULTADOS:');
+    if (f.nome) lines.push(`- Sócio / Presidente: ${f.nome}`);
+    if (f.cnpj) lines.push(`- CNPJ: ${f.cnpj}`);
+    if (f.cep) lines.push(`- CEP: ${f.cep}`);
+    if (f.email) lines.push(`- E-mail: ${f.email}`);
+    if (f.telefone) lines.push(`- Telefone: ${f.telefone}`);
+    lines.push('');
 
     if (consolidatedSocio) {
       lines.push('--- CONSOLIDAÇÃO SOCIETÁRIA (SÓCIO / QSA) ---');
@@ -1269,7 +1487,7 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     }
 
     lines.push('--- RESUMO DOS PROVEDORES CONSULTADOS ---');
-    results.forEach(r => {
+    activeResultTab.results.forEach(r => {
       lines.push(
         `• [${r.category}] ${r.name} (${r.tag} · ${r.durationMs}ms): ${
           r.status === 'success' ? 'Sucesso' : `Falha (${r.error})`
@@ -1280,18 +1498,17 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     copyText(lines.join('\n'), 'Dossiê completo copiado para a área de transferência.');
   };
 
-  // Export JSON report
   const handleDownloadJson = () => {
-    if (results.length === 0) return;
+    if (!activeResultTab || activeResultTab.results.length === 0) return;
     const payload = {
-      protocolo: protocolId,
+      protocolo: activeResultTab.protocolId,
       timestamp: new Date().toISOString(),
-      query: lastScannedFields,
+      query: activeResultTab.fields,
       consolidados: {
         socio: consolidatedSocio,
         empresa: consolidatedCompany
       },
-      results
+      results: activeResultTab.results
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1310,1439 +1527,1589 @@ export const OsintTool: React.FC<OsintToolProps> = ({
     window.print();
   };
 
-  const toggleJson = (id: string) => {
-    setExpandedJsonIds(prev => ({ ...prev, [id]: !prev[id] }));
+  const toggleJson = (tabId: string, modId: string) => {
+    const key = `${tabId}:${modId}`;
+    setExpandedJsonIds(prev => ({ ...prev, [key]: !prev[key] }));
   };
 
   const socioStatusMeta = {
     homologado: {
       label: 'Homologado no QSA',
-      cls: 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
+      cls: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
     },
     validado: {
       label: 'Validado',
-      cls: 'bg-blue-100 text-blue-800 border-blue-300 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-800'
+      cls: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800'
     },
     multiplos_vinculos: {
       label: 'Múltiplos Vínculos',
-      cls: 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800'
+      cls: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800'
     },
     alerta_cadastral: {
       label: 'Alerta Cadastral',
-      cls: 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
+      cls: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800'
     }
   };
 
   const tagStyle = (tag: ModuleSourceTag) => {
     switch (tag) {
       case 'Via Proxy':
-        return 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800';
+        return 'text-blue-600 dark:text-blue-400';
       case 'Direto':
-        return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800';
+        return 'text-emerald-600 dark:text-emerald-400';
       case 'Sem Registro':
-        return 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
+        return 'text-slate-500 dark:text-slate-400';
       case 'Falha':
-        return 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800';
+        return 'text-rose-600 dark:text-rose-400';
     }
   };
 
   const auditTerm =
     consolidatedSocio?.nomeConsultado ||
     consolidatedCompany?.razaoSocial ||
-    lastScannedFields?.nome ||
-    lastScannedFields?.cnpj ||
+    activeResultTab?.fields.nome ||
+    activeResultTab?.fields.cnpj ||
     '';
-  const auditCnpj = cleanDigits(consolidatedCompany?.cnpj || lastScannedFields?.cnpj || '');
+  const auditCnpj = cleanDigits(consolidatedCompany?.cnpj || activeResultTab?.fields.cnpj || '');
 
   return (
-    <div className="w-full max-w-[1200px] mx-auto px-3 sm:px-6 py-5 sm:py-7 text-slate-800 dark:text-slate-100">
-      {/* Feedback banner if no external toast callback */}
+    <div className="osint-workspace w-full text-slate-900 dark:text-slate-100">
+      {/* Local Toast Feedback */}
       {localFeedback && (
-        <div className="print:hidden fixed right-4 bottom-4 z-50 bg-slate-900 text-white px-4 py-2.5 rounded-xl text-xs font-bold shadow-xl border border-slate-700">
+        <div className="print:hidden fixed right-4 bottom-4 z-50 bg-slate-900 dark:bg-slate-800 text-white px-4 py-2.5 rounded-xl text-xs font-semibold shadow-lg border border-slate-700">
           {localFeedback}
         </div>
       )}
 
-      {/* ==================== SCREEN VIEW (HIDDEN WHEN PRINTING) ==================== */}
-      <div className="print:hidden space-y-5">
-        {/* A. Cabeçalho e Ações */}
-        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-6 shadow-sm">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center gap-2">
-                {onClose && (
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition cursor-pointer"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    Voltar ao Início
-                  </button>
-                )}
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-600 text-white text-[10px] font-black uppercase tracking-wider">
-                  <ShieldCheck className="w-3 h-3" />
-                  OSINT
-                </span>
-              </div>
-
-              <div>
-                <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900 dark:text-white">
-                  Inteligência Cadastral
-                </h1>
-                <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-                  Validação multi-vetor em tempo real: sócios (QSA), empresas na Receita Federal, endereços, e-mails, telefones e cruzamento com a base local ({clientesData.length} clientes).
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowHistory(prev => !prev)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition cursor-pointer"
-              >
-                <History className="w-3.5 h-3.5" />
-                Histórico ({history.length})
-              </button>
-
-              {results.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={handleCopyDossier}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition cursor-pointer"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    Copiar Dossiê
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleDownloadJson}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    JSON
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handlePrint}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white transition cursor-pointer"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    Imprimir / PDF
-                  </button>
-                </>
-              )}
-
-              {onClose && (
-                <button
-                  type="button"
-                  onClick={onClose}
-                  title="Fechar Inteligência Cadastral"
-                  aria-label="Fechar"
-                  className="inline-flex items-center justify-center w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-rose-600 hover:border-rose-300 dark:hover:text-rose-400 transition cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* History Drawer */}
-          {showHistory && (
-            <div className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800">
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <span className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Consultas Recentes ({history.length}/20)
-                </span>
-                {history.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleClearHistory}
-                    className="inline-flex items-center gap-1 text-xs font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Limpar Histórico
-                  </button>
-                )}
-              </div>
-
-              {history.length === 0 ? (
-                <div className="text-xs text-slate-400 dark:text-slate-500 italic py-2">
-                  Nenhuma consulta recente registrada no histórico local.
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {history.map(item => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => handleLoadHistory(item)}
-                      className="text-left p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 hover:border-blue-500 hover:bg-blue-50/40 dark:hover:bg-slate-800 transition cursor-pointer"
-                    >
-                      <div className="text-xs font-black text-slate-800 dark:text-slate-100 truncate">
-                        {item.nome || item.cnpj || item.cep || item.email || item.telefone}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                        {[item.cnpj, item.cep, item.email, item.telefone].filter(Boolean).join(' · ') || 'Vetor Sócio/QSA'}
-                      </div>
-                      <div className="text-[10px] text-slate-400 dark:text-slate-500 mt-1">
-                        {item.timestamp}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* B. Banner Legal & Construtor Multi-Vetor */}
-        <div className="rounded-xl border border-blue-200 dark:border-blue-900/70 bg-blue-50/80 dark:bg-blue-950/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-start sm:items-center gap-2.5 text-xs text-blue-900 dark:text-blue-200">
-            <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5 sm:mt-0" />
-            <div>
-              <strong className="font-black">Escopo Legal &amp; Dados Públicos Homologados:</strong>{' '}
-              Consultas executadas exclusivamente sobre bases públicas oficiais (Receita Federal, ViaCEP, BrasilAPI, MailCheck) e registros internos autorizados, em conformidade com a LGPD.
-            </div>
-          </div>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-[11px] font-black text-blue-700 dark:text-blue-300 whitespace-nowrap self-start sm:self-center">
-            <Database className="w-3.5 h-3.5" />
-            8 Provedores Integrados
-          </span>
-        </div>
-
-        {/* Multi-Vector Builder Card */}
-        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-6 shadow-sm space-y-5">
-          {/* Vector Tabs */}
-          <div className="flex flex-wrap gap-1.5 pb-4 border-b border-slate-100 dark:border-slate-800">
-            {VECTOR_TABS.map(tab => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                  activeTab === tab.id
-                    ? 'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-500/20'
-                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-slate-600'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Presets */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] font-black uppercase tracking-wider text-slate-400 dark:text-slate-500 flex items-center gap-1 mr-1">
-              <Sparkles className="w-3.5 h-3.5 text-blue-500" />
-              Exemplos Rápidos:
-            </span>
-            {OSINT_PRESETS.map((preset, idx) => (
-              <button
-                key={idx}
-                type="button"
-                disabled={scanning}
-                onClick={() => handlePresetClick(preset)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition cursor-pointer disabled:opacity-50"
-              >
-                <span>{preset.label}</span>
-                <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
-                  {preset.badge}
-                </span>
-              </button>
-            ))}
-          </div>
-
-          {/* 5 Inputs */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {/* Nome do Sócio */}
-            <div className="lg:col-span-2">
-              <label className="flex items-center justify-between text-xs font-black text-slate-700 dark:text-slate-300 mb-1.5">
-                <span>Nome do Sócio / Presidente</span>
-                <span className="text-[10px] font-bold text-blue-600 dark:text-blue-400">QSA / Fazenda</span>
-              </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={nome}
-                  onChange={e => setNome(e.target.value)}
-                  onKeyDown={handleKeyDownSubmit}
-                  placeholder="Ex: Jorge Paulo Lemann"
-                  className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-                />
-                {nome && (
-                  <button
-                    type="button"
-                    onClick={() => setNome('')}
-                    title="Limpar nome"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* CNPJ da Empresa */}
-            <div>
-              <label className="flex items-center justify-between text-xs font-black text-slate-700 dark:text-slate-300 mb-1.5">
-                <span>CNPJ da Empresa</span>
-                <span className="text-[10px] font-bold text-slate-400">14 dígitos</span>
-              </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={cnpj}
-                  onChange={e => setCnpj(formatCnpj(e.target.value))}
-                  onKeyDown={handleKeyDownSubmit}
-                  placeholder="00.000.000/0000-00"
-                  className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-                />
-                {cnpj && (
-                  <button
-                    type="button"
-                    onClick={() => setCnpj('')}
-                    title="Limpar CNPJ"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* CEP / Localização */}
-            <div>
-              <label className="flex items-center justify-between text-xs font-black text-slate-700 dark:text-slate-300 mb-1.5">
-                <span>CEP / Localização</span>
-                <span className="text-[10px] font-bold text-slate-400">8 dígitos</span>
-              </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={cep}
-                  onChange={e => setCep(formatCep(e.target.value))}
-                  onKeyDown={handleKeyDownSubmit}
-                  placeholder="00000-000"
-                  className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-                />
-                {cep && (
-                  <button
-                    type="button"
-                    onClick={() => setCep('')}
-                    title="Limpar CEP"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* E-mail Corporativo */}
-            <div>
-              <label className="flex items-center justify-between text-xs font-black text-slate-700 dark:text-slate-300 mb-1.5">
-                <span>E-mail Corporativo</span>
-                <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">Validação MX</span>
-              </label>
-              <div className="relative">
-                <input
-                  type="email"
-                  value={email}
-                  onChange={e => setEmail(e.target.value)}
-                  onKeyDown={handleKeyDownSubmit}
-                  placeholder="contato@empresa.com.br"
-                  className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-                />
-                {email && (
-                  <button
-                    type="button"
-                    onClick={() => setEmail('')}
-                    title="Limpar e-mail"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Telefone / WhatsApp */}
-            <div>
-              <label className="flex items-center justify-between text-xs font-black text-slate-700 dark:text-slate-300 mb-1.5">
-                <span>Telefone / WhatsApp</span>
-                <span className="text-[10px] font-bold text-slate-400">DDD + Número</span>
-              </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  value={telefone}
-                  onChange={e => setTelefone(e.target.value)}
-                  onKeyDown={handleKeyDownSubmit}
-                  placeholder="(11) 98765-4321"
-                  className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-                />
-                {telefone && (
-                  <button
-                    type="button"
-                    onClick={() => setTelefone('')}
-                    title="Limpar telefone"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {validationAlert && (
-            <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs font-semibold flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>{validationAlert}</span>
-            </div>
-          )}
-
-          {/* Action Buttons */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-1">
-            <button
-              type="button"
-              onClick={handleClearAllFields}
-              className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition cursor-pointer"
-            >
-              Limpar Campos
-            </button>
-
-            <button
-              type="button"
-              disabled={scanning}
-              onClick={() => executeScan()}
-              className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-black shadow-md shadow-blue-500/20 inline-flex items-center justify-center gap-2 transition cursor-pointer"
-            >
-              {scanning ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Executando Varredura OSINT...
-                </>
-              ) : (
-                <>
-                  <Search className="w-4 h-4" />
-                  Iniciar Validação &amp; OSINT
-                </>
-              )}
-            </button>
-          </div>
-        </section>
-
-        {/* Real-time API Execution Matrix */}
-        {matrix.length > 0 && (
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm">
-            <div className="flex items-center justify-between mb-3">
-              <span className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Matriz de Execução das APIs em Tempo Real
-              </span>
-              <span className="text-[11px] font-bold text-slate-400">
-                {matrix.filter(m => m.status !== 'loading').length}/{matrix.length} concluídos
-              </span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-              {matrix.map(entry => (
-                <div
-                  key={entry.id}
-                  className={`p-3 rounded-xl border flex items-center justify-between gap-2 transition ${
-                    entry.status === 'loading'
-                      ? 'border-blue-200 dark:border-blue-900 bg-blue-50/40 dark:bg-blue-950/20'
-                      : entry.status === 'success'
-                      ? 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/40 dark:bg-emerald-950/20'
-                      : 'border-rose-200 dark:border-rose-900/70 bg-rose-50/40 dark:bg-rose-950/20'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
-                        {entry.category}
-                      </span>
-                      <span className="text-xs font-bold truncate text-slate-800 dark:text-slate-100">
-                        {entry.name}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-1">
-                      {entry.detail}
-                    </div>
-                  </div>
-                  <div className="shrink-0">
-                    {entry.status === 'loading' && <Loader2 className="w-4 h-4 text-blue-600 animate-spin" />}
-                    {entry.status === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-600" />}
-                    {entry.status === 'error' && <AlertTriangle className="w-4 h-4 text-rose-600" />}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {/* D.1. Painel Dedicado de Validação Societária */}
-        {consolidatedSocio && (
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 shadow-sm space-y-5">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-black uppercase border ${
-                      socioStatusMeta[consolidatedSocio.status]?.cls || socioStatusMeta.validado.cls
-                    }`}
-                  >
-                    <UserCheck className="w-3.5 h-3.5" />
-                    {socioStatusMeta[consolidatedSocio.status]?.label || consolidatedSocio.status}
-                  </span>
-                  <span className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
-                    {consolidatedSocio.qualificacaoPrincipal}
-                  </span>
-                  <span className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
-                    Base Local: {consolidatedSocio.localMatchesCount} registro(s)
-                  </span>
-                </div>
-                <h2 className="text-xl font-black tracking-tight text-slate-900 dark:text-white uppercase">
-                  {consolidatedSocio.nomeConsultado}
-                </h2>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => copyText(consolidatedSocio.nomeConsultado, 'Nome do sócio copiado.')}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-blue-400 transition cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  Copiar Nome
-                </button>
-                <a
-                  href={`https://www.google.com/search?q=${encodeURIComponent(
-                    `"${consolidatedSocio.nomeConsultado}" sócio CNPJ`
-                  )}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white transition"
-                >
-                  <Globe className="w-3.5 h-3.5" />
-                  Pesquisar Web
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </div>
-            </div>
-
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70 text-xs sm:text-sm leading-relaxed text-slate-700 dark:text-slate-200">
-              {consolidatedSocio.resumoExecutivo}
-            </div>
-
-            {/* Empresas Vinculadas ao Nome */}
-            <div>
-              <h3 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3 flex items-center gap-1.5">
-                <Building2 className="w-4 h-4 text-blue-600" />
-                Empresas Vinculadas ao Nome ({consolidatedSocio.empresasVinculadas.length})
-              </h3>
-              {consolidatedSocio.empresasVinculadas.length === 0 ? (
-                <div className="p-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400">
-                  Nenhuma empresa vinculada diretamente nos registros locais. Informe um CNPJ ou utilize os conectores oficiais abaixo para localizar participações societárias.
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {consolidatedSocio.empresasVinculadas.map((emp, idx) => (
-                    <div
-                      key={idx}
-                      className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/50 space-y-2.5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-sm font-black text-slate-900 dark:text-white truncate">
-                            {emp.razaoSocial}
-                          </div>
-                          {emp.nomeFantasia && (
-                            <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                              {emp.nomeFantasia}
-                            </div>
-                          )}
-                        </div>
-                        <span
-                          className={`shrink-0 px-2 py-0.5 rounded text-[10px] font-black uppercase ${
-                            emp.situacaoFazenda === 'Ativa'
-                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                              : emp.situacaoFazenda === 'Em Análise'
-                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                              : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                          }`}
-                        >
-                          {emp.situacaoFazenda}
-                        </span>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => copyText(emp.cnpj, `CNPJ copiado: ${emp.cnpj}`)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono font-bold text-blue-600 dark:text-blue-400 hover:border-blue-400 cursor-pointer"
-                        >
-                          {emp.cnpj}
-                          <Copy className="w-3 h-3" />
-                        </button>
-                        <span className="font-semibold text-slate-700 dark:text-slate-300">{emp.cargo}</span>
-                        <span className="text-slate-400">·</span>
-                        <span className="font-bold text-slate-600 dark:text-slate-300">{emp.uf}</span>
-                      </div>
-
-                      <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                        <strong>CNAE:</strong> {emp.cnae}
-                      </div>
-
-                      {(emp.telefones?.length > 0 || emp.emails?.length > 0) && (
-                        <div className="flex flex-wrap gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-                          {emp.telefones?.map((t, i) => (
-                            <span key={i} className="inline-flex items-center gap-1">
-                              <Phone className="w-3 h-3 text-slate-400" />
-                              {t}
-                            </span>
-                          ))}
-                          {emp.emails?.map((em, i) => (
-                            <span key={i} className="inline-flex items-center gap-1">
-                              <Mail className="w-3 h-3 text-slate-400" />
-                              {em}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      {cleanDigits(emp.cnpj).length === 14 && (
-                        <div className="pt-1">
-                          <button
-                            type="button"
-                            onClick={() => handleDeepDiveCnpj(emp.cnpj)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition cursor-pointer"
-                          >
-                            <FileSearch className="w-3.5 h-3.5" />
-                            Aprofundar neste CNPJ
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Telefones & E-mails Vinculados */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-800/40 space-y-2">
-                <div className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                  <Phone className="w-3.5 h-3.5 text-emerald-600" />
-                  Telefones Vinculados
-                </div>
-                {consolidatedSocio.telefonesConsolidados.length === 0 ? (
-                  <p className="text-xs text-slate-400 italic">Nenhum telefone vinculado.</p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {consolidatedSocio.telefonesConsolidados.map((tel, i) => (
-                      <div
-                        key={i}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono font-bold"
-                      >
-                        <span>{tel}</span>
-                        <button
-                          type="button"
-                          onClick={() => copyText(tel, `Telefone copiado: ${tel}`)}
-                          title="Copiar telefone"
-                          className="text-slate-400 hover:text-blue-600 cursor-pointer"
-                        >
-                          <Copy className="w-3 h-3" />
-                        </button>
-                        {toWhatsappHref(tel) && (
-                          <a
-                            href={toWhatsappHref(tel)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title="Abrir no WhatsApp"
-                            className="text-emerald-600 hover:text-emerald-500"
-                          >
-                            <MessageCircle className="w-3.5 h-3.5" />
-                          </a>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-800/40 space-y-2">
-                <div className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                  <Mail className="w-3.5 h-3.5 text-blue-600" />
-                  E-mails Vinculados
-                </div>
-                {consolidatedSocio.emailsConsolidados.length === 0 ? (
-                  <p className="text-xs text-slate-400 italic">Nenhum e-mail vinculado.</p>
-                ) : (
-                  <div className="flex flex-wrap gap-2">
-                    {consolidatedSocio.emailsConsolidados.map((em, i) => (
-                      <button
-                        key={i}
-                        type="button"
-                        onClick={() => copyText(em, `E-mail copiado: ${em}`)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold hover:border-blue-400 cursor-pointer"
-                      >
-                        <span>{em}</span>
-                        <Copy className="w-3 h-3 text-slate-400" />
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Alertas & Conexões */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <div className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                  <ShieldAlert className="w-3.5 h-3.5 text-amber-500" />
-                  Alertas de Conformidade
-                </div>
-                <div className="space-y-1.5">
-                  {consolidatedSocio.alertasConformidade.map((alerta, i) => (
-                    <div
-                      key={i}
-                      className="p-2.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50 text-xs font-semibold text-amber-900 dark:text-amber-200"
-                    >
-                      • {alerta}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <div className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-blue-600" />
-                  Conexões Societárias
-                </div>
-                <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-800/40">
-                  <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
-                    {consolidatedSocio.conexoesSocietarias.map((cx, i) => (
-                      <li key={i}>• {cx}</li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-            </div>
-
-            {/* Conectores Oficiais para Auditoria Cadastral & Sanções */}
-            <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
-              <div className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2.5 flex items-center gap-1.5">
-                <Scale className="w-3.5 h-3.5 text-blue-600" />
-                Conectores Oficiais para Auditoria Cadastral &amp; Sanções
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <a
-                  href={`https://portaldatransparencia.gov.br/busca?termo=${encodeURIComponent(auditTerm)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
-                >
-                  Portal da Transparência (CGU)
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-                <a
-                  href={`https://casadosdados.com.br/solucao/cnpj?q=${encodeURIComponent(auditTerm)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
-                >
-                  Casa dos Dados (Sócios)
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-                <a
-                  href={`https://cnpj.biz/procura/${encodeURIComponent(auditCnpj || auditTerm)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
-                >
-                  CNPJ.biz (QSA)
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-                <a
-                  href={`https://www.jusbrasil.com.br/busca?q=${encodeURIComponent(`"${auditTerm}"`)}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
-                >
-                  Jusbrasil (Processos)
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-                <a
-                  href={`https://www.google.com/search?q=${encodeURIComponent(
-                    `"${auditTerm}" (sócio OR administrador OR CNPJ OR "Receita Federal")`
-                  )}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
-                >
-                  Google OSINT Societário
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {/* D.2. Painel Consolidado da Empresa */}
-        {consolidatedCompany && (
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 shadow-sm space-y-5">
-            <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    className={`px-2.5 py-0.5 rounded-md text-[11px] font-black uppercase border ${
-                      consolidatedCompany.situacao.toUpperCase().includes('ATIVA')
-                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800'
-                        : 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
-                    }`}
-                  >
-                    {consolidatedCompany.situacao}
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
-                    Porte: {consolidatedCompany.porte}
-                  </span>
-                  {consolidatedCompany.inLocalBase && (
-                    <span className="px-2.5 py-0.5 rounded-md text-[11px] font-black bg-emerald-600 text-white">
-                      Cadastrado na base local
-                    </span>
-                  )}
-                  <span className="text-[11px] text-slate-400 font-semibold">
-                    Fonte prioritária: {consolidatedCompany.sourceName}
-                  </span>
-                </div>
-
-                <h2 className="text-xl font-black tracking-tight text-slate-900 dark:text-white">
-                  {consolidatedCompany.razaoSocial}
-                </h2>
-                {consolidatedCompany.nomeFantasia && (
-                  <p className="text-xs font-bold text-blue-600 dark:text-blue-400 uppercase">
-                    Fantasia: {consolidatedCompany.nomeFantasia}
-                  </p>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => copyText(consolidatedCompany.razaoSocial, 'Razão Social copiada.')}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-blue-400 transition cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  Copiar Razão
-                </button>
-                <button
-                  type="button"
-                  onClick={() => copyText(consolidatedCompany.cnpj, `CNPJ copiado: ${consolidatedCompany.cnpj}`)}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white transition cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  Copiar CNPJ
-                </button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
-              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70">
-                <div className="text-[10px] font-black uppercase text-slate-400 mb-1">CNAE Principal</div>
-                <div className="font-bold text-slate-800 dark:text-slate-100">
-                  {consolidatedCompany.cnaeCodigo ? `${consolidatedCompany.cnaeCodigo} — ` : ''}
-                  {consolidatedCompany.cnaeDescricao}
-                </div>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70">
-                <div className="text-[10px] font-black uppercase text-slate-400 mb-1">
-                  Capital Social &amp; Fundação
-                </div>
-                <div className="font-black text-slate-900 dark:text-white">
-                  {formatBrl(consolidatedCompany.capitalSocial)}
-                </div>
-                <div className="text-slate-500 dark:text-slate-400 mt-0.5">
-                  Abertura: {consolidatedCompany.dataAbertura}
-                </div>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70">
-                <div className="text-[10px] font-black uppercase text-slate-400 mb-1">CNPJ &amp; Contatos</div>
-                <div className="font-mono font-bold text-blue-600 dark:text-blue-400">
-                  {consolidatedCompany.cnpj}
-                </div>
-                <div className="text-slate-600 dark:text-slate-300 mt-0.5 truncate">
-                  {[consolidatedCompany.telefone, consolidatedCompany.email].filter(Boolean).join(' · ') ||
-                    'Sem contato público informado'}
-                </div>
-              </div>
-            </div>
-
-            {/* Fiscal Address + Google Maps */}
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5 text-xs">
-                <MapPin className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+      {/* ==================== SCREEN VIEW ==================== */}
+      <div className="print:hidden">
+        {!activeResultTab ? (
+          /* ==================== 1. CLEAN, CENTERED, MODERN OSINT SEARCH PAGE ==================== */
+          <div className="max-w-3xl mx-auto px-4 sm:px-6 py-8 sm:py-14 space-y-8">
+            {/* Minimal Top Actions */}
+            {(onClose || openTabs.length > 0 || history.length > 0) && (
+              <div className="flex items-center justify-between gap-3">
                 <div>
-                  <span className="font-black uppercase text-[10px] text-slate-400 block">Endereço Fiscal</span>
-                  <span className="font-semibold text-slate-800 dark:text-slate-100">
-                    {consolidatedCompany.enderecoCompleto}
-                  </span>
-                </div>
-              </div>
-              <a
-                href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-                  consolidatedCompany.enderecoCompleto
-                )}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-slate-800 transition shrink-0"
-              >
-                <MapPin className="w-3.5 h-3.5" />
-                Abrir no Google Maps
-                <ExternalLink className="w-3 h-3" />
-              </a>
-            </div>
-
-            {/* QSA Complete Grid */}
-            <div>
-              <h3 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3 flex items-center gap-1.5">
-                <Users className="w-4 h-4 text-blue-600" />
-                QSA — Quadro de Sócios e Administradores ({consolidatedCompany.qsa.length})
-              </h3>
-              {consolidatedCompany.qsa.length === 0 ? (
-                <div className="text-xs text-slate-400 italic">
-                  Quadro societário não retornado para este CNPJ (ex.: Empresário Individual ou MEI).
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {consolidatedCompany.qsa.map((member, idx) => (
-                    <div
-                      key={idx}
-                      className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/50 flex flex-col justify-between gap-2"
+                  {onClose && (
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800/80 transition whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <div>
-                        <div className="text-xs font-black text-slate-900 dark:text-white">{member.nome}</div>
-                        <div className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 mt-0.5">
-                          {member.qualificacao}
-                        </div>
-                        {(member.dataEntrada || member.faixaEtaria) && (
-                          <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
-                            {[
-                              member.dataEntrada ? `Entrada: ${member.dataEntrada}` : '',
-                              member.faixaEtaria ? `Faixa: ${member.faixaEtaria}` : ''
-                            ]
-                              .filter(Boolean)
-                              .join(' · ')}
-                          </div>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleInvestigatePartner(member.nome)}
-                        className="self-start text-[11px] font-bold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Search className="w-3 h-3" />
-                        Investigar Sócio
-                      </button>
-                    </div>
-                  ))}
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      Voltar
+                    </button>
+                  )}
                 </div>
-              )}
-            </div>
 
-            {/* Local Clients Matches */}
-            {consolidatedCompany.localRecords.length > 0 && (
-              <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
-                <h3 className="text-xs font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-400 mb-2.5 flex items-center gap-1.5">
-                  <Database className="w-4 h-4" />
-                  Registros Encontrados na Base Interna de Clientes ({consolidatedCompany.localRecords.length})
-                </h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  {consolidatedCompany.localRecords.map((rec, i) => (
-                    <div
-                      key={i}
-                      className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 text-xs space-y-1"
+                <div className="flex items-center gap-2">
+                  {openTabs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveResultTabId(openTabs[openTabs.length - 1].id)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/60 transition whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      <div className="font-black text-slate-900 dark:text-white">
-                        {extractField(rec, ['Razão Social', 'Razao Social', 'Cliente', 'Nome']) || 'Cliente Local'}
-                      </div>
-                      <div className="text-slate-600 dark:text-slate-300">
-                        {[
-                          extractField(rec, ['Código', 'Codigo', 'Cod']),
-                          extractField(rec, ['CNPJ', 'CPF/CNPJ']),
-                          extractField(rec, ['Bairro']),
-                          extractField(rec, ['Vendedor'])
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </div>
-                    </div>
-                  ))}
+                      Abas Abertas ({openTabs.length})
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowHistory(prev => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition whitespace-nowrap shrink-0 cursor-pointer ${
+                      showHistory
+                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    Histórico ({history.length})
+                  </button>
                 </div>
               </div>
             )}
-          </section>
-        )}
 
-        {/* D.3. Resultados Individuais por Módulo */}
-        {results.length > 0 && (
-          <section className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Resultados Individuais por Módulo ({results.length})
-              </h3>
+            {/* Centered Hero Title & Subtitle */}
+            <div className="text-center space-y-2.5 pt-2">
+              <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-slate-900 dark:text-white text-balance">
+                Inteligência Cadastral
+              </h1>
+              <p className="text-sm sm:text-base text-slate-500 dark:text-slate-400 max-w-xl mx-auto">
+                Pesquise sócios, CNPJs, CEPs, e-mails ou telefones em tempo real.
+              </p>
             </div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {results.map(mod => {
-                const isJsonOpen = Boolean(expandedJsonIds[mod.id]);
+            {/* History Drawer (when toggled) */}
+            {showHistory && (
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Consultas Recentes
+                  </h2>
+                  {history.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearHistory}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Limpar
+                    </button>
+                  )}
+                </div>
+
+                {history.length === 0 ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 py-2">
+                    Nenhuma consulta recente registrada.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {history.map(item => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleLoadHistory(item)}
+                        className="text-left p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 hover:border-blue-500 dark:hover:border-blue-500 transition cursor-pointer"
+                      >
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {item.nome || item.cnpj || item.cep || item.email || item.telefone}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5 osint-mono">
+                          {[item.cnpj, item.cep, item.email, item.telefone].filter(Boolean).join(' · ') || 'Sócio / QSA'}
+                        </div>
+                        <div className="text-[10px] text-slate-400 dark:text-slate-500 mt-1 osint-mono">
+                          {item.timestamp}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Main Quick Search Bar */}
+            <section className="space-y-4">
+              <form onSubmit={handleQuickSearchSubmit} className="flex flex-col sm:flex-row gap-2.5">
+                <div className="relative flex-1">
+                  <Search className="w-5 h-5 text-blue-600 dark:text-blue-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    ref={quickInputRef}
+                    id="osintQuickSearchInput"
+                    type="text"
+                    value={quickQuery}
+                    onChange={e => handleQuickInputChange(e.target.value)}
+                    placeholder={
+                      QUICK_OPTIONS.find(o => o.id === quickTarget)?.placeholder ||
+                      QUICK_OPTIONS[0].placeholder
+                    }
+                    aria-label="Pesquisa rápida OSINT"
+                    className="w-full h-14 pl-12 pr-10 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm sm:text-base text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 shadow-sm focus:outline-none focus:ring-4 focus:ring-blue-500/15 focus:border-blue-500 transition"
+                  />
+                  {quickQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickQuery('');
+                        setQuickAlert(null);
+                      }}
+                      title="Limpar pesquisa"
+                      aria-label="Limpar pesquisa"
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  id="osintQuickSearchBtn"
+                  type="submit"
+                  className="h-14 px-7 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold shadow-sm shadow-blue-600/20 inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition cursor-pointer"
+                >
+                  <Search className="w-4 h-4" />
+                  <span>Pesquisar</span>
+                </button>
+              </form>
+
+              {/* Quick Field Type Selector */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                {QUICK_OPTIONS.map(opt => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectQuickTarget(opt.id)}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
+                      quickTarget === opt.id
+                        ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {detectedQuickVector && quickQuery.trim() && (
+                <div className="text-center text-xs text-slate-500 dark:text-slate-400">
+                  Vetor identificado:{' '}
+                  <span className="font-semibold text-blue-600 dark:text-blue-400">
+                    {QUICK_OPTIONS.find(o => o.id === detectedQuickVector)?.shortLabel}
+                  </span>
+                </div>
+              )}
+
+              {quickAlert && (
+                <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>{quickAlert}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={scrollToFullSearch}
+                    className="text-xs font-bold text-amber-800 dark:text-amber-200 underline whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
+                  >
+                    Usar pesquisa completa
+                  </button>
+                </div>
+              )}
+            </section>
+
+            {/* Clean Divider */}
+            <div className="border-t border-slate-200/80 dark:border-slate-800" />
+
+            {/* Multi-Field Search Boxes */}
+            <section
+              ref={fullBuilderRef}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-7 space-y-6 scroll-mt-20"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <h2 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+                  Pesquisa Completa
+                </h2>
+
+                <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80">
+                  {VECTOR_TABS.map(tab => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
+                        activeTab === tab.id
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 5 Clean Text Inputs */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Nome do Sócio / Presidente
+                  </label>
+                  <div className="relative">
+                    <input
+                      ref={fullNomeInputRef}
+                      type="text"
+                      value={nome}
+                      onChange={e => setNome(e.target.value)}
+                      onKeyDown={handleKeyDownSubmit}
+                      placeholder="Ex: Jorge Paulo Lemann"
+                      className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition"
+                    />
+                    {nome && (
+                      <button
+                        type="button"
+                        onClick={() => setNome('')}
+                        title="Limpar nome"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    CNPJ da Empresa
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      value={cnpj}
+                      onChange={e => setCnpj(formatCnpj(e.target.value))}
+                      onKeyDown={handleKeyDownSubmit}
+                      placeholder="00.000.000/0000-00"
+                      className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm osint-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition"
+                    />
+                    {cnpj && (
+                      <button
+                        type="button"
+                        onClick={() => setCnpj('')}
+                        title="Limpar CNPJ"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    CEP / Localização
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      value={cep}
+                      onChange={e => setCep(formatCep(e.target.value))}
+                      onKeyDown={handleKeyDownSubmit}
+                      placeholder="00000-000"
+                      className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm osint-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition"
+                    />
+                    {cep && (
+                      <button
+                        type="button"
+                        onClick={() => setCep('')}
+                        title="Limpar CEP"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    E-mail Corporativo
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="email"
+                      value={email}
+                      onChange={e => setEmail(e.target.value)}
+                      onKeyDown={handleKeyDownSubmit}
+                      placeholder="contato@empresa.com.br"
+                      className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition"
+                    />
+                    {email && (
+                      <button
+                        type="button"
+                        onClick={() => setEmail('')}
+                        title="Limpar e-mail"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Telefone / WhatsApp
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      value={telefone}
+                      onChange={e => setTelefone(e.target.value)}
+                      onKeyDown={handleKeyDownSubmit}
+                      placeholder="(11) 98765-4321"
+                      className="w-full h-11 pl-3.5 pr-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-sm osint-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition"
+                    />
+                    {telefone && (
+                      <button
+                        type="button"
+                        onClick={() => setTelefone('')}
+                        title="Limpar telefone"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {validationAlert && (
+                <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs font-medium flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>{validationAlert}</span>
+                </div>
+              )}
+
+              {/* Action Buttons */}
+              <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handleClearAllFields}
+                  className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Limpar Campos
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => executeScan()}
+                  className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold shadow-sm shadow-blue-600/20 inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition cursor-pointer"
+                >
+                  <Search className="w-4 h-4" />
+                  <span>Pesquisar OSINT</span>
+                </button>
+              </div>
+            </section>
+          </div>
+        ) : (
+          /* ==================== 2. DEDICATED OSINT RESULTS TAB (ONLY OSINT DATA + X CLOSE BUTTON) ==================== */
+          <div className="max-w-[1200px] mx-auto px-3 sm:px-6 py-5 sm:py-7 space-y-5">
+            {/* Browser-style OSINT Tabs Strip */}
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveResultTabId(null);
+                  setTimeout(() => quickInputRef.current?.focus(), 80);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Nova Pesquisa
+              </button>
+
+              {openTabs.map(tab => {
+                const isActive = tab.id === activeResultTab.id;
                 return (
                   <div
-                    key={mod.id}
-                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm flex flex-col justify-between gap-3"
+                    key={tab.id}
+                    className={`inline-flex items-center gap-2 pl-3.5 pr-2 py-2 rounded-xl text-xs font-semibold border transition shrink-0 ${
+                      isActive
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-600/20'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
                   >
-                    <div className="space-y-3">
-                      {/* Card Header */}
-                      <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                              {mod.category}
-                            </span>
-                            <span className={`px-2 py-0.5 rounded text-[10px] font-black border ${tagStyle(mod.tag)}`}>
-                              {mod.tag}
-                            </span>
-                            <span className="text-[10px] text-slate-400 font-mono">{mod.durationMs}ms</span>
-                          </div>
-                          <h4 className="text-sm font-black text-slate-900 dark:text-white mt-1.5">
-                            {mod.name}
-                          </h4>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => toggleJson(mod.id)}
-                          className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-blue-400 cursor-pointer"
-                        >
-                          <Code2 className="w-3.5 h-3.5" />
-                          {isJsonOpen ? 'Ocultar JSON' : 'Ver JSON'}
-                        </button>
-                      </div>
-
-                      {/* Error state */}
-                      {mod.status === 'error' && (
-                        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/60 text-xs text-rose-800 dark:text-rose-200 font-semibold">
-                          {mod.error || 'Falha ao consultar provedor.'}
-                        </div>
-                      )}
-
-                      {/* Custom Visual Renderers */}
-                      {mod.status === 'success' && mod.id === 'socio_qsa' && mod.data && (
-                        <div className="space-y-2 text-xs">
-                          <div className="flex flex-wrap gap-2">
-                            <span className="font-black text-slate-900 dark:text-white">
-                              {mod.data.nomeConsultado}
-                            </span>
-                            <span className="text-blue-600 dark:text-blue-400 font-bold">
-                              {mod.data.qualificacaoPrincipal}
-                            </span>
-                          </div>
-                          <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                            {mod.data.resumoExecutivo}
-                          </p>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Vínculos mapeados: {Array.isArray(mod.data.empresasVinculadas) ? mod.data.empresasVinculadas.length : 0}
-                          </div>
-                        </div>
-                      )}
-
-                      {mod.status === 'success' && mod.id === 'viacep' && mod.data && (
-                        <div className="grid grid-cols-2 gap-2 text-xs">
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Logradouro</span>
-                            <span className="font-bold">{mod.data.logradouro || '—'}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Bairro</span>
-                            <span className="font-bold">{mod.data.bairro || '—'}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Cidade / UF</span>
-                            <span className="font-bold">{mod.data.localidade}/{mod.data.uf}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">DDD / IBGE</span>
-                            <span className="font-mono font-bold">DDD {mod.data.ddd || '—'} · {mod.data.ibge || '—'}</span>
-                          </div>
-                        </div>
-                      )}
-
-                      {mod.status === 'success' && mod.id === 'brasilapi_cep' && mod.data && (
-                        <div className="grid grid-cols-2 gap-2 text-xs">
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Rua</span>
-                            <span className="font-bold">{mod.data.street || '—'}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Bairro</span>
-                            <span className="font-bold">{mod.data.neighborhood || '—'}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Cidade / UF</span>
-                            <span className="font-bold">{mod.data.city}/{mod.data.state}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Provedor</span>
-                            <span className="font-bold uppercase">{mod.data.service || 'brasilapi'}</span>
-                          </div>
-                        </div>
-                      )}
-
-                      {mod.status === 'success' && mod.id === 'mailcheck' && mod.data && (
-                        <div className="grid grid-cols-2 gap-2 text-xs">
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Domínio</span>
-                            <span className="font-mono font-bold">{mod.data.domain || '—'}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Registro MX</span>
-                            <span className={`font-black ${mod.data.mx ? 'text-emerald-600' : 'text-rose-600'}`}>
-                              {mod.data.mx ? 'MX Ativo' : 'Sem MX'}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Descartável</span>
-                            <span className="font-bold">{mod.data.disposable ? 'Sim (Temporário)' : 'Não'}</span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 uppercase block">Sugestão</span>
-                            <span className="font-bold">{mod.data.did_you_mean || 'Nenhuma'}</span>
-                          </div>
-                        </div>
-                      )}
-
-                      {mod.id === 'phone_validator' && mod.data && (
-                        <div className="space-y-3 text-xs">
-                          <div className="grid grid-cols-2 gap-2">
-                            <div>
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">Status</span>
-                              <span className={`font-black ${mod.data.valid ? 'text-emerald-600' : 'text-rose-600'}`}>
-                                {mod.data.valid ? 'Válido' : mod.data.possible ? 'Possível' : 'Inválido'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">Tipo de Linha</span>
-                              <span className="font-bold">{mod.data.type}</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">Nacional</span>
-                              <span className="font-mono font-bold">{mod.data.national || '—'}</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">E.164</span>
-                              <span className="font-mono font-bold">{mod.data.e164 || '—'}</span>
-                            </div>
-                          </div>
-                          {mod.data.whatsappUrl && (
-                            <a
-                              href={mod.data.whatsappUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5" />
-                              Iniciar Conversa no WhatsApp
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Standard field listing for CNPJ & Local Base modules */}
-                      {mod.status === 'success' &&
-                        ['brasilapi_cnpj', 'minhareceita_cnpj', 'receitaws_cnpj'].includes(mod.id) &&
-                        mod.data && (
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div className="col-span-2">
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">Razão Social</span>
-                              <span className="font-bold">{mod.data.razao_social || mod.data.nome || '—'}</span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">Situação</span>
-                              <span className="font-bold">
-                                {mod.data.descricao_situacao_cadastral || mod.data.situacao || '—'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">Município / UF</span>
-                              <span className="font-bold">
-                                {mod.data.municipio || '—'}/{mod.data.uf || '—'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">QSA</span>
-                              <span className="font-bold">
-                                {Array.isArray(mod.data.qsa) ? `${mod.data.qsa.length} registro(s)` : '0'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[10px] font-black text-slate-400 uppercase block">Abertura</span>
-                              <span className="font-bold">
-                                {mod.data.data_inicio_atividade || mod.data.abertura || '—'}
-                              </span>
-                            </div>
-                          </div>
-                        )}
-
-                      {mod.status === 'success' && mod.id === 'local_clientes' && mod.data && (
-                        <div className="text-xs space-y-2">
-                          <div className="text-slate-600 dark:text-slate-300">
-                            Varredura em <strong>{mod.data.totalBase}</strong> registros locais:{' '}
-                            <strong>{mod.data.matchesCount}</strong> correspondência(s).
-                          </div>
-                          {Array.isArray(mod.data.matches) && mod.data.matches.length > 0 && (
-                            <div className="space-y-1">
-                              {mod.data.matches.slice(0, 4).map((m: DataRow, idx: number) => (
-                                <div
-                                  key={idx}
-                                  className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-semibold truncate"
-                                >
-                                  {extractField(m, ['Razão Social', 'Razao Social', 'Cliente', 'Nome']) || 'Registro'}{' '}
-                                  · {extractField(m, ['CNPJ', 'CPF/CNPJ']) || 'Sem CNPJ'}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Raw JSON Viewer */}
-                    {isJsonOpen && (
-                      <pre className="mt-2 p-3 rounded-xl bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-72 border border-slate-800">
-                        {JSON.stringify(mod.data ?? { error: mod.error }, null, 2)}
-                      </pre>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveResultTabId(tab.id)}
+                      className="inline-flex items-center gap-1.5 max-w-[180px] truncate cursor-pointer"
+                    >
+                      {tab.scanning && <Loader2 className="w-3 h-3 animate-spin shrink-0" />}
+                      <span className="truncate">{tab.title}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation();
+                        closeResultTab(tab.id);
+                      }}
+                      title="Fechar aba"
+                      aria-label={`Fechar aba ${tab.title}`}
+                      className={`p-0.5 rounded-md transition cursor-pointer ${
+                        isActive
+                          ? 'text-white/80 hover:text-white hover:bg-white/20'
+                          : 'text-slate-400 hover:text-rose-600 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 );
               })}
             </div>
-          </section>
+
+            {/* Active OSINT Tab Header with Export & Prominent X Close Button */}
+            <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="min-w-0 space-y-1">
+                <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+                  {activeResultTab.title}
+                </h1>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 osint-mono">
+                  <span>{activeResultTab.protocolId}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{activeResultTab.protocolTimestamp}</span>
+                  {activeResultTab.scanning && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-blue-600 dark:text-blue-400 font-semibold">Consultando fontes...</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {activeResultTab.results.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleCopyDossier}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      Copiar Dossiê
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadJson}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      JSON
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handlePrint}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-white transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      Imprimir / PDF
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => closeResultTab(activeResultTab.id)}
+                  title="Fechar resultados OSINT"
+                  aria-label="Fechar resultados OSINT"
+                  className="inline-flex items-center justify-center w-10 h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-rose-600 hover:border-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 dark:hover:text-rose-400 transition shrink-0 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </section>
+
+            {/* Real-time API Execution Matrix */}
+            {activeResultTab.matrix.length > 0 && (
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Provedores Consultados
+                  </h2>
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 osint-mono">
+                    {activeResultTab.matrix.filter(m => m.status !== 'loading').length}/{activeResultTab.matrix.length} concluídos
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {activeResultTab.matrix.map(entry => (
+                    <div
+                      key={entry.id}
+                      className={`p-3 rounded-xl border flex items-center justify-between gap-2 transition ${
+                        entry.status === 'loading'
+                          ? 'border-blue-200 dark:border-blue-900 bg-blue-50/40 dark:bg-blue-950/20'
+                          : entry.status === 'success'
+                          ? 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/30 dark:bg-emerald-950/20'
+                          : 'border-rose-200 dark:border-rose-900/70 bg-rose-50/30 dark:bg-rose-950/20'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span className="font-bold text-slate-500 dark:text-slate-400 osint-mono">
+                            {entry.category}
+                          </span>
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                          <span className="font-semibold truncate text-slate-800 dark:text-slate-100">
+                            {entry.name}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {entry.detail}
+                        </div>
+                      </div>
+                      <div className="shrink-0">
+                        {entry.status === 'loading' && <Loader2 className="w-4 h-4 text-blue-600 animate-spin" />}
+                        {entry.status === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-600" />}
+                        {entry.status === 'error' && <AlertTriangle className="w-4 h-4 text-rose-600" />}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* D.1. Painel Consolidado de Validação Societária */}
+            {consolidatedSocio && (
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md font-bold border ${
+                          socioStatusMeta[consolidatedSocio.status]?.cls || socioStatusMeta.validado.cls
+                        }`}
+                      >
+                        <UserCheck className="w-3.5 h-3.5" />
+                        {socioStatusMeta[consolidatedSocio.status]?.label || consolidatedSocio.status}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400 font-medium">
+                        {consolidatedSocio.qualificacaoPrincipal}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                      <span className="text-slate-500 dark:text-slate-400 osint-mono">
+                        Base Local: {consolidatedSocio.localMatchesCount} registro(s)
+                      </span>
+                    </div>
+                    <h2 className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-white uppercase">
+                      {consolidatedSocio.nomeConsultado}
+                    </h2>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => copyText(consolidatedSocio.nomeConsultado, 'Nome do sócio copiado.')}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      Copiar Nome
+                    </button>
+                    <a
+                      href={`https://www.google.com/search?q=${encodeURIComponent(
+                        `"${consolidatedSocio.nomeConsultado}" sócio CNPJ`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white transition whitespace-nowrap shrink-0"
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      Pesquisar Web
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                </div>
+
+                <p className="text-xs sm:text-sm leading-relaxed text-slate-700 dark:text-slate-200">
+                  {consolidatedSocio.resumoExecutivo}
+                </p>
+
+                {/* Empresas Vinculadas */}
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3 flex items-center gap-1.5">
+                    <Building2 className="w-4 h-4 text-blue-600" />
+                    Empresas Vinculadas ao Nome ({consolidatedSocio.empresasVinculadas.length})
+                  </h3>
+                  {consolidatedSocio.empresasVinculadas.length === 0 ? (
+                    <div className="p-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400">
+                      Nenhuma empresa vinculada diretamente nos registros locais. Utilize os conectores oficiais abaixo ou pesquise pelo CNPJ.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {consolidatedSocio.empresasVinculadas.map((emp, idx) => (
+                        <div
+                          key={idx}
+                          className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/50 dark:bg-slate-800/40 space-y-2.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                                {emp.razaoSocial}
+                              </div>
+                              {emp.nomeFantasia && (
+                                <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                  {emp.nomeFantasia}
+                                </div>
+                              )}
+                            </div>
+                            <span
+                              className={`shrink-0 px-2 py-0.5 rounded text-[11px] font-bold ${
+                                emp.situacaoFazenda === 'Ativa'
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : emp.situacaoFazenda === 'Em Análise'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                              }`}
+                            >
+                              {emp.situacaoFazenda}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => copyText(emp.cnpj, `CNPJ copiado: ${emp.cnpj}`)}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 osint-mono font-semibold text-blue-600 dark:text-blue-400 hover:border-blue-400 cursor-pointer"
+                            >
+                              {emp.cnpj}
+                              <Copy className="w-3 h-3" />
+                            </button>
+                            <span className="font-medium text-slate-700 dark:text-slate-300">{emp.cargo}</span>
+                            <span className="text-slate-400">·</span>
+                            <span className="font-semibold text-slate-600 dark:text-slate-300">{emp.uf}</span>
+                          </div>
+
+                          <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                            <strong>CNAE:</strong> {emp.cnae}
+                          </div>
+
+                          {(emp.telefones?.length > 0 || emp.emails?.length > 0) && (
+                            <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+                              {emp.telefones?.map((t, i) => (
+                                <span key={i} className="inline-flex items-center gap-1 osint-mono">
+                                  <Phone className="w-3 h-3 text-slate-400" />
+                                  {t}
+                                </span>
+                              ))}
+                              {emp.emails?.map((em, i) => (
+                                <span key={i} className="inline-flex items-center gap-1">
+                                  <Mail className="w-3 h-3 text-slate-400" />
+                                  {em}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {cleanDigits(emp.cnpj).length === 14 && (
+                            <div className="pt-1">
+                              <button
+                                type="button"
+                                onClick={() => handleDeepDiveCnpj(emp.cnpj)}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition cursor-pointer"
+                              >
+                                <FileSearch className="w-3.5 h-3.5" />
+                                Aprofundar neste CNPJ
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Telefones & E-mails Vinculados */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                      Telefones Vinculados
+                    </div>
+                    {consolidatedSocio.telefonesConsolidados.length === 0 ? (
+                      <p className="text-xs text-slate-400 italic">Nenhum telefone vinculado.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {consolidatedSocio.telefonesConsolidados.map((tel, i) => (
+                          <div
+                            key={i}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs osint-mono font-semibold"
+                          >
+                            <span>{tel}</span>
+                            <button
+                              type="button"
+                              onClick={() => copyText(tel, `Telefone copiado: ${tel}`)}
+                              title="Copiar telefone"
+                              className="text-slate-400 hover:text-blue-600 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                            </button>
+                            {toWhatsappHref(tel) && (
+                              <a
+                                href={toWhatsappHref(tel)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Abrir no WhatsApp"
+                                className="text-emerald-600 hover:text-emerald-500"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                              </a>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-blue-600" />
+                      E-mails Vinculados
+                    </div>
+                    {consolidatedSocio.emailsConsolidados.length === 0 ? (
+                      <p className="text-xs text-slate-400 italic">Nenhum e-mail vinculado.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {consolidatedSocio.emailsConsolidados.map((em, i) => (
+                          <button
+                            key={i}
+                            type="button"
+                            onClick={() => copyText(em, `E-mail copiado: ${em}`)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:border-blue-400 cursor-pointer"
+                          >
+                            <span>{em}</span>
+                            <Copy className="w-3 h-3 text-slate-400" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Alertas & Conexões */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <ShieldAlert className="w-3.5 h-3.5 text-amber-500" />
+                      Alertas de Conformidade
+                    </div>
+                    <ul className="space-y-1.5 text-xs text-amber-900 dark:text-amber-200">
+                      {consolidatedSocio.alertasConformidade.map((alerta, i) => (
+                        <li
+                          key={i}
+                          className="p-2.5 rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50 font-medium"
+                        >
+                          {alerta}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-blue-600" />
+                      Conexões Societárias
+                    </div>
+                    <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
+                      {consolidatedSocio.conexoesSocietarias.length === 0 ? (
+                        <li className="text-slate-400 italic">Sem conexões adicionais mapeadas.</li>
+                      ) : (
+                        consolidatedSocio.conexoesSocietarias.map((cx, i) => (
+                          <li key={i} className="py-1 border-b border-slate-100 dark:border-slate-800 last:border-0">
+                            {cx}
+                          </li>
+                        ))
+                      )}
+                    </ul>
+                  </div>
+                </div>
+
+                {/* Conectores Oficiais */}
+                <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2.5 flex items-center gap-1.5">
+                    <Scale className="w-3.5 h-3.5 text-blue-600" />
+                    Conectores Oficiais
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <a
+                      href={`https://portaldatransparencia.gov.br/busca?termo=${encodeURIComponent(auditTerm)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
+                    >
+                      Portal da Transparência (CGU)
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <a
+                      href={`https://casadosdados.com.br/solucao/cnpj?q=${encodeURIComponent(auditTerm)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
+                    >
+                      Casa dos Dados (Sócios)
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <a
+                      href={`https://cnpj.biz/procura/${encodeURIComponent(auditCnpj || auditTerm)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
+                    >
+                      CNPJ.biz (QSA)
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <a
+                      href={`https://www.jusbrasil.com.br/busca?q=${encodeURIComponent(`"${auditTerm}"`)}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
+                    >
+                      Jusbrasil (Processos)
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                    <a
+                      href={`https://www.google.com/search?q=${encodeURIComponent(
+                        `"${auditTerm}" (sócio OR administrador OR CNPJ OR "Receita Federal")`
+                      )}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition"
+                    >
+                      Google OSINT Societário
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* D.2. Painel Consolidado da Empresa */}
+            {consolidatedCompany && (
+              <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-5">
+                <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pb-4 border-b border-slate-100 dark:border-slate-800">
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span
+                        className={`px-2 py-0.5 rounded-md font-bold border ${
+                          consolidatedCompany.situacao.toUpperCase().includes('ATIVA')
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                            : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800'
+                        }`}
+                      >
+                        {consolidatedCompany.situacao}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400 font-medium">
+                        Porte: {consolidatedCompany.porte}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        Fonte: {consolidatedCompany.sourceName}
+                      </span>
+                      {consolidatedCompany.inLocalBase && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                            Cadastrado na base local
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <h2 className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+                      {consolidatedCompany.razaoSocial}
+                    </h2>
+                    {consolidatedCompany.nomeFantasia && (
+                      <p className="text-xs font-semibold text-blue-600 dark:text-blue-400 uppercase">
+                        Fantasia: {consolidatedCompany.nomeFantasia}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => copyText(consolidatedCompany.razaoSocial, 'Razão Social copiada.')}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:border-blue-400 transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      Copiar Razão
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyText(consolidatedCompany.cnpj, `CNPJ copiado: ${consolidatedCompany.cnpj}`)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white transition whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      Copiar CNPJ
+                    </button>
+                  </div>
+                </div>
+
+                {/* Key Details Grid (Hairline Separated) */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-5 text-xs">
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      CNAE Principal
+                    </div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-100 leading-relaxed">
+                      {consolidatedCompany.cnaeCodigo ? `${consolidatedCompany.cnaeCodigo} — ` : ''}
+                      {consolidatedCompany.cnaeDescricao}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      Capital Social &amp; Fundação
+                    </div>
+                    <div className="font-bold text-slate-900 dark:text-white osint-mono text-sm">
+                      {formatBrl(consolidatedCompany.capitalSocial)}
+                    </div>
+                    <div className="text-slate-500 dark:text-slate-400 osint-mono">
+                      Abertura: {consolidatedCompany.dataAbertura}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      CNPJ &amp; Contatos
+                    </div>
+                    <div className="osint-mono font-bold text-blue-600 dark:text-blue-400 text-sm">
+                      {consolidatedCompany.cnpj}
+                    </div>
+                    <div className="text-slate-600 dark:text-slate-300 truncate">
+                      {[consolidatedCompany.telefone, consolidatedCompany.email].filter(Boolean).join(' · ') ||
+                        'Sem contato público informado'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Fiscal Address + Google Maps */}
+                <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 text-xs">
+                    <MapPin className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-bold uppercase text-[10px] text-slate-400 block">Endereço Fiscal</span>
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        {consolidatedCompany.enderecoCompleto}
+                      </span>
+                    </div>
+                  </div>
+                  <a
+                    href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                      consolidatedCompany.enderecoCompleto
+                    )}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-900 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-slate-800 transition whitespace-nowrap shrink-0"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    Abrir no Google Maps
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+
+                {/* QSA Complete Grid */}
+                <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3 flex items-center gap-1.5">
+                    <Users className="w-4 h-4 text-blue-600" />
+                    QSA — Quadro de Sócios e Administradores ({consolidatedCompany.qsa.length})
+                  </h3>
+                  {consolidatedCompany.qsa.length === 0 ? (
+                    <div className="text-xs text-slate-400 italic">
+                      Quadro societário não retornado para este CNPJ (ex.: Empresário Individual ou MEI).
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                      {consolidatedCompany.qsa.map((member, idx) => (
+                        <div
+                          key={idx}
+                          className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 flex flex-col justify-between gap-2"
+                        >
+                          <div>
+                            <div className="text-xs font-bold text-slate-900 dark:text-white">{member.nome}</div>
+                            <div className="text-[11px] font-medium text-blue-600 dark:text-blue-400 mt-0.5">
+                              {member.qualificacao}
+                            </div>
+                            {(member.dataEntrada || member.faixaEtaria) && (
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 osint-mono">
+                                {[
+                                  member.dataEntrada ? `Entrada: ${member.dataEntrada}` : '',
+                                  member.faixaEtaria ? `Faixa: ${member.faixaEtaria}` : ''
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleInvestigatePartner(member.nome)}
+                            className="self-start text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Search className="w-3 h-3" />
+                            Investigar Sócio
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Local Clients Matches */}
+                {consolidatedCompany.localRecords.length > 0 && (
+                  <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 mb-2.5 flex items-center gap-1.5">
+                      <Database className="w-4 h-4" />
+                      Registros na Base Interna de Clientes ({consolidatedCompany.localRecords.length})
+                    </h3>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {consolidatedCompany.localRecords.map((rec, i) => (
+                        <div
+                          key={i}
+                          className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 text-xs space-y-1"
+                        >
+                          <div className="font-bold text-slate-900 dark:text-white">
+                            {extractField(rec, ['Razão Social', 'Razao Social', 'Cliente', 'Nome']) || 'Cliente Local'}
+                          </div>
+                          <div className="text-slate-600 dark:text-slate-300 osint-mono">
+                            {[
+                              extractField(rec, ['Código', 'Codigo', 'Cod']),
+                              extractField(rec, ['CNPJ', 'CPF/CNPJ']),
+                              extractField(rec, ['Bairro']),
+                              extractField(rec, ['Vendedor'])
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* D.3. Resultados Individuais por Módulo */}
+            {activeResultTab.results.length > 0 && (
+              <section className="space-y-3">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Detalhamento por Fonte ({activeResultTab.results.length})
+                </h2>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {activeResultTab.results.map(mod => {
+                    const isJsonOpen = Boolean(expandedJsonIds[`${activeResultTab.id}:${mod.id}`]);
+                    return (
+                      <div
+                        key={mod.id}
+                        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3"
+                      >
+                        <div className="space-y-3">
+                          {/* Card Header */}
+                          <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] osint-mono">
+                                <span className="font-bold text-slate-500 dark:text-slate-400">
+                                  {mod.category}
+                                </span>
+                                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                                <span className={`font-semibold ${tagStyle(mod.tag)}`}>{mod.tag}</span>
+                                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                                <span className="text-slate-400">{mod.durationMs}ms</span>
+                              </div>
+                              <h3 className="text-sm font-bold text-slate-900 dark:text-white mt-1">
+                                {mod.name}
+                              </h3>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => toggleJson(activeResultTab.id, mod.id)}
+                              className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-blue-400 cursor-pointer"
+                            >
+                              <Code2 className="w-3.5 h-3.5" />
+                              {isJsonOpen ? 'Ocultar JSON' : 'Ver JSON'}
+                            </button>
+                          </div>
+
+                          {/* Error state */}
+                          {mod.status === 'error' && (
+                            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/60 text-xs text-rose-800 dark:text-rose-200 font-medium">
+                              {mod.error || 'Falha ao consultar provedor.'}
+                            </div>
+                          )}
+
+                          {/* Socio QSA */}
+                          {mod.status === 'success' && mod.id === 'socio_qsa' && mod.data && (
+                            <div className="space-y-2 text-xs">
+                              <div className="flex flex-wrap gap-2">
+                                <span className="font-bold text-slate-900 dark:text-white">
+                                  {mod.data.nomeConsultado}
+                                </span>
+                                <span className="text-blue-600 dark:text-blue-400 font-semibold">
+                                  {mod.data.qualificacaoPrincipal}
+                                </span>
+                              </div>
+                              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                                {mod.data.resumoExecutivo}
+                              </p>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 osint-mono">
+                                Vínculos mapeados: {Array.isArray(mod.data.empresasVinculadas) ? mod.data.empresasVinculadas.length : 0}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* ViaCEP */}
+                          {mod.status === 'success' && mod.id === 'viacep' && mod.data && (
+                            <div className="grid grid-cols-2 gap-3 text-xs">
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Logradouro</span>
+                                <span className="font-semibold">{mod.data.logradouro || '—'}</span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Bairro</span>
+                                <span className="font-semibold">{mod.data.bairro || '—'}</span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Cidade / UF</span>
+                                <span className="font-semibold">{mod.data.localidade}/{mod.data.uf}</span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">DDD / IBGE</span>
+                                <span className="osint-mono font-semibold">DDD {mod.data.ddd || '—'} · {mod.data.ibge || '—'}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* BrasilAPI CEP */}
+                          {mod.status === 'success' && mod.id === 'brasilapi_cep' && mod.data && (
+                            <div className="grid grid-cols-2 gap-3 text-xs">
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Rua</span>
+                                <span className="font-semibold">{mod.data.street || '—'}</span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Bairro</span>
+                                <span className="font-semibold">{mod.data.neighborhood || '—'}</span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Cidade / UF</span>
+                                <span className="font-semibold">{mod.data.city}/{mod.data.state}</span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Provedor</span>
+                                <span className="font-semibold uppercase">{mod.data.service || 'brasilapi'}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* MailCheck */}
+                          {mod.status === 'success' && mod.id === 'mailcheck' && mod.data && (
+                            <div className="grid grid-cols-2 gap-3 text-xs">
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Domínio</span>
+                                <span className="osint-mono font-semibold">{mod.data.domain || '—'}</span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Registro MX</span>
+                                <span className={`font-bold ${mod.data.mx ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                  {mod.data.mx ? 'MX Ativo' : 'Sem MX'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Descartável</span>
+                                <span className="font-semibold">{mod.data.disposable ? 'Sim (Temporário)' : 'Não'}</span>
+                              </div>
+                              <div>
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">Sugestão</span>
+                                <span className="font-semibold">{mod.data.did_you_mean || 'Nenhuma'}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* Phone Validator */}
+                          {mod.id === 'phone_validator' && mod.data && (
+                            <div className="space-y-3 text-xs">
+                              <div className="grid grid-cols-2 gap-3">
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Status</span>
+                                  <span className={`font-bold ${mod.data.valid ? 'text-emerald-600' : 'text-rose-600'}`}>
+                                    {mod.data.valid ? 'Válido' : mod.data.possible ? 'Possível' : 'Inválido'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Tipo de Linha</span>
+                                  <span className="font-semibold">{mod.data.type}</span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Nacional</span>
+                                  <span className="osint-mono font-semibold">{mod.data.national || '—'}</span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">E.164</span>
+                                  <span className="osint-mono font-semibold">{mod.data.e164 || '—'}</span>
+                                </div>
+                              </div>
+                              {mod.data.whatsappUrl && (
+                                <a
+                                  href={mod.data.whatsappUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  Iniciar Conversa no WhatsApp
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                          )}
+
+                          {/* CNPJ Modules */}
+                          {mod.status === 'success' &&
+                            ['brasilapi_cnpj', 'minhareceita_cnpj', 'receitaws_cnpj'].includes(mod.id) &&
+                            mod.data && (
+                              <div className="grid grid-cols-2 gap-3 text-xs">
+                                <div className="col-span-2">
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Razão Social</span>
+                                  <span className="font-semibold">{mod.data.razao_social || mod.data.nome || '—'}</span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Situação</span>
+                                  <span className="font-semibold">
+                                    {mod.data.descricao_situacao_cadastral || mod.data.situacao || '—'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Município / UF</span>
+                                  <span className="font-semibold">
+                                    {mod.data.municipio || '—'}/{mod.data.uf || '—'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">QSA</span>
+                                  <span className="font-semibold osint-mono">
+                                    {Array.isArray(mod.data.qsa) ? `${mod.data.qsa.length} registro(s)` : '0'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Abertura</span>
+                                  <span className="font-semibold osint-mono">
+                                    {mod.data.data_inicio_atividade || mod.data.abertura || '—'}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+
+                          {/* Local Base */}
+                          {mod.status === 'success' && mod.id === 'local_clientes' && mod.data && (
+                            <div className="text-xs space-y-2">
+                              <div className="text-slate-600 dark:text-slate-300">
+                                Varredura em <strong className="osint-mono">{mod.data.totalBase}</strong> registros locais:{' '}
+                                <strong className="osint-mono">{mod.data.matchesCount}</strong> correspondência(s).
+                              </div>
+                              {Array.isArray(mod.data.matches) && mod.data.matches.length > 0 && (
+                                <div className="space-y-1">
+                                  {mod.data.matches.slice(0, 4).map((m: DataRow, idx: number) => (
+                                    <div
+                                      key={idx}
+                                      className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-medium truncate"
+                                    >
+                                      {extractField(m, ['Razão Social', 'Razao Social', 'Cliente', 'Nome']) || 'Registro'}{' '}
+                                      · <span className="osint-mono">{extractField(m, ['CNPJ', 'CPF/CNPJ']) || 'Sem CNPJ'}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Raw JSON Viewer */}
+                        {isJsonOpen && (
+                          <pre className="mt-2 p-3 rounded-xl bg-slate-950 text-slate-100 text-[11px] osint-mono overflow-x-auto max-h-72 border border-slate-800">
+                            {JSON.stringify(mod.data ?? { error: mod.error }, null, 2)}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </div>
         )}
       </div>
 
-      {/* ==================== E. DOSSIÊ IMPRIMÍVEL (#osint-print-container) ==================== */}
-      <div id="osint-print-container" className="hidden print:block bg-white text-black p-4 space-y-5">
-        {/* Formal Protocol Header */}
-        <div className="border-b-2 border-black pb-3 flex justify-between items-end">
-          <div>
-            <div className="text-xs font-bold tracking-widest uppercase">
-              Superfácil Atacado · Inteligência Cadastral &amp; OSINT
-            </div>
-            <h1 className="text-xl font-black uppercase mt-0.5">
-              Dossiê Consolidado de Auditoria Cadastral
-            </h1>
-          </div>
-          <div className="text-right text-[11px]">
+      {/* ==================== DOSSIÊ IMPRIMÍVEL (#osint-print-container) ==================== */}
+      {activeResultTab && (
+        <div id="osint-print-container" className="hidden print:block bg-white text-black p-4 space-y-5">
+          <div className="border-b-2 border-black pb-3 flex justify-between items-end">
             <div>
-              <strong>PROTOCOLO:</strong> {protocolId || 'SF-OSINT-DRAFT'}
+              <div className="text-xs font-bold tracking-widest uppercase">
+                Superfácil Atacado · Inteligência Cadastral &amp; OSINT
+              </div>
+              <h1 className="text-xl font-black uppercase mt-0.5">
+                Dossiê Consolidado de Auditoria Cadastral
+              </h1>
             </div>
-            <div>
-              <strong>EMISSÃO:</strong> {protocolTimestamp || new Date().toLocaleString('pt-BR')}
+            <div className="text-right text-[11px]">
+              <div>
+                <strong>PROTOCOLO:</strong> {activeResultTab.protocolId || 'SF-OSINT-DRAFT'}
+              </div>
+              <div>
+                <strong>EMISSÃO:</strong> {activeResultTab.protocolTimestamp || new Date().toLocaleString('pt-BR')}
+              </div>
             </div>
           </div>
-        </div>
 
-        {/* Query Filters Summary */}
-        <div className="border border-black p-3 osint-print-avoid-break">
-          <div className="text-[11px] font-black uppercase border-b border-black pb-1 mb-2">
-            Parâmetros da Consulta
+          <div className="border border-black p-3 osint-print-avoid-break">
+            <div className="text-[11px] font-black uppercase border-b border-black pb-1 mb-2">
+              Parâmetros da Consulta
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div>
+                <strong>Sócio / Presidente:</strong> {activeResultTab.fields.nome || 'Não informado'}
+              </div>
+              <div>
+                <strong>CNPJ:</strong> {activeResultTab.fields.cnpj || 'Não informado'}
+              </div>
+              <div>
+                <strong>CEP:</strong> {activeResultTab.fields.cep || 'Não informado'}
+              </div>
+              <div>
+                <strong>E-mail:</strong> {activeResultTab.fields.email || 'Não informado'}
+              </div>
+              <div>
+                <strong>Telefone:</strong> {activeResultTab.fields.telefone || 'Não informado'}
+              </div>
+              <div>
+                <strong>Vetor:</strong> {activeResultTab.fields.activeTab}
+              </div>
+            </div>
           </div>
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            <div>
-              <strong>Sócio / Presidente:</strong> {lastScannedFields?.nome || nome || 'Não informado'}
-            </div>
-            <div>
-              <strong>CNPJ:</strong> {lastScannedFields?.cnpj || cnpj || 'Não informado'}
-            </div>
-            <div>
-              <strong>CEP:</strong> {lastScannedFields?.cep || cep || 'Não informado'}
-            </div>
-            <div>
-              <strong>E-mail:</strong> {lastScannedFields?.email || email || 'Não informado'}
-            </div>
-            <div>
-              <strong>Telefone:</strong> {lastScannedFields?.telefone || telefone || 'Não informado'}
-            </div>
-            <div>
-              <strong>Vetor:</strong> {lastScannedFields?.activeTab || activeTab}
-            </div>
-          </div>
-        </div>
 
-        {/* Consolidated Socio Section */}
-        {consolidatedSocio && (
-          <div className="space-y-3 osint-print-avoid-break">
-            <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
-              1. Consolidação Societária (Sócio / QSA)
-            </div>
-            <div className="border border-black p-3 text-xs space-y-1.5">
-              <div>
-                <strong>Titular Consultado:</strong> {consolidatedSocio.nomeConsultado} ·{' '}
-                <strong>Status:</strong> {consolidatedSocio.status.toUpperCase()}
+          {consolidatedSocio && (
+            <div className="space-y-3 osint-print-avoid-break">
+              <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
+                1. Consolidação Societária (Sócio / QSA)
               </div>
-              <div>
-                <strong>Qualificação Principal:</strong> {consolidatedSocio.qualificacaoPrincipal} ·{' '}
-                <strong>Base Local:</strong> {consolidatedSocio.localMatchesCount} registro(s)
+              <div className="border border-black p-3 text-xs space-y-1.5">
+                <div>
+                  <strong>Titular Consultado:</strong> {consolidatedSocio.nomeConsultado} ·{' '}
+                  <strong>Status:</strong> {consolidatedSocio.status.toUpperCase()}
+                </div>
+                <div>
+                  <strong>Qualificação Principal:</strong> {consolidatedSocio.qualificacaoPrincipal} ·{' '}
+                  <strong>Base Local:</strong> {consolidatedSocio.localMatchesCount} registro(s)
+                </div>
+                <div>
+                  <strong>Resumo Executivo:</strong> {consolidatedSocio.resumoExecutivo}
+                </div>
+                <div>
+                  <strong>Telefones:</strong>{' '}
+                  {consolidatedSocio.telefonesConsolidados.join(', ') || 'Nenhum'} |{' '}
+                  <strong>E-mails:</strong> {consolidatedSocio.emailsConsolidados.join(', ') || 'Nenhum'}
+                </div>
               </div>
-              <div>
-                <strong>Resumo Executivo:</strong> {consolidatedSocio.resumoExecutivo}
-              </div>
-              <div>
-                <strong>Telefones:</strong>{' '}
-                {consolidatedSocio.telefonesConsolidados.join(', ') || 'Nenhum'} |{' '}
-                <strong>E-mails:</strong> {consolidatedSocio.emailsConsolidados.join(', ') || 'Nenhum'}
-              </div>
-            </div>
 
-            {consolidatedSocio.empresasVinculadas.length > 0 && (
+              {consolidatedSocio.empresasVinculadas.length > 0 && (
+                <table className="w-full border-collapse text-[11px]">
+                  <thead>
+                    <tr className="bg-gray-200">
+                      <th className="border border-black p-1.5 text-left">CNPJ</th>
+                      <th className="border border-black p-1.5 text-left">Razão Social</th>
+                      <th className="border border-black p-1.5 text-left">Cargo</th>
+                      <th className="border border-black p-1.5 text-left">Situação</th>
+                      <th className="border border-black p-1.5 text-left">UF</th>
+                      <th className="border border-black p-1.5 text-left">CNAE</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {consolidatedSocio.empresasVinculadas.map((emp, idx) => (
+                      <tr key={idx}>
+                        <td className="border border-black p-1.5 font-mono">{emp.cnpj}</td>
+                        <td className="border border-black p-1.5 font-bold">{emp.razaoSocial}</td>
+                        <td className="border border-black p-1.5">{emp.cargo}</td>
+                        <td className="border border-black p-1.5">{emp.situacaoFazenda}</td>
+                        <td className="border border-black p-1.5">{emp.uf}</td>
+                        <td className="border border-black p-1.5">{emp.cnae}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+
+          {consolidatedCompany && (
+            <div className="space-y-3 osint-print-avoid-break">
+              <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
+                2. Consolidação da Empresa &amp; QSA
+              </div>
+              <div className="border border-black p-3 text-xs space-y-1.5">
+                <div>
+                  <strong>Razão Social:</strong> {consolidatedCompany.razaoSocial}
+                  {consolidatedCompany.nomeFantasia ? ` (${consolidatedCompany.nomeFantasia})` : ''}
+                </div>
+                <div>
+                  <strong>CNPJ:</strong> {consolidatedCompany.cnpj} · <strong>Situação:</strong>{' '}
+                  {consolidatedCompany.situacao} · <strong>Porte:</strong> {consolidatedCompany.porte}
+                </div>
+                <div>
+                  <strong>CNAE Principal:</strong> {consolidatedCompany.cnaeCodigo}{' '}
+                  {consolidatedCompany.cnaeDescricao}
+                </div>
+                <div>
+                  <strong>Capital Social:</strong> {formatBrl(consolidatedCompany.capitalSocial)} ·{' '}
+                  <strong>Abertura:</strong> {consolidatedCompany.dataAbertura}
+                </div>
+                <div>
+                  <strong>Endereço Fiscal:</strong> {consolidatedCompany.enderecoCompleto}
+                </div>
+                <div>
+                  <strong>Base Interna:</strong>{' '}
+                  {consolidatedCompany.inLocalBase ? 'Cadastrado na base local' : 'Sem registro na base local'}
+                </div>
+              </div>
+
+              {consolidatedCompany.qsa.length > 0 && (
+                <table className="w-full border-collapse text-[11px]">
+                  <thead>
+                    <tr className="bg-gray-200">
+                      <th className="border border-black p-1.5 text-left">Sócio / Administrador</th>
+                      <th className="border border-black p-1.5 text-left">Qualificação</th>
+                      <th className="border border-black p-1.5 text-left">Entrada</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {consolidatedCompany.qsa.map((q, idx) => (
+                      <tr key={idx}>
+                        <td className="border border-black p-1.5 font-bold">{q.nome}</td>
+                        <td className="border border-black p-1.5">{q.qualificacao}</td>
+                        <td className="border border-black p-1.5">{q.dataEntrada || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+
+          {activeResultTab.results.length > 0 && (
+            <div className="space-y-2 osint-print-avoid-break">
+              <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
+                3. Detalhamento por Provedor Consultado
+              </div>
               <table className="w-full border-collapse text-[11px]">
                 <thead>
                   <tr className="bg-gray-200">
-                    <th className="border border-black p-1.5 text-left">CNPJ</th>
-                    <th className="border border-black p-1.5 text-left">Razão Social</th>
-                    <th className="border border-black p-1.5 text-left">Cargo</th>
-                    <th className="border border-black p-1.5 text-left">Situação</th>
-                    <th className="border border-black p-1.5 text-left">UF</th>
-                    <th className="border border-black p-1.5 text-left">CNAE</th>
+                    <th className="border border-black p-1.5 text-left">Módulo / Provedor</th>
+                    <th className="border border-black p-1.5 text-left">Vetor</th>
+                    <th className="border border-black p-1.5 text-left">Origem</th>
+                    <th className="border border-black p-1.5 text-left">Status / Resumo</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {consolidatedSocio.empresasVinculadas.map((emp, idx) => (
-                    <tr key={idx}>
-                      <td className="border border-black p-1.5 font-mono">{emp.cnpj}</td>
-                      <td className="border border-black p-1.5 font-bold">{emp.razaoSocial}</td>
-                      <td className="border border-black p-1.5">{emp.cargo}</td>
-                      <td className="border border-black p-1.5">{emp.situacaoFazenda}</td>
-                      <td className="border border-black p-1.5">{emp.uf}</td>
-                      <td className="border border-black p-1.5">{emp.cnae}</td>
+                  {activeResultTab.results.map(r => (
+                    <tr key={r.id}>
+                      <td className="border border-black p-1.5 font-bold">{r.name}</td>
+                      <td className="border border-black p-1.5">{r.category}</td>
+                      <td className="border border-black p-1.5">{r.tag}</td>
+                      <td className="border border-black p-1.5">
+                        {r.status === 'success'
+                          ? r.id === 'local_clientes'
+                            ? `${r.data?.matchesCount || 0} registro(s) na base local`
+                            : r.id === 'phone_validator'
+                            ? `${r.data?.national || ''} (${r.data?.type || ''})`
+                            : r.id === 'mailcheck'
+                            ? `Domínio ${r.data?.domain || ''} | MX: ${r.data?.mx ? 'Sim' : 'Não'}`
+                            : r.id === 'viacep'
+                            ? `${r.data?.logradouro || ''}, ${r.data?.localidade || ''}/${r.data?.uf || ''}`
+                            : r.id === 'brasilapi_cep'
+                            ? `${r.data?.street || ''}, ${r.data?.city || ''}/${r.data?.state || ''}`
+                            : 'Consulta concluída com êxito'
+                          : `Falha: ${r.error}`}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-            )}
-          </div>
-        )}
-
-        {/* Consolidated Company + QSA Section */}
-        {consolidatedCompany && (
-          <div className="space-y-3 osint-print-avoid-break">
-            <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
-              2. Consolidação da Empresa &amp; QSA
             </div>
-            <div className="border border-black p-3 text-xs space-y-1.5">
-              <div>
-                <strong>Razão Social:</strong> {consolidatedCompany.razaoSocial}
-                {consolidatedCompany.nomeFantasia ? ` (${consolidatedCompany.nomeFantasia})` : ''}
-              </div>
-              <div>
-                <strong>CNPJ:</strong> {consolidatedCompany.cnpj} · <strong>Situação:</strong>{' '}
-                {consolidatedCompany.situacao} · <strong>Porte:</strong> {consolidatedCompany.porte}
-              </div>
-              <div>
-                <strong>CNAE Principal:</strong> {consolidatedCompany.cnaeCodigo}{' '}
-                {consolidatedCompany.cnaeDescricao}
-              </div>
-              <div>
-                <strong>Capital Social:</strong> {formatBrl(consolidatedCompany.capitalSocial)} ·{' '}
-                <strong>Abertura:</strong> {consolidatedCompany.dataAbertura}
-              </div>
-              <div>
-                <strong>Endereço Fiscal:</strong> {consolidatedCompany.enderecoCompleto}
-              </div>
-              <div>
-                <strong>Base Interna:</strong>{' '}
-                {consolidatedCompany.inLocalBase ? 'Cadastrado na base local' : 'Sem registro na base local'}
-              </div>
-            </div>
+          )}
 
-            {consolidatedCompany.qsa.length > 0 && (
-              <table className="w-full border-collapse text-[11px]">
-                <thead>
-                  <tr className="bg-gray-200">
-                    <th className="border border-black p-1.5 text-left">Sócio / Administrador</th>
-                    <th className="border border-black p-1.5 text-left">Qualificação</th>
-                    <th className="border border-black p-1.5 text-left">Entrada</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {consolidatedCompany.qsa.map((q, idx) => (
-                    <tr key={idx}>
-                      <td className="border border-black p-1.5 font-bold">{q.nome}</td>
-                      <td className="border border-black p-1.5">{q.qualificacao}</td>
-                      <td className="border border-black p-1.5">{q.dataEntrada || '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+          <div className="border-t border-black pt-2 flex justify-between text-[10px]">
+            <span>DOCUMENTO CONFIDENCIAL — USO INTERNO DE AUDITORIA CADASTRAL</span>
+            <span>FONTES PÚBLICAS HOMOLOGADAS · LGPD</span>
           </div>
-        )}
-
-        {/* Provider Results Summary */}
-        {results.length > 0 && (
-          <div className="space-y-2 osint-print-avoid-break">
-            <div className="text-xs font-black uppercase border-b-2 border-black pb-1">
-              3. Detalhamento por Provedor Consultado
-            </div>
-            <table className="w-full border-collapse text-[11px]">
-              <thead>
-                <tr className="bg-gray-200">
-                  <th className="border border-black p-1.5 text-left">Módulo / Provedor</th>
-                  <th className="border border-black p-1.5 text-left">Vetor</th>
-                  <th className="border border-black p-1.5 text-left">Origem</th>
-                  <th className="border border-black p-1.5 text-left">Status / Resumo</th>
-                </tr>
-              </thead>
-              <tbody>
-                {results.map(r => (
-                  <tr key={r.id}>
-                    <td className="border border-black p-1.5 font-bold">{r.name}</td>
-                    <td className="border border-black p-1.5">{r.category}</td>
-                    <td className="border border-black p-1.5">{r.tag}</td>
-                    <td className="border border-black p-1.5">
-                      {r.status === 'success'
-                        ? r.id === 'local_clientes'
-                          ? `${r.data?.matchesCount || 0} registro(s) na base local`
-                          : r.id === 'phone_validator'
-                          ? `${r.data?.national || ''} (${r.data?.type || ''})`
-                          : r.id === 'mailcheck'
-                          ? `Domínio ${r.data?.domain || ''} | MX: ${r.data?.mx ? 'Sim' : 'Não'}`
-                          : r.id === 'viacep'
-                          ? `${r.data?.logradouro || ''}, ${r.data?.localidade || ''}/${r.data?.uf || ''}`
-                          : r.id === 'brasilapi_cep'
-                          ? `${r.data?.street || ''}, ${r.data?.city || ''}/${r.data?.state || ''}`
-                          : 'Consulta concluída com êxito'
-                        : `Falha: ${r.error}`}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        <div className="border-t border-black pt-2 flex justify-between text-[10px]">
-          <span>DOCUMENTO CONFIDENCIAL — USO INTERNO DE AUDITORIA CADASTRAL</span>
-          <span>FONTES PÚBLICAS HOMOLOGADAS · LGPD</span>
         </div>
-      </div>
+      )}
     </div>
   );
 };

@@ -1,0 +1,222 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasTokenEmail() {
+      return isSignedIn() && request.auth.token.email != null;
+    }
+
+    function isOwnerAccount() {
+      return hasTokenEmail() &&
+        request.auth.token.email.lower() == 'juniorfran777@gmail.com';
+    }
+
+    function docStatusLower(path) {
+      return exists(path) && get(path).data.get('status', '') is string && get(path).data.get('status', '') != ''
+        ? get(path).data.get('status', '').lower()
+        : (exists(path) && get(path).data.get('Status', '') is string
+          ? get(path).data.get('Status', '').lower()
+          : '');
+    }
+
+    function isAllowedStatusValue(s) {
+      return s in ['comum', 'adm', 'admin', 'administrador', 'adm02', 'adm2'];
+    }
+
+    function isAdminStatusValue(s) {
+      return s in ['adm', 'admin', 'administrador', 'adm02', 'adm2'];
+    }
+
+    function folderPathFromToken() {
+      return hasTokenEmail() && request.auth.token.name != null
+        ? /databases/$(database)/documents/users/$(request.auth.token.name + ' - ' + request.auth.token.email.lower())
+        : /databases/$(database)/documents/users/__none__;
+    }
+
+    function uidPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function emailPath() {
+      return hasTokenEmail()
+        ? /databases/$(database)/documents/users/$(request.auth.token.email.lower())
+        : /databases/$(database)/documents/users/__none__;
+    }
+
+    function isAdminUser() {
+      return isOwnerAccount() || (
+        isSignedIn() && (
+          isAdminStatusValue(docStatusLower(uidPath())) ||
+          isAdminStatusValue(docStatusLower(folderPathFromToken())) ||
+          isAdminStatusValue(docStatusLower(emailPath()))
+        )
+      );
+    }
+
+    function isAuthorizedUser() {
+      return isOwnerAccount() || (
+        isSignedIn() && (
+          isAllowedStatusValue(docStatusLower(uidPath())) ||
+          isAllowedStatusValue(docStatusLower(folderPathFromToken())) ||
+          isAllowedStatusValue(docStatusLower(emailPath()))
+        )
+      );
+    }
+
+    match /users/{userDocId} {
+      // Leitura individual (getDoc):
+      // - Sempre verifica resource != null antes de acessar resource.data
+      // - Permite ler por ID == uid, ID == email, ID == "Nome - email", ou por campos uid / email / Email
+      allow get: if isSignedIn() && (
+        isOwnerAccount() ||
+        userDocId == request.auth.uid ||
+        (hasTokenEmail() && (
+          userDocId == request.auth.token.email ||
+          userDocId == request.auth.token.email.lower() ||
+          (request.auth.token.name != null &&
+            userDocId == (request.auth.token.name + ' - ' + request.auth.token.email.lower()))
+        )) ||
+        (resource != null && (
+          resource.data.get('uid', '') == request.auth.uid ||
+          (hasTokenEmail() && resource.data.get('email', '') is string &&
+            resource.data.get('email', '').lower() == request.auth.token.email.lower()) ||
+          (hasTokenEmail() && resource.data.get('Email', '') is string &&
+            resource.data.get('Email', '').lower() == request.auth.token.email.lower())
+        )) ||
+        isAdminUser()
+      );
+
+      // Consultas (getDocs com where('uid', '==', ...) ou where('email', '==', ...)):
+      // IMPORTANTE: não usar .lower() em resource.data na regra de list para compatibilidade com queries do Firestore
+      allow list: if isSignedIn() && (
+        isOwnerAccount() ||
+        resource.data.uid == request.auth.uid ||
+        (hasTokenEmail() && (
+          resource.data.email == request.auth.token.email ||
+          resource.data.email == request.auth.token.email.lower() ||
+          resource.data.Email == request.auth.token.email ||
+          resource.data.Email == request.auth.token.email.lower()
+        )) ||
+        isAdminUser()
+      );
+
+      // Novo cadastro: usuário autenticado cria apenas o próprio perfil em users/{uid} inicialmente bloqueado (exceto owner)
+      allow create: if isSignedIn() &&
+        (userDocId == request.auth.uid || request.resource.data.uid == request.auth.uid) &&
+        request.resource.data.uid == request.auth.uid && (
+          isOwnerAccount() || (
+            request.resource.data.status == 'bloqueado' &&
+            request.resource.data.get('role', 'user') in ['user', 'osint'] &&
+            request.resource.data.get('grupo', '') in ['', 'osint'] &&
+            request.resource.data.get('tipoConta', 'comum') in ['comum', 'osint'] &&
+            request.resource.data.get('accessMode', 'full') in ['full', 'osint']
+          )
+        );
+
+      allow update, delete: if isAdminUser();
+    }
+
+    match /syncedProducts/{docId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /syncedClients/{docId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    match /spreadsheetSyncMetadata/{docId} {
+      allow read, write: if isAuthorizedUser();
+    }
+
+    function isValidSupportMessageCreate(data) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'nome',
+          'accessMode',
+          'userStatus',
+          'subject',
+          'message',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'nome',
+          'accessMode',
+          'userStatus',
+          'subject',
+          'message',
+          'status',
+          'userReadReply',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string &&
+        data.uid == request.auth.uid &&
+        data.email is string &&
+        data.email.size() > 0 &&
+        data.email.size() <= 160 &&
+        data.nome is string &&
+        data.nome.size() > 0 &&
+        data.nome.size() <= 120 &&
+        data.accessMode in ['full', 'osint'] &&
+        data.userStatus is string &&
+        data.userStatus.size() <= 40 &&
+        data.subject is string &&
+        data.subject.size() >= 2 &&
+        data.subject.size() <= 140 &&
+        data.message is string &&
+        data.message.size() >= 3 &&
+        data.message.size() <= 2000 &&
+        data.status == 'aberto' &&
+        (!('userReadReply' in data) || data.userReadReply == false) &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidSupportMessageAdminUpdate(incoming, existing) {
+      return incoming.diff(existing).affectedKeys().hasOnly([
+          'status',
+          'updatedAt',
+          'adminNote',
+          'adminReply',
+          'adminReplyBy',
+          'adminReplyAt',
+          'userReadReply'
+        ]) &&
+        incoming.uid == existing.uid &&
+        incoming.createdAt == existing.createdAt &&
+        incoming.status in ['aberto', 'em_atendimento', 'resolvido'] &&
+        incoming.updatedAt == request.time &&
+        (!('adminNote' in incoming) || (incoming.adminNote is string && incoming.adminNote.size() <= 1000)) &&
+        (!('adminReply' in incoming) || (incoming.adminReply is string && incoming.adminReply.size() <= 2000)) &&
+        (!('adminReplyBy' in incoming) || (incoming.adminReplyBy is string && incoming.adminReplyBy.size() <= 160)) &&
+        (!('userReadReply' in incoming) || incoming.userReadReply is bool);
+    }
+
+    function isValidSupportMessageUserReadUpdate(incoming, existing) {
+      return incoming.diff(existing).affectedKeys().hasOnly(['userReadReply', 'updatedAt']) &&
+        incoming.uid == existing.uid &&
+        incoming.createdAt == existing.createdAt &&
+        incoming.userReadReply == true &&
+        incoming.updatedAt == request.time;
+    }
+
+    match /support_messages/{messageId} {
+      allow get: if isAdminUser() || (isSignedIn() && resource != null && resource.data.uid == request.auth.uid);
+      allow list: if isAdminUser() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isSignedIn() && isValidSupportMessageCreate(request.resource.data);
+      allow update: if (isAdminUser() && isValidSupportMessageAdminUpdate(request.resource.data, resource.data)) ||
+        (isSignedIn() && resource != null && resource.data.uid == request.auth.uid &&
+          isValidSupportMessageUserReadUpdate(request.resource.data, resource.data));
+      allow delete: if isAdminUser();
+    }
+  }
+}
+

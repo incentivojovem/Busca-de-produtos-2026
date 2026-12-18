@@ -39,12 +39,16 @@ export interface ClientExtraFields {
   fantasia?: string;
 }
 
+export type UserAccessMode = 'full' | 'osint';
+
 export interface UserProfile {
   uid: string;
   email: string;
   nome?: string;
   empresa?: string;
   status?: string;
+  role?: string;
+  accessMode?: UserAccessMode;
   grupo?: string;
 }
 
@@ -96,4 +100,27 @@ export interface OrderControlRow {
   retirarLoja: boolean;
   observacoes: string;
 }
+
+export type SupportTicketStatus = 'aberto' | 'em_atendimento' | 'resolvido';
+
+export interface SupportMessageRecord {
+  id: string;
+  uid: string;
+  email: string;
+  nome: string;
+  accessMode: UserAccessMode;
+  userStatus: string;
+  subject: string;
+  message: string;
+  status: SupportTicketStatus;
+  adminNote?: string;
+  adminReply?: string;
+  adminReplyBy?: string;
+  adminReplyAtMs?: number;
+  adminReplyAtFormatted?: string;
+  userReadReply?: boolean;
+  createdAtMs: number;
+  createdAtFormatted: string;
+}
+
 

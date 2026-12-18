@@ -47,9 +47,104 @@ export const norm = (v: any): string =>
 
 export const compact = (v: any): string => norm(v).replace(/[^a-z0-9]/g, '');
 
-export function allowedStatus(s: string): boolean {
-  s = normalize(s).replace(/\s/g, '');
-  return ['adm', 'admin', 'administrador', 'adm02', 'adm2', 'ativo', 'aprovado', 'liberado', 'comum', 'user', 'usuario'].includes(s);
+export function allowedStatus(s: unknown): boolean {
+  const raw = Array.isArray(s) ? s.map(v => String(v ?? '')).join(' ') : String(s ?? '');
+  const cleaned = normalize(raw).replace(/[^a-z0-9]/g, '');
+  return ['comum', 'adm', 'admin', 'administrador', 'adm02', 'adm2'].includes(cleaned);
+}
+
+export function isAdminStatus(s: unknown): boolean {
+  const raw = Array.isArray(s) ? s.map(v => String(v ?? '')).join(' ') : String(s ?? '');
+  const cleaned = normalize(raw).replace(/[^a-z0-9]/g, '');
+  return ['adm', 'admin', 'administrador', 'adm02', 'adm2'].includes(cleaned);
+}
+
+export function extractUserStatus(docData?: Record<string, any> | null): string {
+  if (!docData || typeof docData !== 'object') return '';
+
+  const sources: Record<string, any>[] = [docData];
+  if (docData.data && typeof docData.data === 'object' && !Array.isArray(docData.data)) {
+    sources.push(docData.data);
+  }
+
+  const statusCandidates: string[] = [];
+  for (const src of sources) {
+    for (const [key, val] of Object.entries(src)) {
+      const nk = normalize(key).replace(/[^a-z0-9]/g, '');
+      if (nk === 'status' && val !== undefined && val !== null) {
+        const strVal = Array.isArray(val) ? val.map(v => String(v ?? '').trim()).filter(Boolean).join(', ') : String(val).trim();
+        if (strVal) statusCandidates.push(strVal);
+      }
+    }
+  }
+
+  if (statusCandidates.length > 0) {
+    const allowed = statusCandidates.find(c => allowedStatus(c));
+    return allowed || statusCandidates[0];
+  }
+
+  // Fallback for alternative field names when no "status" field is present
+  for (const src of sources) {
+    for (const [key, val] of Object.entries(src)) {
+      const nk = normalize(key).replace(/[^a-z0-9]/g, '');
+      if (['situacao', 'acesso', 'nivel', 'perfil'].includes(nk) && val !== undefined && val !== null) {
+        const strVal = String(val).trim();
+        if (strVal) return strVal;
+      }
+    }
+  }
+
+  return '';
+}
+
+export function buildUserFolderId(nome: string, email: string): string {
+  const cleanName = String(nome || '')
+    .trim()
+    .replace(/^\[OSINT\]\s*/i, '')
+    .replace(/[\/\\]+/g, '-')
+    .replace(/\s+/g, ' ');
+  const cleanEmail = String(email || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\/\\]+/g, '-');
+
+  const raw = cleanName && cleanEmail ? `${cleanName} - ${cleanEmail}` : cleanEmail || cleanName || 'usuario';
+  let safe = raw.slice(0, 140).trim();
+  if (!safe || safe === '.' || safe === '..' || /^__.*__$/.test(safe)) {
+    safe = `user-${Date.now()}`;
+  }
+  return safe;
+}
+
+export function isOsintOnlyProfile(
+  data?: Record<string, any> | null
+): boolean {
+  if (!data) return false;
+
+  const cleanStatus = normalize(extractUserStatus(data)).replace(/[^a-z0-9]/g, '');
+  if (['adm', 'admin', 'administrador', 'adm02', 'adm2'].includes(cleanStatus)) {
+    return false;
+  }
+
+  if (data.osintOnly === true) {
+    return true;
+  }
+
+  const fieldsToCheck = [
+    extractUserStatus(data),
+    data.tipoConta,
+    data.tipoUso,
+    data.role,
+    data.accessMode,
+    data.grupo
+  ];
+  for (const field of fieldsToCheck) {
+    const cleaned = normalize(field).replace(/[^a-z0-9]/g, '');
+    if (['osint', 'osintonly', 'somenteosint', 'apenasosint'].includes(cleaned)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function cleanData(doc: { id: string; data?: () => any }, cat: RecordCategory): DataRow | null {
