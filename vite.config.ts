@@ -15,9 +15,9 @@ export default defineConfig(() => {
     build: {
       rolldownOptions: {
         output: {
-          entryFileNames: 'assets/index.js',
-          chunkFileNames: 'assets/chunk-[name].js',
-          assetFileNames: 'assets/[name][extname]',
+          entryFileNames: 'assets/[name]-[hash].js',
+          chunkFileNames: 'assets/[name]-[hash].js',
+          assetFileNames: 'assets/[name]-[hash][extname]',
         },
       },
     },

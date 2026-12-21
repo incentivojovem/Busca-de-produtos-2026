@@ -26,6 +26,10 @@ export function markBackendProxyUnavailable(): void {
 export function shouldTryBackendProxy(): boolean {
   if (backendProxyUnavailable) return false;
   if (typeof window === 'undefined') return false;
+  if (import.meta.env?.VITE_STATIC_HOST === 'true') {
+    backendProxyUnavailable = true;
+    return false;
+  }
   const host = window.location.hostname.toLowerCase();
   const proto = window.location.protocol;
   // Static hosts like GitHub Pages or local file:// never run the Express /api/* backend

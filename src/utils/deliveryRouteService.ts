@@ -358,6 +358,367 @@ function writeLocalGeoCache(key: string, val: GeocodeResponse): void {
   }
 }
 
+function normGeoText(v: unknown): string {
+  return String(v ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isSpecialRangeCep(cepDigits: string): boolean {
+  if (cepDigits.length !== 8) return false;
+  const suffix = Number.parseInt(cepDigits.slice(5), 10);
+  return suffix >= 900 || suffix === 0;
+}
+
+function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function scoreClientNominatimCandidate(
+  cand: { lat: number; lng: number; displayName: string; address: Record<string, any> },
+  target: { cep: string; endereco: string; bairro: string; cidade: string; uf: string }
+): number {
+  const addr = cand.address || {};
+  const disp = normGeoText(cand.displayName);
+  const candCity = normGeoText(addr.city || addr.town || addr.village || addr.municipality || '');
+  const candStateCode = normGeoText(
+    addr['ISO3166-2-lvl4'] ? String(addr['ISO3166-2-lvl4']).replace(/^br-/i, '') : ''
+  );
+  const candSuburb = normGeoText(
+    addr.suburb || addr.neighbourhood || addr.quarter || addr.city_district || addr.district || ''
+  );
+  const candRoad = normGeoText(addr.road || addr.pedestrian || '');
+  const candPostcode = String(addr.postcode || '').replace(/\D/g, '');
+
+  const tCity = normGeoText(target.cidade);
+  const tBairro = normGeoText(target.bairro);
+  const tUf = normGeoText(target.uf);
+  const tRoad = normGeoText(
+    target.endereco
+      .replace(/\b(?:KM|LOTE|LT|QD|QUADRA|SALA|SL|APT|APTO|LOJA|LJ|N|NO|NUM|NUMERO)\b.*$/i, '')
+      .replace(/\d+/g, '')
+  );
+
+  let score = 0;
+  if (tUf && candStateCode && candStateCode !== tUf) return -100;
+  if (tUf && (candStateCode === tUf || disp.includes(tUf))) score += 10;
+
+  if (tCity) {
+    const cityMatches =
+      (candCity && (candCity === tCity || candCity.includes(tCity) || tCity.includes(candCity))) ||
+      disp.includes(tCity);
+    if (!cityMatches) return -50;
+    score += 45;
+  }
+
+  if (tBairro) {
+    const bairroWords = tBairro.split(' ').filter(w => w.length >= 3);
+    const exactBairro =
+      (candSuburb && (candSuburb === tBairro || candSuburb.includes(tBairro) || tBairro.includes(candSuburb))) ||
+      disp.includes(tBairro);
+    if (exactBairro) score += 40;
+    else if (bairroWords.length > 0 && bairroWords.every(w => candSuburb.includes(w) || disp.includes(w))) {
+      score += 28;
+    } else if (candSuburb) {
+      score -= 22;
+    }
+  }
+
+  if (tRoad && tRoad.length >= 4) {
+    const roadWords = tRoad
+      .split(' ')
+      .filter(w => w.length >= 3 && !['rua', 'avenida', 'travessa', 'estrada', 'rodovia'].includes(w));
+    if (candRoad && (candRoad.includes(tRoad) || tRoad.includes(candRoad))) score += 35;
+    else if (roadWords.length > 0 && roadWords.every(w => candRoad.includes(w) || disp.includes(w))) {
+      score += 24;
+    }
+  }
+
+  if (target.cep.length === 8 && candPostcode.length === 8) {
+    if (candPostcode === target.cep) score += 30;
+    else if (candPostcode.slice(0, 5) === target.cep.slice(0, 5)) {
+      score += isSpecialRangeCep(target.cep) ? 8 : 12;
+    } else {
+      score -= 10;
+    }
+  }
+
+  return score;
+}
+
+async function geocodeLocationDirect(params: {
+  cep: string;
+  endereco: string;
+  bairro: string;
+  cidade: string;
+  uf: string;
+  q: string;
+}): Promise<GeocodeResponse> {
+  let cep = params.cep;
+  let endereco = params.endereco;
+  let bairro = params.bairro;
+  let cidade = params.cidade;
+  let uf = params.uf;
+  const freeQuery = params.q;
+  const specialCep = isSpecialRangeCep(cep);
+
+  const agreesText = (a: string, b: string) => {
+    const na = normGeoText(a);
+    const nb = normGeoText(b);
+    return !na || !nb || na === nb || na.includes(nb) || nb.includes(na);
+  };
+
+  let brasilApiLatLng: { lat: number; lng: number } | null = null;
+  if (cep.length === 8) {
+    try {
+      const brRes = await fetch(`https://brasilapi.com.br/api/cep/v2/${cep}`);
+      if (brRes.ok) {
+        const d = await brRes.json();
+        const cCity = String(d?.city || '').trim();
+        const cBairro = String(d?.neighborhood || '').trim();
+        const okCity = agreesText(cidade, cCity);
+        const okBairro = agreesText(bairro, cBairro);
+        if (!endereco && d?.street && okCity && okBairro) endereco = String(d.street).trim();
+        if (!bairro && cBairro) bairro = cBairro;
+        if (!cidade && cCity) cidade = cCity;
+        if (!uf && d?.state) uf = String(d.state).trim().toUpperCase();
+        const lat = Number(d?.location?.coordinates?.latitude);
+        const lng = Number(d?.location?.coordinates?.longitude);
+        if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) && okCity && okBairro) {
+          brasilApiLatLng = { lat, lng };
+        }
+      }
+    } catch {
+      // continue
+    }
+    if (!endereco || !bairro || !cidade) {
+      try {
+        const vcRes = await fetch(`https://viacep.com.br/ws/${cep}/json/`);
+        if (vcRes.ok) {
+          const d = await vcRes.json();
+          if (d && !d.erro) {
+            const vCity = String(d.localidade || '').trim();
+            const vBairro = String(d.bairro || '').trim();
+            if (!endereco && d.logradouro && agreesText(cidade, vCity) && agreesText(bairro, vBairro)) {
+              endereco = String(d.logradouro).trim();
+            }
+            if (!bairro && vBairro) bairro = vBairro;
+            if (!cidade && vCity) cidade = vCity;
+            if (!uf && d.uf) uf = String(d.uf).trim().toUpperCase();
+          }
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  const formattedCep = cep.length === 8 ? `${cep.slice(0, 5)}-${cep.slice(5)}` : '';
+  const cleanEndereco = endereco.replace(/\b(?:KM|LOTE|LT|QD|QUADRA|SALA|SL|APT|APTO|LOJA|LJ)\b.*$/i, '').trim();
+  const target = { cep, endereco, bairro, cidade, uf };
+
+  if (brasilApiLatLng && !specialCep && !/\d/.test(endereco)) {
+    return {
+      found: true,
+      lat: brasilApiLatLng.lat,
+      lng: brasilApiLatLng.lng,
+      resolvedAddress: [endereco, bairro, cidade, uf, formattedCep].filter(Boolean).join(', ') || `CEP ${formattedCep}`,
+      source: 'brasilapi-cep-validado',
+      cep: formattedCep,
+      address: endereco,
+      bairro,
+      cidade,
+      uf
+    };
+  }
+
+  const attempts: Array<{ params: Record<string, string>; label: string; minScore: number }> = [];
+  if (freeQuery) attempts.push({ params: { q: `${freeQuery}, Brasil` }, label: 'openstreetmap-busca', minScore: 0 });
+  if (endereco && bairro && cidade) {
+    attempts.push({
+      params: { q: [cleanEndereco || endereco, bairro, cidade, uf, 'Brasil'].filter(Boolean).join(', ') },
+      label: 'endereco-bairro-cidade',
+      minScore: 60
+    });
+  }
+  if (formattedCep && bairro && cidade) {
+    attempts.push({
+      params: { q: [formattedCep, bairro, cidade, uf, 'Brasil'].filter(Boolean).join(', ') },
+      label: 'cep-bairro-cidade',
+      minScore: 65
+    });
+  }
+  if (bairro && cidade) {
+    attempts.push({
+      params: { q: [bairro, cidade, uf, 'Brasil'].filter(Boolean).join(', ') },
+      label: specialCep ? 'cep-especial-bairro-cidade' : 'bairro-cidade',
+      minScore: 50
+    });
+  }
+  if (formattedCep && cidade && !specialCep) {
+    attempts.push({
+      params: { postalcode: formattedCep, city: cidade, ...(uf ? { state: uf } : {}) },
+      label: 'cep-cidade',
+      minScore: 45
+    });
+  }
+  if (cidade) {
+    attempts.push({
+      params: { q: [cidade, uf, 'Brasil'].filter(Boolean).join(', ') },
+      label: 'cidade',
+      minScore: 25
+    });
+  }
+
+  let best: { lat: number; lng: number; displayName: string; score: number; label: string } | null = null;
+  for (const attempt of attempts.slice(0, 6)) {
+    try {
+      const qs = new URLSearchParams({
+        format: 'jsonv2',
+        addressdetails: '1',
+        limit: '5',
+        countrycodes: 'br',
+        'accept-language': 'pt-BR',
+        ...attempt.params
+      });
+      const r = await fetch(`https://nominatim.openstreetmap.org/search?${qs.toString()}`);
+      if (!r.ok) continue;
+      const list = await r.json();
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        const lat = Number(item?.lat);
+        const lng = Number(item?.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+        const cand = {
+          lat,
+          lng,
+          displayName: String(item?.display_name || ''),
+          address: item?.address && typeof item.address === 'object' ? item.address : {}
+        };
+        const score = scoreClientNominatimCandidate(cand, target);
+        if (score >= attempt.minScore && (!best || score > best.score)) {
+          best = { lat, lng, displayName: cand.displayName, score, label: attempt.label };
+        }
+      }
+      if (best && best.score >= 90) break;
+    } catch {
+      // continue
+    }
+  }
+
+  if (!best && brasilApiLatLng) {
+    return {
+      found: true,
+      lat: brasilApiLatLng.lat,
+      lng: brasilApiLatLng.lng,
+      resolvedAddress: [endereco, bairro, cidade, uf, formattedCep].filter(Boolean).join(', ') || `CEP ${formattedCep}`,
+      source: 'brasilapi-cep',
+      cep: formattedCep,
+      address: endereco,
+      bairro,
+      cidade,
+      uf
+    };
+  }
+
+  if (!best) {
+    return {
+      found: false,
+      cep: formattedCep,
+      address: endereco,
+      bairro,
+      cidade,
+      uf,
+      error: 'Localização não encontrada no mapa. Verifique CEP, bairro e cidade ou clique em "No mapa".'
+    };
+  }
+
+  return {
+    found: true,
+    lat: best.lat,
+    lng: best.lng,
+    resolvedAddress: best.displayName,
+    source: best.label,
+    cep: formattedCep,
+    address: endereco,
+    bairro,
+    cidade,
+    uf
+  };
+}
+
+function buildStraightFallbackClient(points: Array<{ lat: number; lng: number }>): RouteCalculationResult {
+  let totalDist = 0;
+  const legs: Array<{ distanceMeters: number; durationSeconds: number }> = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const d = haversineMeters(points[i].lat, points[i].lng, points[i + 1].lat, points[i + 1].lng);
+    totalDist += d;
+    legs.push({ distanceMeters: Math.round(d), durationSeconds: Math.round((d / 1000 / 35) * 3600) });
+  }
+  return {
+    coordinates: points.map(p => [p.lat, p.lng] as [number, number]),
+    distanceMeters: Math.round(totalDist),
+    durationSeconds: Math.round((totalDist / 1000 / 35) * 3600),
+    isFallback: true,
+    legs
+  };
+}
+
+function optimizeOrderNearestNeighbor(points: Array<{ lat: number; lng: number }>): number[] {
+  const n = points.length;
+  const visited = new Array<boolean>(n).fill(false);
+  const order = [0];
+  visited[0] = true;
+  while (order.length < n) {
+    const last = order[order.length - 1];
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    for (let i = 1; i < n; i++) {
+      if (visited[i]) continue;
+      const d = haversineMeters(points[last].lat, points[last].lng, points[i].lat, points[i].lng);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) break;
+    visited[bestIdx] = true;
+    order.push(bestIdx);
+  }
+  // 2-opt refinement keeping origin fixed at index 0
+  let improved = true;
+  while (improved) {
+    improved = false;
+    for (let i = 1; i < order.length - 2; i++) {
+      for (let j = i + 1; j < order.length - 1; j++) {
+        const a = points[order[i - 1]];
+        const b = points[order[i]];
+        const c = points[order[j]];
+        const d = points[order[j + 1]];
+        const before = haversineMeters(a.lat, a.lng, b.lat, b.lng) + haversineMeters(c.lat, c.lng, d.lat, d.lng);
+        const after = haversineMeters(a.lat, a.lng, c.lat, c.lng) + haversineMeters(b.lat, b.lng, d.lat, d.lng);
+        if (after + 1 < before) {
+          const reversed = order.slice(i, j + 1).reverse();
+          order.splice(i, j - i + 1, ...reversed);
+          improved = true;
+        }
+      }
+    }
+  }
+  return order;
+}
+
 export async function geocodeLocation(params: {
   cep?: string;
   endereco?: string;
@@ -395,14 +756,27 @@ export async function geocodeLocation(params: {
     if (params.q) qs.set('q', params.q);
 
     const res = await tryProxyFetch(`/api/routes/geocode?${qs.toString()}`);
-    if (!res || !res.ok) {
-      return { found: false, error: 'Serviço de geolocalização indisponível no momento.' };
+    if (res?.ok) {
+      const json = (await res.json()) as GeocodeResponse;
+      if (json.found && typeof json.lat === 'number' && typeof json.lng === 'number') {
+        writeLocalGeoCache(key, json);
+      }
+      return json;
     }
-    const json = (await res.json()) as GeocodeResponse;
-    if (json.found && typeof json.lat === 'number' && typeof json.lng === 'number') {
-      writeLocalGeoCache(key, json);
+
+    // Direct CORS fallback for static hosts (e.g. GitHub Pages)
+    const direct = await geocodeLocationDirect({
+      cep: cleanCep,
+      endereco: String(params.endereco || '').trim(),
+      bairro: String(params.bairro || '').trim(),
+      cidade: String(params.cidade || '').trim(),
+      uf: String(params.uf || '').trim().toUpperCase(),
+      q: String(params.q || '').trim()
+    });
+    if (direct.found && typeof direct.lat === 'number' && typeof direct.lng === 'number') {
+      writeLocalGeoCache(key, direct);
     }
-    return json;
+    return direct;
   } catch {
     return { found: false, error: 'Falha de conexão ao buscar coordenadas.' };
   }
@@ -412,10 +786,46 @@ export async function reverseGeocodeLocation(lat: number, lng: number): Promise<
   try {
     const qs = new URLSearchParams({ lat: String(lat), lng: String(lng) });
     const res = await tryProxyFetch(`/api/routes/reverse-geocode?${qs.toString()}`);
-    if (!res || !res.ok) {
+    if (res?.ok) {
+      return (await res.json()) as GeocodeResponse;
+    }
+
+    // Direct Nominatim CORS fallback for static hosts (e.g. GitHub Pages)
+    const directQs = new URLSearchParams({
+      format: 'jsonv2',
+      lat: String(lat),
+      lon: String(lng),
+      addressdetails: '1',
+      zoom: '18',
+      'accept-language': 'pt-BR'
+    });
+    const osmRes = await fetch(`https://nominatim.openstreetmap.org/reverse?${directQs.toString()}`);
+    if (!osmRes.ok) {
       return { found: false, lat, lng, error: 'Não foi possível identificar o endereço deste ponto.' };
     }
-    return (await res.json()) as GeocodeResponse;
+    const json = await osmRes.json();
+    const addr = json?.address || {};
+    const rawCep = String(addr.postcode || '').replace(/\D/g, '').slice(0, 8);
+    const formattedCep = rawCep.length === 8 ? `${rawCep.slice(0, 5)}-${rawCep.slice(5)}` : '';
+    const road = String(addr.road || addr.pedestrian || addr.residential || addr.footway || '').trim();
+    const houseNumber = String(addr.house_number || '').trim();
+    const streetAddress = [road, houseNumber].filter(Boolean).join(', ');
+    const bairro = String(addr.suburb || addr.neighbourhood || addr.quarter || addr.city_district || '').trim();
+    const cidade = String(addr.city || addr.town || addr.village || addr.municipality || '').trim();
+    const ufRaw = String(addr['ISO3166-2-lvl4'] || '').replace(/^BR-/i, '').trim().toUpperCase();
+    const uf = /^[A-Z]{2}$/.test(ufRaw) ? ufRaw : String(addr.state_code || '').trim().toUpperCase().slice(0, 2);
+    return {
+      found: true,
+      lat,
+      lng,
+      resolvedAddress: String(json?.display_name || ''),
+      source: 'openstreetmap-reverse',
+      cep: formattedCep,
+      address: streetAddress,
+      bairro,
+      cidade,
+      uf
+    };
   } catch {
     return { found: false, lat, lng, error: 'Falha de conexão ao identificar endereço.' };
   }
@@ -431,11 +841,39 @@ export async function calculateRoutePath(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ points })
     });
-    if (!res || !res.ok) return null;
-    const json = await res.json();
-    return json?.route || null;
+    if (res?.ok) {
+      const json = await res.json();
+      if (json?.route) return json.route;
+    }
+
+    // Direct OSRM CORS fallback for static hosts (e.g. GitHub Pages)
+    const coordStr = points.map(p => `${p.lng},${p.lat}`).join(';');
+    const osrmRes = await fetch(
+      `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson&steps=false`
+    );
+    if (osrmRes.ok) {
+      const json = await osrmRes.json();
+      const route = json?.routes?.[0];
+      if (route && Array.isArray(route.geometry?.coordinates)) {
+        return {
+          coordinates: route.geometry.coordinates.map(
+            (pair: [number, number]) => [Number(pair[1]), Number(pair[0])] as [number, number]
+          ),
+          distanceMeters: Math.round(Number(route.distance || 0)),
+          durationSeconds: Math.round(Number(route.duration || 0)),
+          isFallback: false,
+          legs: Array.isArray(route.legs)
+            ? route.legs.map((leg: any) => ({
+                distanceMeters: Math.round(Number(leg?.distance || 0)),
+                durationSeconds: Math.round(Number(leg?.duration || 0))
+              }))
+            : []
+        };
+      }
+    }
+    return buildStraightFallbackClient(points);
   } catch {
-    return null;
+    return buildStraightFallbackClient(points);
   }
 }
 
@@ -449,14 +887,36 @@ export async function optimizeRouteOrder(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ points })
     });
-    if (!res || !res.ok) return null;
-    const json = await res.json();
-    if (Array.isArray(json?.order)) {
-      return { order: json.order, isFallback: Boolean(json.isFallback) };
+    if (res?.ok) {
+      const json = await res.json();
+      if (Array.isArray(json?.order)) {
+        return { order: json.order, isFallback: Boolean(json.isFallback) };
+      }
     }
-    return null;
+
+    // Direct OSRM Trip fallback (or local Nearest-Neighbor + 2-opt)
+    try {
+      const coordStr = points.map(p => `${p.lng},${p.lat}`).join(';');
+      const tripRes = await fetch(
+        `https://router.project-osrm.org/trip/v1/driving/${coordStr}?source=first&roundtrip=false`
+      );
+      if (tripRes.ok) {
+        const json = await tripRes.json();
+        const waypoints = json?.waypoints;
+        if (Array.isArray(waypoints) && waypoints.length === points.length) {
+          const order = waypoints
+            .map((wp: any, origIdx: number) => ({ origIdx, tripIdx: Number(wp?.waypoint_index) }))
+            .sort((a, b) => a.tripIdx - b.tripIdx)
+            .map(x => x.origIdx);
+          return { order, isFallback: false };
+        }
+      }
+    } catch {
+      // fall through to heuristic
+    }
+    return { order: optimizeOrderNearestNeighbor(points), isFallback: true };
   } catch {
-    return null;
+    return { order: optimizeOrderNearestNeighbor(points), isFallback: true };
   }
 }
 
