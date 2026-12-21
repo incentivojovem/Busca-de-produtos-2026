@@ -60,6 +60,34 @@ interface ControlePedidosViewProps {
 type ViewTab = 'lista' | 'historico';
 type RowFilter = 'all' | 'filled' | 'pending_sep';
 
+interface SeparatorColorStyle {
+  text: string;
+  dot: string;
+  printHex: string;
+}
+
+// Paleta de cores distintas para separadores — propositalmente SEM tons de vermelho (reservado para prioridade)
+const SEPARATOR_COLOR_PALETTE: SeparatorColorStyle[] = [
+  { text: 'text-blue-700 dark:text-blue-400', dot: 'bg-blue-600 dark:bg-blue-400', printHex: '#1d4ed8' },
+  { text: 'text-emerald-700 dark:text-emerald-400', dot: 'bg-emerald-600 dark:bg-emerald-400', printHex: '#047857' },
+  { text: 'text-purple-700 dark:text-purple-400', dot: 'bg-purple-600 dark:bg-purple-400', printHex: '#7e22ce' },
+  { text: 'text-amber-700 dark:text-amber-400', dot: 'bg-amber-600 dark:bg-amber-400', printHex: '#b45309' },
+  { text: 'text-cyan-700 dark:text-cyan-400', dot: 'bg-cyan-600 dark:bg-cyan-400', printHex: '#0e7490' },
+  { text: 'text-indigo-700 dark:text-indigo-400', dot: 'bg-indigo-600 dark:bg-indigo-400', printHex: '#4338ca' },
+  { text: 'text-teal-700 dark:text-teal-400', dot: 'bg-teal-600 dark:bg-teal-400', printHex: '#0f766e' },
+  { text: 'text-lime-700 dark:text-lime-400', dot: 'bg-lime-600 dark:bg-lime-400', printHex: '#4d7c0f' },
+  { text: 'text-sky-700 dark:text-sky-400', dot: 'bg-sky-600 dark:bg-sky-400', printHex: '#0369a1' },
+  { text: 'text-yellow-700 dark:text-yellow-400', dot: 'bg-yellow-600 dark:bg-yellow-400', printHex: '#a16207' }
+];
+
+function hashSeparatorIndex(normalized: string): number {
+  let hash = 0;
+  for (let i = 0; i < normalized.length; i++) {
+    hash = (hash * 31 + normalized.charCodeAt(i)) >>> 0;
+  }
+  return hash % SEPARATOR_COLOR_PALETTE.length;
+}
+
 export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   isAdmin,
   isPublicRoute = false,
@@ -718,21 +746,44 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     }
   };
 
+  const separatorColorMap = useMemo(() => {
+    const map = new Map<string, SeparatorColorStyle>();
+    const ordered = Array.from(
+      new Set(savedSeparators.map(s => normalizeSeparatorName(s)).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    ordered.forEach((name, idx) => {
+      map.set(name, SEPARATOR_COLOR_PALETTE[idx % SEPARATOR_COLOR_PALETTE.length]);
+    });
+    return map;
+  }, [savedSeparators]);
+
+  const getSeparatorColor = useCallback(
+    (rawName: string): SeparatorColorStyle | null => {
+      const normalized = normalizeSeparatorName(rawName);
+      if (!normalized) return null;
+      return separatorColorMap.get(normalized) || SEPARATOR_COLOR_PALETTE[hashSeparatorIndex(normalized)];
+    },
+    [separatorColorMap]
+  );
+
   const printSheet = (target: DailyOrderControlData) => {
     const rowsHtml = target.rows
       .map(
-        (r, idx) => `
+        (r, idx) => {
+          const sepColor = getSeparatorColor(r.separador);
+          return `
           <tr class="${idx % 2 === 0 ? 'zebra' : ''}${r.prioridade ? ' prio' : ''}">
             <td class="col-num">${r.pedido}</td>
             <td class="col-cli">${escapeHtml(formatClienteDisplay(r.cliente))}</td>
-            <td class="col-sep">${escapeHtml(r.separador)}</td>
+            <td class="col-sep"${sepColor ? ` style="color:${sepColor.printHex}"` : ''}>${escapeHtml(r.separador)}</td>
             <td class="col-obs">
               <div class="obs-wrap">
                 <span class="obs-text">${escapeHtml(r.obs || '')}</span>
                 <span class="prio-box${r.prioridade ? ' checked' : ''}">${r.prioridade ? '✓' : ''}</span>
               </div>
             </td>
-          </tr>`
+          </tr>`;
+        }
       )
       .join('');
 
@@ -1499,66 +1550,73 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           </td>
 
                           <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
-                            {isAdmin ? (
-                              <div className="relative flex items-center h-10 w-full group/sep">
-                                <input
-                                  ref={el => {
-                                    sepInputRefs.current[index] = el;
-                                  }}
-                                  type="text"
-                                  autoComplete="off"
-                                  aria-label={`Separador pedido ${row.pedido}`}
-                                  value={row.separador}
-                                  onClick={e => openSeparatorDropdown(index, e.currentTarget)}
-                                  onFocus={e => openSeparatorDropdown(index, e.currentTarget)}
-                                  onChange={e => {
-                                    handleRowFieldChange(index, 'separador', e.target.value);
-                                    setSepFilterActive(true);
-                                    if (!openSepPicker || openSepPicker.index !== index) {
-                                      openSeparatorDropdown(index, e.currentTarget);
+                            {(() => {
+                              const sepColor = getSeparatorColor(row.separador);
+                              const sepTextClass = sepColor
+                                ? `${sepColor.text} font-bold`
+                                : 'text-slate-800 dark:text-slate-200 font-semibold';
+
+                              return isAdmin ? (
+                                <div className="relative flex items-center h-10 w-full group/sep">
+                                  <input
+                                    ref={el => {
+                                      sepInputRefs.current[index] = el;
+                                    }}
+                                    type="text"
+                                    autoComplete="off"
+                                    aria-label={`Separador pedido ${row.pedido}`}
+                                    value={row.separador}
+                                    onClick={e => openSeparatorDropdown(index, e.currentTarget)}
+                                    onFocus={e => openSeparatorDropdown(index, e.currentTarget)}
+                                    onChange={e => {
+                                      handleRowFieldChange(index, 'separador', e.target.value);
                                       setSepFilterActive(true);
-                                    }
-                                  }}
-                                  onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
-                                  placeholder=""
-                                  className="w-full h-10 pl-3 pr-7 bg-transparent text-xs sm:text-[13px] font-semibold uppercase text-slate-800 dark:text-slate-200 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
-                                />
-                                <button
-                                  type="button"
-                                  tabIndex={-1}
-                                  data-sep-toggle={index}
-                                  aria-label={`Exibir opções de separador pedido ${row.pedido}`}
-                                  title="Exibir separadores salvos"
-                                  onMouseDown={e => e.preventDefault()}
-                                  onClick={() => {
-                                    if (openSepPicker?.index === index) {
-                                      setOpenSepPicker(null);
-                                    } else {
-                                      const el = sepInputRefs.current[index];
-                                      if (el) {
-                                        el.focus();
-                                        openSeparatorDropdown(index, el);
+                                      if (!openSepPicker || openSepPicker.index !== index) {
+                                        openSeparatorDropdown(index, e.currentTarget);
+                                        setSepFilterActive(true);
                                       }
-                                    }
-                                  }}
-                                  className={`absolute right-1 h-7 w-6 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
-                                    openSepPicker?.index === index
-                                      ? 'opacity-100 text-blue-600 dark:text-blue-400'
-                                      : 'opacity-45 group-hover/sep:opacity-100 focus:opacity-100'
-                                  }`}
-                                >
-                                  <ChevronDown
-                                    className={`w-3.5 h-3.5 transition-transform ${
-                                      openSepPicker?.index === index ? 'rotate-180' : ''
-                                    }`}
+                                    }}
+                                    onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
+                                    placeholder=""
+                                    className={`w-full h-10 pl-3 pr-7 bg-transparent text-xs sm:text-[13px] uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition ${sepTextClass}`}
                                   />
-                                </button>
-                              </div>
-                            ) : (
-                              <div className="h-10 px-3 flex items-center text-xs sm:text-[13px] font-semibold uppercase text-slate-700 dark:text-slate-300 truncate">
-                                {row.separador}
-                              </div>
-                            )}
+                                  <button
+                                    type="button"
+                                    tabIndex={-1}
+                                    data-sep-toggle={index}
+                                    aria-label={`Exibir opções de separador pedido ${row.pedido}`}
+                                    title="Exibir separadores salvos"
+                                    onMouseDown={e => e.preventDefault()}
+                                    onClick={() => {
+                                      if (openSepPicker?.index === index) {
+                                        setOpenSepPicker(null);
+                                      } else {
+                                        const el = sepInputRefs.current[index];
+                                        if (el) {
+                                          el.focus();
+                                          openSeparatorDropdown(index, el);
+                                        }
+                                      }
+                                    }}
+                                    className={`absolute right-1 h-7 w-6 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
+                                      openSepPicker?.index === index
+                                        ? 'opacity-100 text-blue-600 dark:text-blue-400'
+                                        : 'opacity-45 group-hover/sep:opacity-100 focus:opacity-100'
+                                    }`}
+                                  >
+                                    <ChevronDown
+                                      className={`w-3.5 h-3.5 transition-transform ${
+                                        openSepPicker?.index === index ? 'rotate-180' : ''
+                                      }`}
+                                    />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className={`h-10 px-3 flex items-center text-xs sm:text-[13px] uppercase truncate ${sepTextClass}`}>
+                                  {row.separador}
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           <td className="h-10 p-0">
@@ -2061,30 +2119,38 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           )}
                                         </td>
 
-                                        <td
-                                          className={`${
-                                            isEditingThis ? 'h-9 p-0' : 'py-2 px-3 truncate'
-                                          } border-r border-slate-200/80 dark:border-slate-800 text-xs font-semibold uppercase text-slate-700 dark:text-slate-300`}
-                                        >
-                                          {isEditingThis ? (
-                                            <input
-                                              type="text"
-                                              list="controle-pedidos-separadores-list"
-                                              aria-label={`Editar separador pedido ${r.pedido}`}
-                                              value={r.separador}
-                                              onChange={e =>
-                                                handleHistoryDraftFieldChange(
-                                                  idx,
-                                                  'separador',
-                                                  e.target.value
-                                                )
-                                              }
-                                              className="w-full h-9 px-3 bg-transparent text-xs font-semibold uppercase text-slate-800 dark:text-slate-200 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
-                                            />
-                                          ) : (
-                                            r.separador
-                                          )}
-                                        </td>
+                                        {(() => {
+                                          const sepColor = getSeparatorColor(r.separador);
+                                          const sepTextClass = sepColor
+                                            ? `${sepColor.text} font-bold`
+                                            : 'text-slate-700 dark:text-slate-300 font-semibold';
+                                          return (
+                                            <td
+                                              className={`${
+                                                isEditingThis ? 'h-9 p-0' : 'py-2 px-3 truncate'
+                                              } border-r border-slate-200/80 dark:border-slate-800 text-xs uppercase ${sepTextClass}`}
+                                            >
+                                              {isEditingThis ? (
+                                                <input
+                                                  type="text"
+                                                  list="controle-pedidos-separadores-list"
+                                                  aria-label={`Editar separador pedido ${r.pedido}`}
+                                                  value={r.separador}
+                                                  onChange={e =>
+                                                    handleHistoryDraftFieldChange(
+                                                      idx,
+                                                      'separador',
+                                                      e.target.value
+                                                    )
+                                                  }
+                                                  className={`w-full h-9 px-3 bg-transparent text-xs uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition ${sepTextClass}`}
+                                                />
+                                              ) : (
+                                                r.separador
+                                              )}
+                                            </td>
+                                          );
+                                        })()}
 
                                         <td
                                           className={`${
@@ -2274,6 +2340,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
             ) : (
               pickerOptions.map(name => {
                 const isSelected = activePickerValue === name;
+                const sepColor = getSeparatorColor(name);
                 return (
                   <button
                     key={name}
@@ -2282,13 +2349,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     aria-selected={isSelected}
                     onMouseDown={e => e.preventDefault()}
                     onClick={() => handleSelectSavedSeparator(openSepPicker.index, name)}
-                    className={`w-full px-3 py-2 text-left text-xs font-semibold uppercase flex items-center justify-between gap-2 transition cursor-pointer ${
+                    className={`w-full px-3 py-2 text-left text-xs font-bold uppercase flex items-center justify-between gap-2 transition cursor-pointer ${
                       isSelected
-                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
-                        : 'text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        ? 'bg-blue-50 dark:bg-blue-950/60'
+                        : 'hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <span className="truncate">{name}</span>
+                    <span className="inline-flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${sepColor?.dot || 'bg-slate-400'}`}
+                        aria-hidden="true"
+                      />
+                      <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
+                        {name}
+                      </span>
+                    </span>
                     {isSelected && <Check className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />}
                   </button>
                 );
@@ -2401,7 +2476,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   </div>
                 ) : (
                   <ul className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                    {savedSeparators.map(name => (
+                    {savedSeparators.map(name => {
+                      const sepColor = getSeparatorColor(name);
+                      return (
                       <li
                         key={name}
                         className="px-3 py-2.5 flex items-center justify-between gap-2 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition"
@@ -2415,10 +2492,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               setTargetRowForModal(null);
                             }
                           }}
-                          className={`flex-1 min-w-0 text-left text-xs font-bold uppercase truncate ${
+                          className={`flex-1 min-w-0 text-left text-xs font-bold uppercase inline-flex items-center gap-2 ${
                             targetRowForModal !== null
-                              ? 'text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer'
-                              : 'text-slate-800 dark:text-slate-200 cursor-default'
+                              ? 'hover:opacity-80 cursor-pointer'
+                              : 'cursor-default'
                           }`}
                           title={
                             targetRowForModal !== null
@@ -2426,7 +2503,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               : name
                           }
                         >
-                          {name}
+                          <span
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${sepColor?.dot || 'bg-slate-400'}`}
+                            aria-hidden="true"
+                          />
+                          <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
+                            {name}
+                          </span>
                         </button>
 
                         <div className="flex items-center gap-1 shrink-0">
@@ -2459,7 +2542,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           </button>
                         </div>
                       </li>
-                    ))}
+                      );
+                    })}
                   </ul>
                 )}
               </div>
