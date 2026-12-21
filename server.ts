@@ -2023,6 +2023,55 @@ app.get('/api/order-control/history', async (req: Request, res: Response) => {
   }
 });
 
+// ADM-only update history item
+app.put('/api/order-control/history/:id', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  const targetId = String(req.params.id || '').trim();
+  if (!targetId) {
+    return res.status(400).json({ error: 'ID do histórico é obrigatório.' });
+  }
+
+  try {
+    const result = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      const idx = store.history.findIndex(h => h.id === targetId);
+      if (idx === -1) {
+        return null;
+      }
+
+      const existing = store.history[idx];
+      const nextRows = sanitizeOrderRows(req.body?.rows ?? existing.rows);
+      const nextNota = String(req.body?.notaAnterior ?? existing.notaAnterior ?? '')
+        .slice(0, 120)
+        .toUpperCase();
+      const updatedItem = {
+        ...existing,
+        notaAnterior: nextNota,
+        rows: nextRows,
+        filledCount: countFilledOrderRows(nextRows),
+        updatedAt: new Date().toISOString(),
+        updatedBy: authCheck.email
+      };
+
+      store.history[idx] = updatedItem;
+      await writeOrderStore(store);
+      return { item: updatedItem, history: store.history };
+    });
+
+    if (!result) {
+      return res.status(404).json({ error: 'Registro não encontrado no histórico.' });
+    }
+
+    return res.json({ success: true, item: result.item, history: result.history });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao atualizar registro do histórico.' });
+  }
+});
+
 // ADM-only delete history item
 app.delete('/api/order-control/history/:id', async (req: Request, res: Response) => {
   const authCheck = await verifyAdminRequest(req);
@@ -2046,6 +2095,734 @@ app.delete('/api/order-control/history/:id', async (req: Request, res: Response)
   } catch (err: any) {
     return res.status(500).json({ error: 'Falha ao excluir registro do histórico.' });
   }
+});
+
+// -------------------------------------------------------------
+// 3B. DELIVERY ROUTES: GEOCODING (OSM/BRASILAPI) & OSRM ROUTING
+// -------------------------------------------------------------
+interface GeoCacheEntry {
+  lat: number;
+  lng: number;
+  resolvedAddress: string;
+  source: string;
+  cep?: string;
+  address?: string;
+  bairro?: string;
+  cidade?: string;
+  uf?: string;
+  ts: number;
+}
+
+const routeGeoCache = new Map<string, GeoCacheEntry>();
+const GEO_CACHE_TTL_MS = 1000 * 60 * 60 * 24; // 24h
+const OSM_USER_AGENT = 'SuperfacilAtacado-RotasEntrega/1.0 (contato@superfacil.local)';
+
+function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function normalizeNominatimCoord(item: any): { lat: number; lng: number; displayName: string } | null {
+  const lat = Number(item?.lat);
+  const lng = Number(item?.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return { lat, lng, displayName: String(item?.display_name || '') };
+}
+
+interface NominatimCandidate {
+  lat: number;
+  lng: number;
+  displayName: string;
+  address: Record<string, any>;
+}
+
+function normGeoText(v: unknown): string {
+  return String(v ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isSpecialRangeCep(cepDigits: string): boolean {
+  if (cepDigits.length !== 8) return false;
+  const suffix = Number.parseInt(cepDigits.slice(5), 10);
+  // Brazilian special / large-receiver / PO box / condo / range CEPs (900-999)
+  // and generic city CEPs (000)
+  return suffix >= 900 || suffix === 0;
+}
+
+function scoreNominatimCandidate(
+  cand: NominatimCandidate,
+  target: { cep: string; endereco: string; bairro: string; cidade: string; uf: string }
+): number {
+  const addr = cand.address || {};
+  const disp = normGeoText(cand.displayName);
+  const candCity = normGeoText(addr.city || addr.town || addr.village || addr.municipality || '');
+  const candState = normGeoText(addr.state || '');
+  const candStateCode = normGeoText(addr['ISO3166-2-lvl4'] ? String(addr['ISO3166-2-lvl4']).replace(/^br-/i, '') : '');
+  const candSuburb = normGeoText(addr.suburb || addr.neighbourhood || addr.quarter || addr.city_district || addr.district || '');
+  const candRoad = normGeoText(addr.road || addr.pedestrian || '');
+  const candPostcode = String(addr.postcode || '').replace(/\D/g, '');
+
+  const tCity = normGeoText(target.cidade);
+  const tBairro = normGeoText(target.bairro);
+  const tUf = normGeoText(target.uf);
+  const tRoad = normGeoText(
+    target.endereco
+      .replace(/\b(?:KM|LOTE|LT|QD|QUADRA|SALA|SL|APT|APTO|LOJA|LJ|N|NO|NUM|NUMERO)\b.*$/i, '')
+      .replace(/\d+/g, '')
+  );
+
+  let score = 0;
+
+  // Reject wrong UF when known and clearly different
+  if (tUf && candStateCode && candStateCode !== tUf) {
+    return -100;
+  }
+  if (tUf && (candStateCode === tUf || disp.includes(tUf))) {
+    score += 10;
+  }
+
+  // City match is critical to avoid similar CEPs across neighboring cities
+  if (tCity) {
+    const cityMatches =
+      (candCity && (candCity === tCity || candCity.includes(tCity) || tCity.includes(candCity))) ||
+      disp.includes(tCity);
+    if (!cityMatches) return -50;
+    score += 45;
+  }
+
+  // Bairro match is key for disambiguating 900-999 range CEPs
+  if (tBairro) {
+    const bairroWords = tBairro.split(' ').filter(w => w.length >= 3);
+    const exactBairro =
+      (candSuburb && (candSuburb === tBairro || candSuburb.includes(tBairro) || tBairro.includes(candSuburb))) ||
+      disp.includes(tBairro);
+    if (exactBairro) {
+      score += 40;
+    } else if (bairroWords.length > 0 && bairroWords.every(w => candSuburb.includes(w) || disp.includes(w))) {
+      score += 28;
+    } else if (candSuburb) {
+      // Returned a different specific neighborhood — penalize
+      score -= 22;
+    }
+  }
+
+  // Street match
+  if (tRoad && tRoad.length >= 4) {
+    const roadWords = tRoad.split(' ').filter(w => w.length >= 3 && !['rua', 'avenida', 'travessa', 'estrada', 'rodovia'].includes(w));
+    if (candRoad && (candRoad.includes(tRoad) || tRoad.includes(candRoad))) {
+      score += 35;
+    } else if (roadWords.length > 0 && roadWords.every(w => candRoad.includes(w) || disp.includes(w))) {
+      score += 24;
+    }
+  }
+
+  // Postcode match (exact 8 digits strongest; 5-digit prefix only mild bonus)
+  if (target.cep.length === 8 && candPostcode.length === 8) {
+    if (candPostcode === target.cep) {
+      score += 30;
+    } else if (candPostcode.slice(0, 5) === target.cep.slice(0, 5)) {
+      // Same CEP prefix (e.g. 59100-xxx) — helpful only when city/bairro also matched
+      score += isSpecialRangeCep(target.cep) ? 8 : 12;
+    } else {
+      score -= 10;
+    }
+  }
+
+  // Slight bonus if state name appears in display name when ISO code missing
+  if (!candStateCode && tUf && candState.length > 0) {
+    score += 1;
+  }
+
+  return score;
+}
+
+async function queryNominatimCandidates(params: Record<string, string>): Promise<NominatimCandidate[]> {
+  try {
+    const qs = new URLSearchParams({
+      format: 'jsonv2',
+      addressdetails: '1',
+      limit: '5',
+      countrycodes: 'br',
+      'accept-language': 'pt-BR',
+      ...params
+    });
+    const res = await fetch(`https://nominatim.openstreetmap.org/search?${qs.toString()}`, {
+      headers: {
+        'User-Agent': OSM_USER_AGENT,
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(9000)
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    if (!Array.isArray(json) || json.length === 0) return [];
+    return json
+      .map((item: any) => {
+        const lat = Number(item?.lat);
+        const lng = Number(item?.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+        return {
+          lat,
+          lng,
+          displayName: String(item?.display_name || ''),
+          address: item?.address && typeof item.address === 'object' ? item.address : {}
+        };
+      })
+      .filter((x): x is NominatimCandidate => Boolean(x));
+  } catch {
+    return [];
+  }
+}
+
+app.get('/api/routes/geocode', async (req: Request, res: Response) => {
+  try {
+    let cep = String(req.query.cep || '').replace(/\D/g, '').slice(0, 8);
+    let endereco = String(req.query.endereco || '').trim();
+    let bairro = String(req.query.bairro || '').trim();
+    let cidade = String(req.query.cidade || '').trim();
+    let uf = String(req.query.uf || '').trim().toUpperCase();
+    const cnpj = String(req.query.cnpj || '').replace(/\D/g, '');
+    const freeQuery = String(req.query.q || '').trim();
+
+    if (!cep && !endereco && !cidade && !freeQuery && cnpj.length !== 14) {
+      return res.status(400).json({ error: 'Informe CEP, endereço, cidade ou CNPJ para localizar no mapa.' });
+    }
+
+    const cacheKey = `v2|${cep}|${endereco.toLowerCase()}|${bairro.toLowerCase()}|${cidade.toLowerCase()}|${uf}|${cnpj}|${freeQuery.toLowerCase()}`;
+    const cached = routeGeoCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < GEO_CACHE_TTL_MS) {
+      return res.json({ success: true, found: true, cached: true, ...cached });
+    }
+
+    const specialCep = isSpecialRangeCep(cep);
+
+    // Step 1: If missing CEP or address, enrich from CNPJ via BrasilAPI / MinhaReceita
+    if (cep.length !== 8 && !endereco && cnpj.length === 14) {
+      const cnpjRes = await fetchJsonWithTimeout(`https://brasilapi.com.br/api/cnpj/v1/${cnpj}`, {}, 7000);
+      const data = cnpjRes.ok
+        ? cnpjRes.data
+        : (await fetchJsonWithTimeout(`https://minhareceita.org/${cnpj}`, {}, 7000)).data;
+      if (data && typeof data === 'object') {
+        const fetchedCep = String(data.cep || '').replace(/\D/g, '').slice(0, 8);
+        if (fetchedCep.length === 8) cep = fetchedCep;
+        const streetParts = [data.descricao_tipo_de_logradouro, data.logradouro, data.numero]
+          .map(x => String(x || '').trim())
+          .filter(Boolean);
+        if (streetParts.length && !endereco) endereco = streetParts.join(' ');
+        if (data.bairro && !bairro) bairro = String(data.bairro).trim();
+        if (data.municipio && !cidade) cidade = String(data.municipio).trim();
+        if (data.uf && !uf) uf = String(data.uf).trim().toUpperCase();
+      }
+    }
+
+    // Step 2: Enrich missing fields from BrasilAPI CEP v2 + ViaCEP (preserving user-entered Bairro/Cidade/Endereço)
+    let brasilApiLatLng: { lat: number; lng: number } | null = null;
+    let cepLookupCity = '';
+    let cepLookupBairro = '';
+    if (cep.length === 8) {
+      const brCep = await fetchJsonWithTimeout(`https://brasilapi.com.br/api/cep/v2/${cep}`, {}, 7000);
+      if (brCep.ok && brCep.data && typeof brCep.data === 'object') {
+        cepLookupCity = String(brCep.data.city || '').trim();
+        cepLookupBairro = String(brCep.data.neighborhood || '').trim();
+        const cityAgrees =
+          !cidade ||
+          !cepLookupCity ||
+          normGeoText(cidade) === normGeoText(cepLookupCity) ||
+          normGeoText(cidade).includes(normGeoText(cepLookupCity)) ||
+          normGeoText(cepLookupCity).includes(normGeoText(cidade));
+        const bairroAgrees =
+          !bairro ||
+          !cepLookupBairro ||
+          normGeoText(bairro) === normGeoText(cepLookupBairro) ||
+          normGeoText(bairro).includes(normGeoText(cepLookupBairro)) ||
+          normGeoText(cepLookupBairro).includes(normGeoText(bairro));
+        if (!endereco && brCep.data.street && cityAgrees && bairroAgrees) {
+          endereco = String(brCep.data.street).trim();
+        }
+        if (!bairro && cepLookupBairro) bairro = cepLookupBairro;
+        if (!cidade && cepLookupCity) cidade = cepLookupCity;
+        if (!uf && brCep.data.state) uf = String(brCep.data.state).trim().toUpperCase();
+        const coords = brCep.data.location?.coordinates;
+        const lat = Number(coords?.latitude);
+        const lng = Number(coords?.longitude);
+        // Only trust BrasilAPI coords if they match the client's Bairro/Cidade (and avoid generic range CEPs)
+        if (Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) && cityAgrees && bairroAgrees) {
+          brasilApiLatLng = { lat, lng };
+        }
+      }
+      if (!endereco || !bairro || !cidade) {
+        const viaCep = await fetchJsonWithTimeout(`https://viacep.com.br/ws/${cep}/json/`, {}, 6000);
+        if (viaCep.ok && viaCep.data && !viaCep.data.erro) {
+          const viaCity = String(viaCep.data.localidade || '').trim();
+          const viaBairro = String(viaCep.data.bairro || '').trim();
+          const viaCityAgrees =
+            !cidade ||
+            !viaCity ||
+            normGeoText(cidade) === normGeoText(viaCity) ||
+            normGeoText(cidade).includes(normGeoText(viaCity)) ||
+            normGeoText(viaCity).includes(normGeoText(cidade));
+          const viaBairroAgrees =
+            !bairro ||
+            !viaBairro ||
+            normGeoText(bairro) === normGeoText(viaBairro) ||
+            normGeoText(bairro).includes(normGeoText(viaBairro)) ||
+            normGeoText(viaBairro).includes(normGeoText(bairro));
+          if (!endereco && viaCep.data.logradouro && viaCityAgrees && viaBairroAgrees) {
+            endereco = String(viaCep.data.logradouro).trim();
+          }
+          if (!bairro && viaBairro) bairro = viaBairro;
+          if (!cidade && viaCity) cidade = viaCity;
+          if (!uf && viaCep.data.uf) uf = String(viaCep.data.uf).trim().toUpperCase();
+        }
+      }
+    }
+
+    // Step 3: Progressive Nominatim OSM queries ALWAYS prioritizing combined Address + Bairro + Cidade + CEP
+    // and scoring candidates strictly against Cidade + Bairro + Rua + UF + CEP
+    const cleanEndereco = endereco.replace(/\b(?:KM|LOTE|LT|QD|QUADRA|SALA|SL|APT|APTO|LOJA|LJ)\b.*$/i, '').trim();
+    const formattedCep = cep.length === 8 ? `${cep.slice(0, 5)}-${cep.slice(5)}` : '';
+    const target = { cep, endereco, bairro, cidade, uf };
+
+    const attempts: Array<{ params: Record<string, string>; label: string; minScore: number }> = [];
+    if (freeQuery) {
+      attempts.push({ params: { q: `${freeQuery}, Brasil` }, label: 'openstreetmap-busca', minScore: 0 });
+    }
+    if (endereco && bairro && cidade) {
+      attempts.push({
+        params: {
+          q: [cleanEndereco || endereco, bairro, cidade, uf, 'Brasil'].filter(Boolean).join(', ')
+        },
+        label: 'endereco-bairro-cidade',
+        minScore: 60
+      });
+    }
+    if (endereco && cidade) {
+      attempts.push({
+        params: {
+          q: [endereco, bairro, cidade, uf, formattedCep, 'Brasil'].filter(Boolean).join(', ')
+        },
+        label: 'endereco-completo-cep',
+        minScore: 55
+      });
+    }
+    if (formattedCep && bairro && cidade) {
+      // Combined CEP + Bairro + Cidade query prevents jumping to a similar/range CEP (e.g. 900-998) in another neighborhood
+      attempts.push({
+        params: {
+          q: [formattedCep, bairro, cidade, uf, 'Brasil'].filter(Boolean).join(', ')
+        },
+        label: 'cep-bairro-cidade',
+        minScore: 65
+      });
+    }
+    if (bairro && cidade) {
+      attempts.push({
+        params: {
+          q: [bairro, cidade, uf, 'Brasil'].filter(Boolean).join(', ')
+        },
+        label: specialCep ? 'cep-especial-bairro-cidade' : 'bairro-cidade',
+        minScore: 50
+      });
+    }
+    if (formattedCep && cidade && !specialCep) {
+      attempts.push({
+        params: { postalcode: formattedCep, city: cidade, ...(uf ? { state: uf } : {}) },
+        label: 'cep-cidade',
+        minScore: 45
+      });
+    }
+    if (cidade) {
+      attempts.push({
+        params: { q: [cidade, uf, 'Brasil'].filter(Boolean).join(', ') },
+        label: 'cidade',
+        minScore: 25
+      });
+    }
+
+    let bestCandidate: { cand: NominatimCandidate; score: number; label: string } | null = null;
+
+    // For normal (non-900..999) CEPs with exact BrasilAPI coords and no street number override, keep fast path
+    if (brasilApiLatLng && !specialCep && !/\d/.test(endereco)) {
+      bestCandidate = {
+        cand: {
+          lat: brasilApiLatLng.lat,
+          lng: brasilApiLatLng.lng,
+          displayName: [endereco, bairro, cidade, uf, formattedCep].filter(Boolean).join(', ') || `CEP ${formattedCep}`,
+          address: {}
+        },
+        score: 95,
+        label: 'brasilapi-cep-validado'
+      };
+    } else {
+      for (const attempt of attempts.slice(0, 6)) {
+        const candidates = await queryNominatimCandidates(attempt.params);
+        if (!candidates.length) continue;
+
+        for (const cand of candidates) {
+          const score = scoreNominatimCandidate(cand, target);
+          if (score >= attempt.minScore && (!bestCandidate || score > bestCandidate.score)) {
+            bestCandidate = { cand, score, label: attempt.label };
+          }
+        }
+
+        // Stop early once we have a high-confidence match matching city + bairro/street
+        if (bestCandidate && bestCandidate.score >= 90) {
+          break;
+        }
+      }
+
+      if (!bestCandidate && brasilApiLatLng) {
+        bestCandidate = {
+          cand: {
+            lat: brasilApiLatLng.lat,
+            lng: brasilApiLatLng.lng,
+            displayName: [endereco, bairro, cidade, uf, formattedCep].filter(Boolean).join(', ') || `CEP ${formattedCep}`,
+            address: {}
+          },
+          score: 50,
+          label: 'brasilapi-cep'
+        };
+      }
+    }
+
+    const found = bestCandidate
+      ? { lat: bestCandidate.cand.lat, lng: bestCandidate.cand.lng, displayName: bestCandidate.cand.displayName }
+      : null;
+    const source = bestCandidate ? bestCandidate.label : 'openstreetmap';
+
+    if (!found) {
+      return res.json({
+        success: true,
+        found: false,
+        cep: formattedCep,
+        address: endereco,
+        bairro,
+        cidade,
+        uf,
+        error: 'Localização não encontrada no mapa. Verifique CEP, bairro e cidade ou clique em "No mapa".'
+      });
+    }
+
+    const entry: GeoCacheEntry = {
+      lat: found.lat,
+      lng: found.lng,
+      resolvedAddress: found.displayName,
+      source,
+      cep: formattedCep,
+      address: endereco,
+      bairro,
+      cidade,
+      uf,
+      ts: Date.now()
+    };
+    routeGeoCache.set(cacheKey, entry);
+    if (routeGeoCache.size > 1500) {
+      const oldestKey = routeGeoCache.keys().next().value;
+      if (oldestKey) routeGeoCache.delete(oldestKey);
+    }
+
+    return res.json({ success: true, found: true, cached: false, ...entry });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao geocodificar endereço: ' + (err?.message || err) });
+  }
+});
+
+app.get('/api/routes/reverse-geocode', async (req: Request, res: Response) => {
+  try {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return res.status(400).json({ error: 'Coordenadas inválidas.' });
+    }
+
+    const cacheKey = `rev:${lat.toFixed(5)},${lng.toFixed(5)}`;
+    const cached = routeGeoCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < GEO_CACHE_TTL_MS) {
+      return res.json({ success: true, found: true, cached: true, ...cached });
+    }
+
+    const qs = new URLSearchParams({
+      format: 'jsonv2',
+      lat: String(lat),
+      lon: String(lng),
+      addressdetails: '1',
+      zoom: '18',
+      'accept-language': 'pt-BR'
+    });
+
+    const osmRes = await fetch(`https://nominatim.openstreetmap.org/reverse?${qs.toString()}`, {
+      headers: {
+        'User-Agent': OSM_USER_AGENT,
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(9000)
+    });
+
+    if (!osmRes.ok) {
+      return res.json({ success: true, found: false, lat, lng, error: 'Não foi possível identificar o endereço neste ponto.' });
+    }
+
+    const json = await osmRes.json();
+    const addr = json?.address || {};
+    const rawCep = String(addr.postcode || '').replace(/\D/g, '').slice(0, 8);
+    const formattedCep = rawCep.length === 8 ? `${rawCep.slice(0, 5)}-${rawCep.slice(5)}` : '';
+    const road = String(addr.road || addr.pedestrian || addr.residential || addr.footway || '').trim();
+    const houseNumber = String(addr.house_number || '').trim();
+    const streetAddress = [road, houseNumber].filter(Boolean).join(', ');
+    const bairro = String(addr.suburb || addr.neighbourhood || addr.quarter || addr.city_district || '').trim();
+    const cidade = String(addr.city || addr.town || addr.village || addr.municipality || '').trim();
+    const ufRaw = String(addr['ISO3166-2-lvl4'] || '').replace(/^BR-/i, '').trim().toUpperCase();
+    const uf = /^[A-Z]{2}$/.test(ufRaw) ? ufRaw : String(addr.state_code || '').trim().toUpperCase().slice(0, 2);
+
+    const entry: GeoCacheEntry = {
+      lat,
+      lng,
+      resolvedAddress: String(json?.display_name || ''),
+      source: 'openstreetmap-reverse',
+      cep: formattedCep,
+      address: streetAddress,
+      bairro,
+      cidade,
+      uf,
+      ts: Date.now()
+    };
+
+    routeGeoCache.set(cacheKey, entry);
+    if (routeGeoCache.size > 1500) {
+      const oldestKey = routeGeoCache.keys().next().value;
+      if (oldestKey) routeGeoCache.delete(oldestKey);
+    }
+
+    return res.json({ success: true, found: true, cached: false, ...entry });
+  } catch (err: any) {
+    return res.status(500).json({ error: 'Falha ao consultar endereço do ponto: ' + (err?.message || err) });
+  }
+});
+
+function buildStraightFallback(points: Array<{ lat: number; lng: number }>) {
+  let totalDist = 0;
+  const legs: Array<{ distanceMeters: number; durationSeconds: number }> = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const d = haversineMeters(points[i].lat, points[i].lng, points[i + 1].lat, points[i + 1].lng);
+    totalDist += d;
+    legs.push({ distanceMeters: Math.round(d), durationSeconds: Math.round((d / 1000 / 35) * 3600) });
+  }
+  return {
+    coordinates: points.map(p => [p.lat, p.lng] as [number, number]),
+    distanceMeters: Math.round(totalDist),
+    durationSeconds: Math.round((totalDist / 1000 / 35) * 3600),
+    isFallback: true,
+    legs
+  };
+}
+
+app.post('/api/routes/calculate', async (req: Request, res: Response) => {
+  const rawPoints = Array.isArray(req.body?.points) ? req.body.points : [];
+  const points = rawPoints
+    .map((p: any) => ({ lat: Number(p?.lat), lng: Number(p?.lng) }))
+    .filter((p: { lat: number; lng: number }) => Number.isFinite(p.lat) && Number.isFinite(p.lng))
+    .slice(0, 60);
+
+  if (points.length < 2) {
+    return res.status(400).json({ error: 'Informe ao menos 2 pontos com coordenadas para calcular a rota.' });
+  }
+
+  try {
+    const coordStr = points.map((p: { lat: number; lng: number }) => `${p.lng},${p.lat}`).join(';');
+    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson&steps=false`;
+    const osrmRes = await fetch(osrmUrl, {
+      headers: { 'User-Agent': OSM_USER_AGENT, Accept: 'application/json' },
+      signal: AbortSignal.timeout(10000)
+    });
+
+    if (osrmRes.ok) {
+      const json = await osrmRes.json();
+      const route = json?.routes?.[0];
+      if (route && Array.isArray(route.geometry?.coordinates)) {
+        const coordinates: Array<[number, number]> = route.geometry.coordinates.map(
+          (pair: [number, number]) => [Number(pair[1]), Number(pair[0])]
+        );
+        const legs = Array.isArray(route.legs)
+          ? route.legs.map((leg: any) => ({
+              distanceMeters: Math.round(Number(leg?.distance || 0)),
+              durationSeconds: Math.round(Number(leg?.duration || 0))
+            }))
+          : [];
+        return res.json({
+          success: true,
+          route: {
+            coordinates,
+            distanceMeters: Math.round(Number(route.distance || 0)),
+            durationSeconds: Math.round(Number(route.duration || 0)),
+            isFallback: false,
+            legs
+          }
+        });
+      }
+    }
+
+    return res.json({ success: true, route: buildStraightFallback(points) });
+  } catch {
+    return res.json({ success: true, route: buildStraightFallback(points) });
+  }
+});
+
+app.post('/api/routes/optimize', async (req: Request, res: Response) => {
+  const rawPoints = Array.isArray(req.body?.points) ? req.body.points : [];
+  const points = rawPoints
+    .map((p: any) => ({ lat: Number(p?.lat), lng: Number(p?.lng) }))
+    .filter((p: { lat: number; lng: number }) => Number.isFinite(p.lat) && Number.isFinite(p.lng))
+    .slice(0, 50);
+
+  if (points.length < 3) {
+    return res.json({
+      success: true,
+      order: points.map((_: unknown, idx: number) => idx),
+      isFallback: false
+    });
+  }
+
+  try {
+    const coordStr = points.map((p: { lat: number; lng: number }) => `${p.lng},${p.lat}`).join(';');
+    const tripUrl = `https://router.project-osrm.org/trip/v1/driving/${coordStr}?source=first&roundtrip=false&overview=false`;
+    const osrmRes = await fetch(tripUrl, {
+      headers: { 'User-Agent': OSM_USER_AGENT, Accept: 'application/json' },
+      signal: AbortSignal.timeout(10000)
+    });
+
+    if (osrmRes.ok) {
+      const json = await osrmRes.json();
+      if (json?.code === 'Ok' && Array.isArray(json.waypoints) && json.waypoints.length === points.length) {
+        const order = json.waypoints
+          .map((wp: any, originalIndex: number) => ({
+            originalIndex,
+            tripIndex: Number(wp?.waypoint_index ?? originalIndex)
+          }))
+          .sort((a: any, b: any) => a.tripIndex - b.tripIndex)
+          .map((x: any) => x.originalIndex);
+        return res.json({ success: true, order, isFallback: false });
+      }
+    }
+  } catch {
+    // fallback below
+  }
+
+  // Fallback: Nearest-neighbor heuristic keeping index 0 (departure) fixed
+  const visited = new Set<number>([0]);
+  const order = [0];
+  let current = 0;
+  while (order.length < points.length) {
+    let bestIdx = -1;
+    let bestDist = Infinity;
+    for (let i = 1; i < points.length; i++) {
+      if (visited.has(i)) continue;
+      const d = haversineMeters(points[current].lat, points[current].lng, points[i].lat, points[i].lng);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx === -1) break;
+    visited.add(bestIdx);
+    order.push(bestIdx);
+    current = bestIdx;
+  }
+  return res.json({ success: true, order, isFallback: true });
+});
+
+// Same-origin map tile proxy with cache + automatic fallback (OSM -> Carto -> Esri)
+interface TileCacheEntry {
+  buffer: Buffer;
+  contentType: string;
+  ts: number;
+}
+
+const routeTileCache = new Map<string, TileCacheEntry>();
+const TILE_CACHE_TTL_MS = 1000 * 60 * 60 * 12; // 12h
+const TILE_CACHE_MAX_ENTRIES = 500;
+
+function getTileUpstreamUrls(style: string, z: number, x: number, y: number): string[] {
+  const osmUrl = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+  const esriStreetUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`;
+  const esriSatUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
+
+  if (style === 'voyager') return [esriStreetUrl, osmUrl];
+  if (style === 'satellite') return [esriSatUrl, esriStreetUrl];
+  return [osmUrl, esriStreetUrl];
+}
+
+app.get('/api/routes/tiles/:style/:z/:x/:y', async (req: Request, res: Response) => {
+  const style = String(req.params.style || 'osm').toLowerCase();
+  const z = Number.parseInt(String(req.params.z || ''), 10);
+  const x = Number.parseInt(String(req.params.x || ''), 10);
+  const yRaw = String(req.params.y || '').replace(/\.png$/i, '');
+  const y = Number.parseInt(yRaw, 10);
+
+  if (
+    !['osm', 'voyager', 'satellite'].includes(style) ||
+    !Number.isInteger(z) || z < 0 || z > 19 ||
+    !Number.isInteger(x) || !Number.isInteger(y)
+  ) {
+    return res.status(400).send('Invalid tile coordinates');
+  }
+
+  const maxIndex = 2 ** z;
+  if (x < 0 || x >= maxIndex || y < 0 || y >= maxIndex) {
+    return res.status(400).send('Tile index out of range');
+  }
+
+  const cacheKey = `${style}/${z}/${x}/${y}`;
+  const cached = routeTileCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < TILE_CACHE_TTL_MS) {
+    res.setHeader('Content-Type', cached.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.send(cached.buffer);
+  }
+
+  const candidates = getTileUpstreamUrls(style, z, x, y);
+  for (const upstream of candidates) {
+    try {
+      const tileRes = await fetch(upstream, {
+        headers: {
+          'User-Agent': OSM_USER_AGENT,
+          Accept: 'image/png,image/jpeg,image/webp,*/*'
+        },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!tileRes.ok) continue;
+      const contentType = tileRes.headers.get('content-type') || '';
+      if (!contentType.startsWith('image/')) continue;
+
+      const arrBuf = await tileRes.arrayBuffer();
+      const buffer = Buffer.from(arrBuf);
+      if (buffer.length < 100) continue;
+
+      if (routeTileCache.size >= TILE_CACHE_MAX_ENTRIES) {
+        const oldestKey = routeTileCache.keys().next().value;
+        if (oldestKey) routeTileCache.delete(oldestKey);
+      }
+      routeTileCache.set(cacheKey, { buffer, contentType, ts: Date.now() });
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.send(buffer);
+    } catch {
+      // try next upstream provider
+    }
+  }
+
+  return res.status(502).send('Tile unavailable');
 });
 
 // -------------------------------------------------------------

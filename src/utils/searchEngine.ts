@@ -2,22 +2,31 @@ import { DataRow, RecordCategory, SearchResultItem, ClientPrintFields, ClientExt
 
 export const fields: Record<RecordCategory, string[]> = {
   produtos: ['Código', 'Descrição', 'Preço', 'Estoque', 'Unidade', 'Categoria', 'Marca', 'Código de Barras'],
-  clientes: ['Código', 'Razão Social', 'Nome Fantasia', 'CNPJ', 'Telefone', 'Endereço', 'Bairro', 'Cidade', 'UF', 'Vendedor', 'Limite de Crédito']
+  clientes: ['Código', 'Razão Social', 'Nome Fantasia', 'CNPJ', 'Telefone', 'CEP', 'Endereço', 'Bairro', 'Cidade', 'UF', 'Vendedor', 'Limite de Crédito']
 };
 
 export const aliases: Record<string, string[]> = {
-  'Código': ['Código', 'CODIGO', 'CÓDIGO', 'COD', 'ID', 'ID CLIENTE', 'COD CLIENTE', 'CODIGO CLIENTE', 'COD PRODUTO', 'ID PRODUTO'],
+  'Código': [
+    'Código', 'CODIGO', 'CÓDIGO', 'Cód.', 'Cod.', 'COD.', 'COD',
+    'ID', 'ID CLIENTE', 'ID_CLIENTE', 'ID DO CLIENTE',
+    'COD CLIENTE', 'COD. CLIENTE', 'COD_CLIENTE', 'COD CLI', 'COD. CLI', 'COD. CLI.', 'COD_CLI',
+    'CODIGO CLIENTE', 'CÓDIGO CLIENTE', 'CODIGO DO CLIENTE', 'CÓDIGO DO CLIENTE', 'CODIGO_CLIENTE',
+    'Cód. Cliente', 'CODIGO INTERNO', 'CÓDIGO INTERNO',
+    'COD PRODUTO', 'COD. PRODUTO', 'CODIGO PRODUTO', 'CÓDIGO PRODUTO', 'ID PRODUTO',
+    'MATRICULA', 'MATRÍCULA'
+  ],
   'Descrição': ['Descrição', 'DESCRIÇÃO', 'DESCRICAO', 'Produto', 'PRODUTO', 'Nome', 'NOME', 'Nome do Produto', 'DESCRIÇÃO DO PRODUTO'],
   'Preço': ['Preço', 'PREÇO', 'PRECO', 'Preço Venda', 'PREÇO VENDA', 'VALOR', 'Valor'],
   'Estoque': ['Estoque', 'ESTOQUE', 'Qtd', 'QTD', 'Quantidade', 'QUANTIDADE'],
   'Unidade': ['Unidade', 'UNIDADE', 'UN', 'UND'],
   'Categoria': ['Categoria', 'CATEGORIA', 'Grupo', 'GRUPO'],
   'Marca': ['Marca', 'MARCA'],
-  'Código de Barras': ['Código de Barras', 'CODIGO DE BARRAS', 'EAN', 'GTIN', 'BARRAS'],
-  'Razão Social': ['Razão Social', 'RAZÃO SOCIAL', 'RAZAO SOCIAL', 'Cliente', 'CLIENTE', 'Nome', 'NOME', 'Empresa', 'EMPRESA'],
+  'Código de Barras': ['Código de Barras', 'CODIGO DE BARRAS', 'COD BARRAS', 'COD. BARRAS', 'EAN', 'EAN-13', 'EAN13', 'GTIN', 'BARRAS'],
+  'Razão Social': ['Razão Social', 'RAZÃO SOCIAL', 'RAZAO SOCIAL', 'Cliente', 'CLIENTE', 'Nome', 'NOME', 'Nome/Razão Social', 'Nome / Razão Social', 'Empresa', 'EMPRESA'],
   'Nome Fantasia': ['Nome Fantasia', 'NOME FANTASIA', 'Fantasia', 'FANTASIA'],
   'CNPJ': ['CNPJ', 'CPF/CNPJ', 'CPF', 'DOCUMENTO', 'DOCUMENTO FISCAL'],
-  'Telefone': ['Telefone', 'TELEFONE', 'Fone', 'FONE', 'Celular', 'CELULAR'],
+  'Telefone': ['Telefone', 'TELEFONE', 'Fone', 'FONE', 'Celular', 'CELULAR', 'WhatsApp', 'WHATSAPP'],
+  'CEP': ['CEP', 'Cep', 'cep', 'C.E.P.', 'CEP ENTREGA', 'CEP CLIENTE', 'Código Postal', 'CODIGO POSTAL', 'CÓDIGO POSTAL', 'COD POSTAL', 'COD. POSTAL'],
   'Endereço': ['Endereço', 'ENDEREÇO', 'ENDERECO', 'Logradouro', 'LOGRADOURO', 'Rua', 'RUA', 'Avenida', 'AVENIDA'],
   'Bairro': ['Bairro', 'BAIRRO', 'Bairro/Distrito', 'BAIRRO/DISTRITO', 'Distrito', 'DISTRITO'],
   'Cidade': ['Cidade', 'CIDADE', 'Município', 'MUNICIPIO', 'MUNICÍPIO'],
@@ -46,6 +55,25 @@ export const norm = (v: any): string =>
     .trim();
 
 export const compact = (v: any): string => norm(v).replace(/[^a-z0-9]/g, '');
+
+const _normKeyCache = new Map<string, string>();
+function normKey(k: string): string {
+  let cached = _normKeyCache.get(k);
+  if (cached !== undefined) return cached;
+  cached = norm(k).replace(/[^a-z0-9]+/g, ' ').trim();
+  if (_normKeyCache.size > 1000) _normKeyCache.clear();
+  _normKeyCache.set(k, cached);
+  return cached;
+}
+
+function keyMatchesAlias(rawKey: string, alias: string): 'exact' | 'none' {
+  const nk = normKey(rawKey);
+  const na = normKey(alias);
+  if (!nk || !na) return 'none';
+  // Strict normalized equality prevents catastrophic cross-column collisions
+  // (e.g. 'Código' <-> 'Código Postal' (CEP), 'Código' <-> 'Código de Barras', 'Nome' <-> 'Nome Fantasia', 'VEND' <-> 'Preço Venda')
+  return nk === na ? 'exact' : 'none';
+}
 
 export function allowedStatus(s: unknown): boolean {
   const raw = Array.isArray(s) ? s.map(v => String(v ?? '')).join(' ') : String(s ?? '');
@@ -169,13 +197,15 @@ export function buildHeaders(rows: DataRow[], metaHeaders?: string[]): string[] 
 }
 
 export function valueByLabels(row: DataRow, labels: string[]): string {
-  const keys = Object.keys(row || {});
-  const wanted = labels.map(normalize);
-  let k = keys.find(x => wanted.includes(normalize(x)));
-  if (!k) {
-    k = keys.find(x => wanted.some(w => normalize(x).includes(w) || w.includes(normalize(x))));
+  const all = Object.keys(row || {}).filter(k => !k.startsWith('_'));
+  for (const a of labels) {
+    const exact = all.find(k => keyMatchesAlias(k, a) === 'exact');
+    if (exact) {
+      const val = String(row[exact] ?? '').trim();
+      if (val) return val;
+    }
   }
-  return k ? String(row[k] ?? '').trim() : '';
+  return '';
 }
 
 export function calculateRelevance(query: string, value: string): number {
@@ -250,8 +280,10 @@ export function scoreRow(row: DataRow, cat: RecordCategory, query: string): Sear
   }
   if (!final) return null;
 
-  const nq = final.toLowerCase().trim();
+  const nq = normalize(final);
   const cq = nq.replace(/[^a-z0-9]/g, '');
+  const cqStripped = /^\d+$/.test(cq) ? cq.replace(/^0+(?=\d)/, '') : '';
+  const queryWords = cat === 'clientes' ? nq.split(' ').filter(Boolean) : [];
   let max = 0;
   const matched: { field: string; value: string; score: number }[] = [];
   const keys = Object.keys(row).filter(k => !k.startsWith('_'));
@@ -263,14 +295,22 @@ export function scoreRow(row: DataRow, cat: RecordCategory, query: string): Sear
     if (cat === 'produtos') {
       s = calculateRelevance(final, val);
     } else {
-      const nv = val.toLowerCase().trim();
+      const nv = normalize(val);
       const cv = nv.replace(/[^a-z0-9]/g, '');
-      if (nv === nq) s = 100;
-      else if (cq && cv === cq) s = 95;
-      else if (nv.startsWith(nq)) s = 80;
-      else if (cq && cv.startsWith(cq)) s = 75;
-      else if (nv.includes(nq)) s = 50;
-      else if (cq && cv.includes(cq)) s = 45;
+      const cvStripped = /^\d+$/.test(cv) ? cv.replace(/^0+(?=\d)/, '') : '';
+      const isCodeCol = aliases['Código'].some(a => keyMatchesAlias(h, a) === 'exact');
+      const isCnpjCol = aliases['CNPJ'].some(a => keyMatchesAlias(h, a) === 'exact');
+      const bonus = isCodeCol ? 20 : isCnpjCol ? 15 : 0;
+
+      if (nv === nq) s = 100 + bonus;
+      else if (cq && cv === cq) s = 96 + bonus;
+      else if (isCodeCol && cqStripped && cvStripped === cqStripped) s = 118;
+      else if (nv.startsWith(nq)) s = 84 + bonus;
+      else if (cq && cv.startsWith(cq)) s = 80 + bonus;
+      else if (isCodeCol && cqStripped && cvStripped.startsWith(cqStripped)) s = 98;
+      else if (nv.includes(nq)) s = 60 + Math.min(bonus, 12);
+      else if (cq && cv.includes(cq)) s = 54 + Math.min(bonus, 12);
+      else if (queryWords.length > 1 && queryWords.every(w => nv.includes(w))) s = 58;
     }
     if (s > 0) {
       max = Math.max(max, s);
@@ -295,7 +335,19 @@ export function getProductCode(r: DataRow, prodHeaders: string[] = []): string {
 }
 
 export function getClientCode(r: DataRow, clientHeaders: string[] = []): string {
-  return valueByLabels(r, ['Código', 'CODIGO', 'CÓDIGO', 'COD', 'ID', 'ID CLIENTE', 'COD CLIENTE']) || String(r[clientHeaders[1]] ?? r['Código'] ?? '');
+  const fromAlias = valueByLabels(r, aliases['Código']);
+  if (fromAlias) return fromAlias;
+  const fallbackKey = clientHeaders[1];
+  if (fallbackKey && !fallbackKey.startsWith('_')) {
+    const isOtherKnownField = ['CEP', 'CNPJ', 'Razão Social', 'Nome Fantasia', 'Telefone', 'Endereço', 'Bairro', 'Cidade', 'UF', 'Vendedor', 'Limite de Crédito'].some(
+      field => aliases[field]?.some(a => keyMatchesAlias(fallbackKey, a) === 'exact')
+    );
+    if (!isOtherKnownField) {
+      const val = String(r[fallbackKey] ?? '').trim();
+      if (val) return val;
+    }
+  }
+  return String(r['Código'] ?? '').trim();
 }
 
 export function getName(item: { category: RecordCategory; record: DataRow }, prodHeaders: string[] = [], clientHeaders: string[] = []): string {
@@ -313,7 +365,10 @@ export function clientExtras(r: DataRow): ClientExtraFields {
   const cnpj = valueByLabels(r, ['CNPJ', 'CPF/CNPJ', 'CPF', 'DOCUMENTO']);
   const bairro = valueByLabels(r, ['Bairro', 'BAIRRO', 'Bairro/Distrito', 'BAIRRO/DISTRITO', 'Distrito', 'DISTRITO']);
   const fantasia = valueByLabels(r, ['Nome Fantasia', 'NOME FANTASIA', 'Fantasia', 'FANTASIA']);
-  return { cnpj, bairro, fantasia };
+  const cep = valueByLabels(r, ['CEP', 'Cep', 'cep', 'C.E.P.', 'Código Postal', 'CODIGO POSTAL']);
+  const cidade = valueByLabels(r, ['Cidade', 'CIDADE', 'Município', 'MUNICIPIO', 'MUNICÍPIO']);
+  const uf = valueByLabels(r, ['UF', 'Estado', 'ESTADO']);
+  return { cnpj, bairro, fantasia, cep, cidade, uf };
 }
 
 export function highlightText(text: string, q: string): string {
@@ -342,6 +397,9 @@ export function clientFields(item: { record: DataRow }, clientHeaders: string[] 
     cnpj: findValue(r, h, ['CNPJ', 'CPF/CNPJ', 'CPF', 'DOCUMENTO'], 2) || String(r['CNPJ'] || ''),
     address: findValue(r, h, ['ENDEREÇO', 'ENDERECO', 'LOGRADOURO', 'RUA', 'AVENIDA'], 3) || String(r['Endereço'] || ''),
     bairro: findValue(r, h, ['BAIRRO', 'BAIRRO/DISTRITO', 'DISTRITO'], 4) || String(r['Bairro'] || ''),
+    cep: valueByLabels(r, ['CEP', 'Cep', 'cep', 'C.E.P.', 'Código Postal', 'CODIGO POSTAL']),
+    cidade: valueByLabels(r, ['Cidade', 'CIDADE', 'Município', 'MUNICIPIO', 'MUNICÍPIO']),
+    uf: valueByLabels(r, ['UF', 'Estado', 'ESTADO']),
     vendedor: findValue(r, h, ['VENDEDOR', 'VEND', 'REPRESENTANTE', 'VENDEDOR(A)', 'CONSULTOR', 'ATENDENTE'], 9) || String(r['Vendedor'] || ''),
     date: new Date().toLocaleDateString('pt-BR')
   };
@@ -724,11 +782,15 @@ export async function triggerPrintCard(
 
 export function rowValue(row: DataRow, label: string): string {
   const keys = aliases[label] || [label];
-  const all = Object.keys(row || {});
-  const exact = all.find(k => keys.some(a => norm(k) === norm(a)));
-  if (exact) return String(row[exact] ?? '').trim();
-  const partial = all.find(k => keys.some(a => norm(k).includes(norm(a)) || norm(a).includes(norm(k))));
-  return partial ? String(row[partial] ?? '').trim() : '';
+  const all = Object.keys(row || {}).filter(k => !k.startsWith('_'));
+  for (const a of keys) {
+    const exact = all.find(k => keyMatchesAlias(k, a) === 'exact');
+    if (exact) {
+      const val = String(row[exact] ?? '').trim();
+      if (val) return val;
+    }
+  }
+  return '';
 }
 
 export function rowName(row: DataRow, recordCat: RecordCategory): string {
@@ -791,12 +853,161 @@ export function generateSearchTokens(data: Record<string, any>): string[] {
 
 export function findExistingKey(obj: Record<string, any>, label: string): string {
   const keys = aliases[label] || [label];
-  const ks = Object.keys(obj || {});
-  return (
-    ks.find(k => keys.some(a => norm(k) === norm(a))) ||
-    ks.find(k => keys.some(a => norm(k).includes(norm(a)) || norm(a).includes(norm(k)))) ||
-    label
-  );
+  const ks = Object.keys(obj || {}).filter(k => !k.startsWith('_'));
+  for (const a of keys) {
+    const exact = ks.find(k => keyMatchesAlias(k, a) === 'exact');
+    if (exact) return exact;
+  }
+  return label;
+}
+
+// Unified pre-indexed client search (shared across routes & fast client pickers)
+export interface IndexedClientRecord {
+  row: DataRow;
+  code: string;
+  name: string;
+  fantasia: string;
+  cnpj: string;
+  bairro: string;
+  cidade: string;
+  uf: string;
+  cep: string;
+  codeNorm: string;
+  codeCompact: string;
+  codeStripped: string;
+  cnpjCompact: string;
+  nameNorm: string;
+  fantasiaNorm: string;
+  locationNorm: string;
+  phoneCompact: string;
+  cepCompact: string;
+  allNorm: string;
+  allCompact: string;
+}
+
+export function buildClientSearchIndex(
+  rows: DataRow[],
+  clientHeaders: string[] = []
+): IndexedClientRecord[] {
+  return rows.map(row => {
+    const code = getClientCode(row, clientHeaders);
+    const name = getName({ category: 'clientes', record: row }, [], clientHeaders);
+    const fantasia = valueByLabels(row, aliases['Nome Fantasia']);
+    const cnpj = valueByLabels(row, aliases['CNPJ']);
+    const phone = valueByLabels(row, aliases['Telefone']);
+    const bairro = valueByLabels(row, aliases['Bairro']);
+    const cidade = valueByLabels(row, aliases['Cidade']);
+    const uf = valueByLabels(row, aliases['UF']).toUpperCase();
+    const cep = valueByLabels(row, aliases['CEP']);
+    const codeCompact = compact(code);
+    const codeStripped = codeCompact.replace(/^0+(?=\d)/, '');
+
+    const rawAll = Object.entries(row)
+      .filter(([k]) => !k.startsWith('_'))
+      .map(([, v]) => String(v ?? ''))
+      .join(' ');
+    const allNorm = normalize(rawAll);
+
+    return {
+      row,
+      code,
+      name,
+      fantasia,
+      cnpj,
+      bairro,
+      cidade,
+      uf,
+      cep,
+      codeNorm: normalize(code),
+      codeCompact,
+      codeStripped,
+      cnpjCompact: compact(cnpj),
+      nameNorm: normalize(name),
+      fantasiaNorm: normalize(fantasia),
+      locationNorm: normalize([bairro, cidade, uf].filter(Boolean).join(' ')),
+      phoneCompact: compact(phone),
+      cepCompact: compact(cep),
+      allNorm,
+      allCompact: allNorm.replace(/\s+/g, '')
+    };
+  });
+}
+
+export function searchIndexedClients(
+  index: IndexedClientRecord[],
+  query: string,
+  maxResults = 25
+): { total: number; items: IndexedClientRecord[] } {
+  const q = String(query || '').trim();
+  if (!q) return { total: 0, items: [] };
+  const nq = normalize(q);
+  const cq = nq.replace(/[^a-z0-9]/g, '');
+  const cqStripped = /^\d+$/.test(cq) ? cq.replace(/^0+(?=\d)/, '') : '';
+  const words = nq.split(' ').filter(Boolean);
+  if (!nq && !cq) return { total: 0, items: [] };
+
+  const scored: { item: IndexedClientRecord; score: number }[] = [];
+  for (let i = 0; i < index.length; i++) {
+    const it = index[i];
+    let best = 0;
+
+    // 1. Code (exact, leading-zero-insensitive, prefix, substring)
+    if (it.codeCompact) {
+      if (it.codeNorm === nq || it.codeCompact === cq) best = 130;
+      else if (cqStripped && it.codeStripped === cqStripped) best = 128;
+      else if (it.codeNorm.startsWith(nq) || it.codeCompact.startsWith(cq)) best = Math.max(best, 114);
+      else if (cqStripped && it.codeStripped.startsWith(cqStripped)) best = Math.max(best, 110);
+      else if (it.codeNorm.includes(nq) || it.codeCompact.includes(cq)) best = Math.max(best, 96);
+    }
+
+    // 2. CNPJ / CPF
+    if (best < 125 && it.cnpjCompact && cq) {
+      if (it.cnpjCompact === cq) best = 125;
+      else if (it.cnpjCompact.startsWith(cq)) best = Math.max(best, 108);
+      else if (it.cnpjCompact.includes(cq)) best = Math.max(best, 88);
+    }
+
+    // 3. Razão Social / Name (full phrase + multi-word AND)
+    if (best < 105 && it.nameNorm) {
+      if (it.nameNorm === nq) best = Math.max(best, 105);
+      else if (it.nameNorm.startsWith(nq)) best = Math.max(best, 92);
+      else if (it.nameNorm.includes(nq)) best = Math.max(best, 80);
+      else if (words.length > 1 && words.every(w => it.nameNorm.includes(w))) best = Math.max(best, 76);
+    }
+
+    // 4. Nome Fantasia
+    if (best < 98 && it.fantasiaNorm) {
+      if (it.fantasiaNorm === nq) best = Math.max(best, 98);
+      else if (it.fantasiaNorm.startsWith(nq)) best = Math.max(best, 86);
+      else if (it.fantasiaNorm.includes(nq)) best = Math.max(best, 72);
+      else if (words.length > 1 && words.every(w => it.fantasiaNorm.includes(w))) best = Math.max(best, 68);
+    }
+
+    // 5. Location / Phone / CEP
+    if (best < 72) {
+      if (it.locationNorm && (it.locationNorm.includes(nq) || (words.length > 1 && words.every(w => it.locationNorm.includes(w))))) {
+        best = Math.max(best, 68);
+      }
+      if (cq && it.phoneCompact && it.phoneCompact.includes(cq)) best = Math.max(best, 66);
+      if (cq && it.cepCompact && it.cepCompact.includes(cq)) best = Math.max(best, 64);
+    }
+
+    // 6. Full-row fallback (catches any unexpected column header or multi-word query across fields)
+    if (best === 0) {
+      if (cq && it.allCompact.includes(cq)) best = 48;
+      else if (words.length > 1 && words.every(w => it.allNorm.includes(w))) best = 44;
+    }
+
+    if (best > 0) {
+      scored.push({ item: it, score: best });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  return {
+    total: scored.length,
+    items: scored.slice(0, maxResults).map(s => s.item)
+  };
 }
 
 // Sample fallback database for instantaneous testing and demonstration

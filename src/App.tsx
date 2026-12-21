@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { Route as RouteIcon, Check } from 'lucide-react';
 import {
   DataRow,
   CategoryType,
@@ -6,7 +7,9 @@ import {
   ClientPrintFields,
   RecordCategory,
   UserAccessMode,
-  SupportMessageRecord
+  SupportMessageRecord,
+  DeliveryRoute,
+  DeliveryDeparturePoint
 } from './types';
 import {
   scoreRow,
@@ -56,9 +59,19 @@ import { RecordModal } from './components/RecordModal';
 import { OsintTool } from './components/OsintTool';
 import { IdentificacaoView } from './components/IdentificacaoView';
 import { ControlePedidosView } from './components/ControlePedidosView';
+import { RotasEntregaView } from './components/RotasEntregaView';
 import { SupportModal, SupportModalTab, parseSupportDoc } from './components/SupportModal';
 import { RegisterOrderModal, RegisterClientTarget } from './components/RegisterOrderModal';
 import { fetchCurrentOrderControl } from './utils/orderControlService';
+import {
+  buildStopFromClientRecord,
+  createNewRouteObject,
+  deleteDeliveryRoute,
+  fetchDeliveryRoutes,
+  readActiveRouteId,
+  saveActiveRouteId,
+  saveDeliveryRoute
+} from './utils/deliveryRouteService';
 import {
   withInFlight,
   readCatalogCache,
@@ -162,6 +175,9 @@ export default function App() {
   const [registerTarget, setRegisterTarget] = useState<RegisterClientTarget | null>(null);
   const [pendingHybridPrint, setPendingHybridPrint] = useState<ClientPrintFields | null>(null);
   const [showRecordModal, setShowRecordModal] = useState(false);
+  const [editingClientRowForModal, setEditingClientRowForModal] = useState<DataRow | null>(null);
+  const [deliveryRoutes, setDeliveryRoutes] = useState<DeliveryRoute[]>([]);
+  const [activeRouteId, setActiveRouteId] = useState<string | null>(() => readActiveRouteId());
   const [showSupportModal, setShowSupportModal] = useState(false);
   const [supportModalTab, setSupportModalTab] = useState<SupportModalTab>('compose');
   const [mySupportMessages, setMySupportMessages] = useState<SupportMessageRecord[]>([]);
@@ -1233,6 +1249,152 @@ export default function App() {
   const isOsintOnly = currentUser?.accessMode === 'osint';
   const effectiveNavTab: MainNavTab = isOsintOnly ? 'osint' : activeNavTab;
 
+  // Load delivery routes for authenticated non-OSINT users
+  useEffect(() => {
+    if (!currentUser || currentUser.accessMode === 'osint') {
+      setDeliveryRoutes([]);
+      return;
+    }
+    let cancelled = false;
+    fetchDeliveryRoutes().then(list => {
+      if (cancelled) return;
+      setDeliveryRoutes(list);
+      setActiveRouteId(prev => {
+        if (prev && list.some(r => r.id === prev)) return prev;
+        const firstId = list[0]?.id || null;
+        saveActiveRouteId(firstId);
+        return firstId;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid, currentUser?.accessMode]);
+
+  const activeDeliveryRoute = useMemo(
+    () => deliveryRoutes.find(r => r.id === activeRouteId) || deliveryRoutes[0] || null,
+    [deliveryRoutes, activeRouteId]
+  );
+
+  const isClientInActiveRoute = useCallback(
+    (record: DataRow) => {
+      if (!activeDeliveryRoute) return false;
+      const code = getClientCode(record, clientHeaders);
+      return activeDeliveryRoute.stops.some(
+        s => (record._docId && s.clientDocId === record._docId) || (code && s.code === code)
+      );
+    },
+    [activeDeliveryRoute, clientHeaders]
+  );
+
+  const handleSelectDeliveryRoute = useCallback((routeId: string) => {
+    setActiveRouteId(routeId);
+    saveActiveRouteId(routeId);
+  }, []);
+
+  const handleCreateDeliveryRoute = useCallback(
+    async (name: string, departure: DeliveryDeparturePoint) => {
+      if (!currentUser?.isAdmin) {
+        showToast('Apenas administradores podem criar novas rotas.');
+        return;
+      }
+      const next = createNewRouteObject(name, currentUser.email, departure);
+      const result = await saveDeliveryRoute(next, currentUser.email);
+      setDeliveryRoutes(prev => [result.route, ...prev.filter(r => r.id !== result.route.id)]);
+      setActiveRouteId(result.route.id);
+      saveActiveRouteId(result.route.id);
+      showToast(
+        result.syncedRemote
+          ? `Rota "${result.route.name}" criada com sucesso!`
+          : `Rota "${result.route.name}" criada localmente.`
+      );
+    },
+    [currentUser, showToast]
+  );
+
+  const handleSaveDeliveryRoute = useCallback(
+    async (route: DeliveryRoute) => {
+      if (!currentUser) return;
+      const result = await saveDeliveryRoute(route, currentUser.email);
+      setDeliveryRoutes(prev =>
+        [result.route, ...prev.filter(r => r.id !== result.route.id)].sort((a, b) =>
+          String(b.updatedAt).localeCompare(String(a.updatedAt))
+        )
+      );
+      showToast(
+        result.syncedRemote
+          ? `Rota "${result.route.name}" salva.`
+          : `Rota salva localmente${result.error ? ` (${result.error})` : '.'}`
+      );
+    },
+    [currentUser, showToast]
+  );
+
+  const handleDeleteDeliveryRoute = useCallback(
+    async (routeId: string) => {
+      if (!currentUser?.isAdmin) {
+        showToast('Apenas administradores podem excluir rotas.');
+        return;
+      }
+      const result = await deleteDeliveryRoute(routeId);
+      setDeliveryRoutes(prev => {
+        const next = prev.filter(r => r.id !== routeId);
+        const nextId = next[0]?.id || null;
+        setActiveRouteId(nextId);
+        saveActiveRouteId(nextId);
+        return next;
+      });
+      showToast(result.deletedRemote ? 'Rota excluída.' : 'Rota removida localmente.');
+    },
+    [currentUser, showToast]
+  );
+
+  const handleAddClientToRoute = useCallback(
+    async (record: DataRow) => {
+      if (!currentUser || isOsintOnly) return;
+      const stop = buildStopFromClientRecord(record, clientHeaders);
+
+      if (!activeDeliveryRoute) {
+        if (!currentUser.isAdmin) {
+          showToast('Nenhuma rota aberta. Solicite ao ADM criar uma rota.');
+          return;
+        }
+        const autoRoute = createNewRouteObject(
+          `Rota ${new Date().toLocaleDateString('pt-BR')}`,
+          currentUser.email
+        );
+        autoRoute.stops = [stop];
+        const res = await saveDeliveryRoute(autoRoute, currentUser.email);
+        setDeliveryRoutes(prev => [res.route, ...prev]);
+        setActiveRouteId(res.route.id);
+        saveActiveRouteId(res.route.id);
+        showToast(`Rota criada e "${stop.name}" adicionado!`);
+        return;
+      }
+
+      const alreadyIn = activeDeliveryRoute.stops.some(
+        s => (record._docId && s.clientDocId === record._docId) || (stop.code && s.code === stop.code)
+      );
+      if (alreadyIn) {
+        showToast(`"${stop.name}" já está na rota "${activeDeliveryRoute.name}".`);
+        return;
+      }
+
+      const updatedRoute: DeliveryRoute = {
+        ...activeDeliveryRoute,
+        stops: [...activeDeliveryRoute.stops, stop]
+      };
+      const res = await saveDeliveryRoute(updatedRoute, currentUser.email);
+      setDeliveryRoutes(prev =>
+        [res.route, ...prev.filter(r => r.id !== res.route.id)].sort((a, b) =>
+          String(b.updatedAt).localeCompare(String(a.updatedAt))
+        )
+      );
+      showToast(`Adicionado à rota "${activeDeliveryRoute.name}" (${res.route.stops.length} parada(s)).`);
+    },
+    [currentUser, isOsintOnly, clientHeaders, activeDeliveryRoute, showToast]
+  );
+
   return (
     <>
       <GlobalLoader show={loader.show} title={loader.title} text={loader.text} />
@@ -1269,6 +1431,7 @@ export default function App() {
             isAdmin={currentUser.isAdmin}
             unreadSupportRepliesCount={unreadSupportRepliesCount}
             adminOpenTicketsCount={adminOpenTicketsCount}
+            activeRouteStopsCount={activeDeliveryRoute?.stops.length || 0}
             activeTab={effectiveNavTab}
             onTabChange={tab => {
               if (isOsintOnly) {
@@ -1284,7 +1447,10 @@ export default function App() {
               }
             }}
             onOpenRecordModal={() => {
-              if (!isOsintOnly) setShowRecordModal(true);
+              if (!isOsintOnly) {
+                setEditingClientRowForModal(null);
+                setShowRecordModal(true);
+              }
             }}
             onOpenSupport={() => {
               setSupportModalTab(
@@ -1429,6 +1595,31 @@ export default function App() {
                                   </button>
                                 )}
                                 <button
+                                  className={`small inline-flex items-center justify-center ${
+                                    isClientInActiveRoute(liveRecord)
+                                      ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300'
+                                      : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100'
+                                  }`}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    saveRecentClient(liveRecord);
+                                    handleAddClientToRoute(liveRecord);
+                                  }}
+                                  title={
+                                    isClientInActiveRoute(liveRecord)
+                                      ? 'Cliente já está na rota ativa'
+                                      : 'Adicionar cliente à lista de rota'
+                                  }
+                                  aria-label="Adicionar à rota"
+                                  type="button"
+                                >
+                                  {isClientInActiveRoute(liveRecord) ? (
+                                    <Check className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <RouteIcon className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                                <button
                                   className="small print"
                                   onClick={e => {
                                     e.stopPropagation();
@@ -1562,6 +1753,33 @@ export default function App() {
                                   )}
                                   {!isP && (
                                     <button
+                                      className={`small inline-flex items-center justify-center ${
+                                        isClientInActiveRoute(it.record)
+                                          ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300'
+                                          : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100'
+                                      }`}
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        saveRecentClient(it.record);
+                                        handleAddClientToRoute(it.record);
+                                      }}
+                                      title={
+                                        isClientInActiveRoute(it.record)
+                                          ? 'Cliente já está na rota ativa'
+                                          : 'Adicionar cliente à lista de rota'
+                                      }
+                                      aria-label="Adicionar à rota"
+                                      type="button"
+                                    >
+                                      {isClientInActiveRoute(it.record) ? (
+                                        <Check className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <RouteIcon className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  )}
+                                  {!isP && (
+                                    <button
                                       className="small print"
                                       data-print={i}
                                       onClick={e => {
@@ -1621,6 +1839,16 @@ export default function App() {
                                       <span
                                         dangerouslySetInnerHTML={{
                                           __html: highlightText(ex.bairro, searchQuery)
+                                        }}
+                                      />
+                                    </span>
+                                  )}
+                                  {ex.cep && (
+                                    <span>
+                                      CEP:{' '}
+                                      <span
+                                        dangerouslySetInnerHTML={{
+                                          __html: highlightText(ex.cep, searchQuery)
                                         }}
                                       />
                                     </span>
@@ -1727,6 +1955,31 @@ export default function App() {
               />
             </main>
           )}
+          {effectiveNavTab === 'rotas' && !isOsintOnly && (
+            <main className="w-full min-h-[calc(100vh-4rem)] print:min-h-0 print:p-0 print:m-0">
+              <RotasEntregaView
+                isAdmin={currentUser.isAdmin}
+                userEmail={currentUser.email}
+                clients={clients}
+                clientHeaders={clientHeaders}
+                routes={deliveryRoutes}
+                activeRouteId={activeDeliveryRoute?.id || null}
+                onSelectRoute={handleSelectDeliveryRoute}
+                onCreateRoute={handleCreateDeliveryRoute}
+                onSaveRoute={handleSaveDeliveryRoute}
+                onDeleteRoute={handleDeleteDeliveryRoute}
+                onEditClientCep={clientRow => {
+                  setEditingClientRowForModal(clientRow);
+                  setShowRecordModal(true);
+                }}
+                onBack={() => {
+                  setActiveNavTab('search');
+                  setTimeout(() => searchInputRef.current?.focus(), 150);
+                }}
+                onToast={showToast}
+              />
+            </main>
+          )}
         </div>
       )}
 
@@ -1734,10 +1987,15 @@ export default function App() {
       {!isOsintOnly && (
         <RecordModal
           show={showRecordModal}
-          onClose={() => setShowRecordModal(false)}
+          onClose={() => {
+            setShowRecordModal(false);
+            setEditingClientRowForModal(null);
+          }}
           products={products}
           clients={clients}
           currentUser={currentUser}
+          initialCategory={editingClientRowForModal ? 'clientes' : undefined}
+          initialEditRow={editingClientRowForModal}
           onSaveRecord={handleSaveRecord}
           onDeleteRecord={handleDeleteRecord}
           onToast={showToast}

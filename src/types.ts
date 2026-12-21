@@ -29,6 +29,9 @@ export interface ClientPrintFields {
   cnpj: string;
   address: string;
   bairro: string;
+  cep?: string;
+  cidade?: string;
+  uf?: string;
   vendedor: string;
   date: string;
 }
@@ -37,6 +40,9 @@ export interface ClientExtraFields {
   cnpj?: string;
   bairro?: string;
   fantasia?: string;
+  cep?: string;
+  cidade?: string;
+  uf?: string;
 }
 
 export type UserAccessMode = 'full' | 'osint';
@@ -144,3 +150,65 @@ export interface DailyOrderHistoryRecord extends DailyOrderControlData {
   archivedAt: string;
   filledCount: number;
 }
+
+export interface DeliveryDeparturePoint {
+  label: string;
+  address: string;
+  cep: string;
+  lat?: number | null;
+  lng?: number | null;
+  resolvedAddress?: string;
+}
+
+export type StopGeocodeStatus = 'idle' | 'loading' | 'found' | 'not_found' | 'error';
+export type StopPriority = 'alta' | 'normal' | 'baixa';
+
+export interface DeliveryRouteStop {
+  id: string;
+  clientDocId?: string;
+  code: string;
+  name: string;
+  fantasia?: string;
+  cnpj?: string;
+  phone?: string;
+  address: string;
+  cep: string;
+  bairro: string;
+  cidade: string;
+  uf: string;
+  obs?: string;
+  priority?: StopPriority;
+  scheduledTime?: string; // HH:mm
+  lat?: number | null;
+  lng?: number | null;
+  geocodeStatus?: StopGeocodeStatus;
+  geocodeSource?: string;
+  resolvedAddress?: string;
+}
+
+export interface DeliveryRoute {
+  id: string;
+  name: string;
+  dateKey: string;
+  driverName: string;
+  vehiclePlate: string;
+  vehicleHelper?: string;
+  notes?: string;
+  departure: DeliveryDeparturePoint;
+  stops: DeliveryRouteStop[];
+  totalDistanceMeters?: number | null;
+  totalDurationSeconds?: number | null;
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface RouteCalculationResult {
+  coordinates: Array<[number, number]>; // [lat, lng]
+  distanceMeters: number;
+  durationSeconds: number;
+  isFallback: boolean;
+  legs?: Array<{ distanceMeters: number; durationSeconds: number }>;
+}
+

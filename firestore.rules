@@ -226,6 +226,26 @@ service cloud.firestore {
     match /orderControlHistory/{docId} {
       allow read, write: if isAdminUser();
     }
+
+    match /deliveryRoutes/{routeId} {
+      allow read: if isAuthorizedUser();
+      allow create: if isAdminUser() &&
+        request.resource.data.keys().hasAll(['name', 'dateKey', 'stops', 'departure', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 140 &&
+        request.resource.data.stops is list &&
+        request.resource.data.stops.size() <= 80;
+      allow update: if isAuthorizedUser() &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.name is string &&
+        request.resource.data.name.size() > 0 &&
+        request.resource.data.name.size() <= 140 &&
+        request.resource.data.stops is list &&
+        request.resource.data.stops.size() <= 80;
+      allow delete: if isAdminUser();
+    }
   }
 }
 

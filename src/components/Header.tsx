@@ -1,8 +1,8 @@
 import React from 'react';
-import { ShieldCheck, FileText, Sun, Moon, LifeBuoy, MessageSquare, ClipboardList } from 'lucide-react';
+import { ShieldCheck, FileText, Sun, Moon, LifeBuoy, MessageSquare, ClipboardList, Plus, Route } from 'lucide-react';
 import { UserAccessMode } from '../types';
 
-export type MainNavTab = 'search' | 'osint' | 'identificacao' | 'controle_pedidos';
+export type MainNavTab = 'search' | 'osint' | 'identificacao' | 'controle_pedidos' | 'rotas';
 
 interface HeaderProps {
   userEmail: string;
@@ -10,6 +10,7 @@ interface HeaderProps {
   isAdmin?: boolean;
   unreadSupportRepliesCount?: number;
   adminOpenTicketsCount?: number;
+  activeRouteStopsCount?: number;
   activeTab: MainNavTab;
   onTabChange: (tab: MainNavTab) => void;
   onOpenRecordModal: () => void;
@@ -26,6 +27,7 @@ export const Header: React.FC<HeaderProps> = ({
   isAdmin = false,
   unreadSupportRepliesCount = 0,
   adminOpenTicketsCount = 0,
+  activeRouteStopsCount = 0,
   activeTab,
   onTabChange,
   onOpenRecordModal,
@@ -37,6 +39,12 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const isDark = theme === 'dark';
   const isOsintOnly = accessMode === 'osint';
+  const iconBtnBase =
+    'relative h-8 w-8 sm:h-9 sm:w-9 inline-flex items-center justify-center rounded-lg border transition shrink-0 cursor-pointer';
+  const iconBtnInactive =
+    'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600 hover:text-blue-600 dark:hover:text-blue-400';
+  const iconBtnActive =
+    'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-500/20';
 
   return (
     <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 transition-colors print:hidden">
@@ -71,16 +79,16 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         {/* Right Action Buttons */}
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             id="themeToggleBtn"
             type="button"
             onClick={onToggleTheme}
             title={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
             aria-label={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
-            className="h-8 w-8 sm:h-9 sm:w-9 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-amber-400 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-200 dark:hover:border-slate-600 transition shrink-0 cursor-pointer"
+            className={`${iconBtnBase} bg-white dark:bg-slate-800 text-slate-600 dark:text-amber-400 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600`}
           >
-            {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            {isDark ? <Sun className="w-4 h-4 shrink-0" /> : <Moon className="w-4 h-4 shrink-0" />}
           </button>
 
           <button
@@ -88,23 +96,10 @@ export const Header: React.FC<HeaderProps> = ({
             type="button"
             onClick={() => onTabChange(isOsintOnly ? 'osint' : activeTab === 'osint' ? 'search' : 'osint')}
             title="Inteligência Cadastral (OSINT)"
-            className={`h-8 sm:h-9 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition cursor-pointer ${
-              activeTab === 'osint' || isOsintOnly
-                ? 'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-500/20'
-                : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600 hover:text-blue-600 dark:hover:text-blue-400'
-            }`}
+            aria-label="Inteligência Cadastral (OSINT)"
+            className={`${iconBtnBase} ${activeTab === 'osint' || isOsintOnly ? iconBtnActive : iconBtnInactive}`}
           >
-            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden md:inline">Inteligência Cadastral</span>
-            <span
-              className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider ${
-                activeTab === 'osint' || isOsintOnly
-                  ? 'bg-white/20 text-white'
-                  : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800'
-              }`}
-            >
-              OSINT
-            </span>
+            <ShieldCheck className="w-4 h-4 shrink-0" />
           </button>
 
           {!isOsintOnly && (
@@ -118,38 +113,52 @@ export const Header: React.FC<HeaderProps> = ({
                   }
                   title="Controle de Pedidos (Planilha 60 linhas — ADM)"
                   aria-label="Controle de Pedidos"
-                  className={`h-8 sm:h-9 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition cursor-pointer ${
-                    activeTab === 'controle_pedidos'
-                      ? 'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-500/20'
-                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600 hover:text-blue-600 dark:hover:text-blue-400'
-                  }`}
+                  className={`${iconBtnBase} ${activeTab === 'controle_pedidos' ? iconBtnActive : iconBtnInactive}`}
                 >
-                  <ClipboardList className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden lg:inline">Pedidos</span>
+                  <ClipboardList className="w-4 h-4 shrink-0" />
                 </button>
               )}
+
+              <button
+                id="rotasBtn"
+                type="button"
+                onClick={() => onTabChange(activeTab === 'rotas' ? 'search' : 'rotas')}
+                title={
+                  activeRouteStopsCount > 0
+                    ? `Rotas de Entrega (${activeRouteStopsCount} parada(s) na rota ativa)`
+                    : 'Rotas de Entrega e Romaneio'
+                }
+                aria-label="Rotas de Entrega"
+                className={`${iconBtnBase} ${activeTab === 'rotas' ? iconBtnActive : iconBtnInactive}`}
+              >
+                <Route className="w-4 h-4 shrink-0" />
+                {activeRouteStopsCount > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[17px] h-[17px] px-1 rounded-md bg-blue-600 border border-white dark:border-slate-900 text-white text-[10px] font-black tabular-nums flex items-center justify-center shadow-sm">
+                    {activeRouteStopsCount > 99 ? '99+' : activeRouteStopsCount}
+                  </span>
+                )}
+              </button>
 
               <button
                 id="identificacaoBtn"
                 type="button"
                 onClick={() => onTabChange(activeTab === 'identificacao' ? 'search' : 'identificacao')}
-                className={`h-8 sm:h-9 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center gap-1 sm:gap-1.5 whitespace-nowrap shrink-0 border transition cursor-pointer ${
-                  activeTab === 'identificacao'
-                    ? 'bg-blue-600 text-white border-blue-600 shadow-sm shadow-blue-500/20'
-                    : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600 hover:text-blue-600 dark:hover:text-blue-400'
-                }`}
+                title="Identificação"
+                aria-label="Identificação"
+                className={`${iconBtnBase} ${activeTab === 'identificacao' ? iconBtnActive : iconBtnInactive}`}
               >
-                <FileText className="w-3.5 h-3.5 shrink-0" />
-                <span>Identificação</span>
+                <FileText className="w-4 h-4 shrink-0" />
               </button>
 
               <button
                 id="newRecordBtn"
-                className="new-record whitespace-nowrap shrink-0"
-                onClick={onOpenRecordModal}
                 type="button"
+                onClick={onOpenRecordModal}
+                title="Novo Cadastro"
+                aria-label="Novo Cadastro"
+                className={`${iconBtnBase} bg-blue-600 hover:bg-blue-700 text-white border-blue-600 shadow-sm shadow-blue-500/20 active:scale-95`}
               >
-                ＋ Cadastro
+                <Plus className="w-4 h-4 shrink-0 stroke-[2.5]" />
               </button>
             </>
           )}
@@ -164,10 +173,10 @@ export const Header: React.FC<HeaderProps> = ({
                 : 'Mensagens e respostas do suporte'
             }
             aria-label="Mensagens do suporte"
-            className={`relative h-8 w-8 sm:h-9 sm:w-9 inline-flex items-center justify-center rounded-lg border transition shrink-0 cursor-pointer ${
+            className={`${iconBtnBase} ${
               unreadSupportRepliesCount > 0
                 ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
-                : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600 hover:text-blue-600 dark:hover:text-blue-400'
+                : iconBtnInactive
             }`}
           >
             <MessageSquare className="w-4 h-4 shrink-0" />
@@ -184,13 +193,12 @@ export const Header: React.FC<HeaderProps> = ({
             onClick={onOpenSupport}
             title={isAdmin ? 'Suporte e mensagens recebidas (ADM)' : 'Enviar mensagem ao suporte'}
             aria-label="Suporte"
-            className="h-8 sm:h-9 px-2 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition cursor-pointer bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600 hover:text-blue-600 dark:hover:text-blue-400"
+            className={`${iconBtnBase} ${iconBtnInactive}`}
           >
-            <LifeBuoy className="w-3.5 h-3.5 shrink-0" />
-            <span className={isOsintOnly ? 'inline' : 'hidden sm:inline'}>Suporte</span>
+            <LifeBuoy className="w-4 h-4 shrink-0" />
             {isAdmin && adminOpenTicketsCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded bg-amber-500 text-white text-[10px] font-black tabular-nums">
-                {adminOpenTicketsCount}
+              <span className="absolute -top-1.5 -right-1.5 min-w-[17px] h-[17px] px-1 rounded-md bg-amber-500 text-white text-[10px] font-black tabular-nums flex items-center justify-center shadow-sm">
+                {adminOpenTicketsCount > 9 ? '9+' : adminOpenTicketsCount}
               </span>
             )}
           </button>

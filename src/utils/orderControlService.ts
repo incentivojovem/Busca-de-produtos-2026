@@ -651,6 +651,119 @@ export async function fetchOrderControlHistory(options?: {
   });
 }
 
+export async function updateOrderControlHistoryItem(payload: {
+  id: string;
+  notaAnterior: string;
+  rows: DailyOrderRow[];
+  fallbackRecord?: DailyOrderHistoryRecord;
+}): Promise<{ item: DailyOrderHistoryRecord; history: DailyOrderHistoryRecord[] }> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para editar o histórico.');
+  }
+
+  const targetId = String(payload.id || '').trim();
+  if (!targetId) {
+    throw new Error('ID do registro inválido.');
+  }
+
+  const normalizedRows = normalizeDailyOrderRows(payload.rows);
+  const normalizedNota = String(payload.notaAnterior ?? '').slice(0, 120).toUpperCase();
+  const updaterEmail = auth.currentUser?.email ? String(auth.currentUser.email) : '';
+  const nowIso = new Date().toISOString();
+
+  let serverItem: DailyOrderHistoryRecord | null = null;
+  let serverHistory: DailyOrderHistoryRecord[] | null = null;
+
+  try {
+    const res = await tryProxyFetch(`/api/order-control/history/${encodeURIComponent(targetId)}`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        notaAnterior: normalizedNota,
+        rows: normalizedRows
+      })
+    });
+
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(json?.error || 'Permissão administrativa necessária.');
+      }
+      if (res.ok && json?.item) {
+        serverItem = {
+          ...json.item,
+          id: String(json.item.id || targetId),
+          rows: normalizeDailyOrderRows(json.item.rows)
+        };
+        if (Array.isArray(json.history)) {
+          serverHistory = json.history.map((h: DailyOrderHistoryRecord) => ({
+            ...h,
+            rows: normalizeDailyOrderRows(h.rows)
+          }));
+        }
+      } else if (!res.ok && res.status !== 404) {
+        throw new Error(json?.error || 'Erro ao atualizar registro do histórico.');
+      }
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (
+      msg.includes('administradores') ||
+      msg.includes('Permissão') ||
+      msg.includes('Sessão') ||
+      msg.includes('Erro ao atualizar')
+    ) {
+      throw err;
+    }
+  }
+
+  const baseRecord =
+    payload.fallbackRecord || readLocalHistory().find(h => h.id === targetId);
+  const dateKey = String(baseRecord?.dateKey || targetId.split('_')[0] || getSaoPauloDateKey());
+
+  const effectiveItem: DailyOrderHistoryRecord = serverItem || {
+    ...(baseRecord || {
+      id: targetId,
+      dateKey,
+      dateLabel: formatPtBrDateFromKey(dateKey),
+      archivedAt: nowIso
+    }),
+    id: targetId,
+    notaAnterior: normalizedNota,
+    rows: normalizedRows,
+    filledCount: countFilledDailyOrderRows(normalizedRows),
+    updatedAt: nowIso,
+    ...(updaterEmail ? { updatedBy: updaterEmail } : {})
+  };
+
+  // Best-effort Firestore mirror
+  try {
+    await setDoc(doc(db, HISTORY_COLLECTION, targetId), effectiveItem, { merge: true });
+  } catch {
+    // Non-blocking if firestore.rules hasn't been deployed yet
+  }
+
+  const nextHistory: DailyOrderHistoryRecord[] = (
+    serverHistory ||
+    readLocalHistory().map(h => (h.id === targetId ? effectiveItem : h))
+  ).sort((a, b) =>
+    String(b.archivedAt || b.dateKey).localeCompare(String(a.archivedAt || a.dateKey))
+  );
+
+  if (!nextHistory.some(h => h.id === targetId)) {
+    nextHistory.unshift(effectiveItem);
+  }
+
+  saveLocalHistory(nextHistory);
+  memSet(MEM_ORDER_HISTORY_KEY, nextHistory, CACHE_TTL.ORDER_HISTORY_MS);
+
+  return { item: effectiveItem, history: nextHistory };
+}
+
 export async function deleteOrderControlHistoryItem(id: string): Promise<void> {
   const token = await getIdTokenOrNull();
   if (!token) {

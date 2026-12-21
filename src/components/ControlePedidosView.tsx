@@ -22,7 +22,8 @@ import {
   RotateCcw,
   Plus,
   UserPlus,
-  Loader2
+  Loader2,
+  Pencil
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
@@ -32,6 +33,7 @@ import {
   saveCurrentOrderControl,
   archiveAndClearCurrentOrderControl,
   fetchOrderControlHistory,
+  updateOrderControlHistoryItem,
   deleteOrderControlHistoryItem,
   getSaoPauloDateKey,
   createBlankDailyOrderData,
@@ -92,6 +94,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [historySearch, setHistorySearch] = useState('');
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
   const [confirmDeleteHistoryId, setConfirmDeleteHistoryId] = useState<string | null>(null);
+  const [editingHistoryId, setEditingHistoryId] = useState<string | null>(null);
+  const [historyEditDraft, setHistoryEditDraft] = useState<{
+    notaAnterior: string;
+    rows: DailyOrderRow[];
+  } | null>(null);
+  const [historyEditShowAll, setHistoryEditShowAll] = useState(false);
+  const [historyExtraVisibleRows, setHistoryExtraVisibleRows] = useState<number[]>([]);
+  const [historyEditSaving, setHistoryEditSaving] = useState(false);
+  const [focusedHistoryClientIdx, setFocusedHistoryClientIdx] = useState<number | null>(null);
 
   // Saved separators (ADM manages list; shown on click in SEPARADOR column)
   const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
@@ -537,12 +548,117 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     }
   };
 
+  const handleStartEditHistory = (item: DailyOrderHistoryRecord) => {
+    if (!isAdmin) return;
+    setConfirmDeleteHistoryId(null);
+    setExpandedHistoryId(item.id);
+    setEditingHistoryId(item.id);
+    setHistoryEditDraft({
+      notaAnterior: item.notaAnterior || '',
+      rows: item.rows.map(r => ({
+        pedido: r.pedido,
+        cliente: r.cliente || '',
+        separador: r.separador || '',
+        obs: r.obs || ''
+      }))
+    });
+    setHistoryEditShowAll(false);
+    setHistoryExtraVisibleRows([]);
+    setFocusedHistoryClientIdx(null);
+  };
+
+  const handleCancelEditHistory = () => {
+    setEditingHistoryId(null);
+    setHistoryEditDraft(null);
+    setHistoryEditShowAll(false);
+    setHistoryExtraVisibleRows([]);
+    setFocusedHistoryClientIdx(null);
+  };
+
+  const handleHistoryDraftFieldChange = (
+    rowIndex: number,
+    field: 'cliente' | 'separador' | 'obs',
+    value: string
+  ) => {
+    const maxLen = field === 'cliente' ? 140 : field === 'separador' ? 80 : 120;
+    const upper = value.toUpperCase().slice(0, maxLen);
+    setHistoryEditDraft(prev => {
+      if (!prev) return prev;
+      const nextRows = [...prev.rows];
+      nextRows[rowIndex] = {
+        ...nextRows[rowIndex],
+        [field]: upper
+      };
+      return {
+        ...prev,
+        rows: nextRows
+      };
+    });
+  };
+
+  const handleHistoryDraftClearRow = (rowIndex: number) => {
+    setHistoryEditDraft(prev => {
+      if (!prev) return prev;
+      const nextRows = [...prev.rows];
+      nextRows[rowIndex] = {
+        pedido: nextRows[rowIndex].pedido,
+        cliente: '',
+        separador: '',
+        obs: ''
+      };
+      return {
+        ...prev,
+        rows: nextRows
+      };
+    });
+  };
+
+  const handleAddHistoryDraftRow = () => {
+    if (!historyEditDraft) return;
+    const nextEmptyIdx = historyEditDraft.rows.findIndex(
+      (r, idx) =>
+        !historyExtraVisibleRows.includes(idx) &&
+        r.cliente.trim() === '' &&
+        r.separador.trim() === '' &&
+        String(r.obs ?? '').trim() === ''
+    );
+    if (nextEmptyIdx === -1) {
+      onToast?.('Todas as 60 linhas já estão preenchidas ou visíveis.');
+      return;
+    }
+    setHistoryExtraVisibleRows(prev => [...prev, nextEmptyIdx]);
+  };
+
+  const handleSaveHistoryEdit = async (item: DailyOrderHistoryRecord) => {
+    if (!isAdmin || !historyEditDraft || historyEditSaving) return;
+    setHistoryEditSaving(true);
+    try {
+      const res = await updateOrderControlHistoryItem({
+        id: item.id,
+        notaAnterior: historyEditDraft.notaAnterior,
+        rows: historyEditDraft.rows,
+        fallbackRecord: item
+      });
+      setHistoryList(res.history);
+      setExpandedHistoryId(res.item.id);
+      handleCancelEditHistory();
+      onToast?.('Lista arquivada atualizada com sucesso.');
+    } catch (err: any) {
+      onToast?.(err?.message || 'Erro ao salvar alterações do histórico.');
+    } finally {
+      setHistoryEditSaving(false);
+    }
+  };
+
   const handleDeleteHistory = async (id: string) => {
     if (!isAdmin) return;
     try {
       await deleteOrderControlHistoryItem(id);
       setHistoryList(prev => prev.filter(item => item.id !== id));
       setConfirmDeleteHistoryId(null);
+      if (editingHistoryId === id) {
+        handleCancelEditHistory();
+      }
       onToast?.('Registro removido do histórico.');
     } catch (err: any) {
       onToast?.(err?.message || 'Erro ao remover registro.');
@@ -1094,6 +1210,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         </section>
 
         {/* SUBTAB 1: 60-ROW ORDER SHEET (MATCHING ATTACHED IMAGE STRUCTURE) */}
+        {isAdmin && (
+          <>
+            <datalist id="controle-pedidos-clientes-list">
+              {clientSuggestions.slice(0, 400).map((name, i) => (
+                <option key={i} value={name} />
+              ))}
+            </datalist>
+            <datalist id="controle-pedidos-separadores-list">
+              {savedSeparators.map((name, i) => (
+                <option key={i} value={name} />
+              ))}
+            </datalist>
+          </>
+        )}
+
         {activeSubTab === 'lista' && (
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
             {/* Sheet Banner mirroring image header (+ 15 DE ONTEM | CONTROLE DE PEDIDOS | 18/12/2026) */}
@@ -1128,13 +1259,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
               </div>
             </div>
 
-            {isAdmin && (
-              <datalist id="controle-pedidos-clientes-list">
-                {clientSuggestions.slice(0, 400).map((name, i) => (
-                  <option key={i} value={name} />
-                ))}
-              </datalist>
-            )}
+
 
             {/* Table Grid (4 Columns: PEDIDO | CLIENTE: | SEPARADOR: | OBS:) */}
             {loading ? (
@@ -1448,12 +1573,39 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
               <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                 {filteredHistory.map(item => {
                   const isExpanded = expandedHistoryId === item.id;
-                  const filledRows = item.rows.filter(
-                    r =>
-                      r.cliente.trim() !== '' ||
-                      r.separador.trim() !== '' ||
-                      String(r.obs ?? '').trim() !== ''
-                  );
+                  const isEditingThis = editingHistoryId === item.id && historyEditDraft !== null;
+                  const displayRowsWithIdx = isEditingThis
+                    ? historyEditDraft.rows
+                        .map((row, idx) => ({ row, idx }))
+                        .filter(({ row, idx }) => {
+                          if (historyEditShowAll) return true;
+                          if (historyExtraVisibleRows.includes(idx)) return true;
+                          return (
+                            row.cliente.trim() !== '' ||
+                            row.separador.trim() !== '' ||
+                            String(row.obs ?? '').trim() !== ''
+                          );
+                        })
+                    : item.rows
+                        .map((row, idx) => ({ row, idx }))
+                        .filter(
+                          ({ row }) =>
+                            row.cliente.trim() !== '' ||
+                            row.separador.trim() !== '' ||
+                            String(row.obs ?? '').trim() !== ''
+                        );
+                  const draftFilledCount = isEditingThis
+                    ? countFilledDailyOrderRows(historyEditDraft.rows)
+                    : item.filledCount;
+                  const printTarget = isEditingThis
+                    ? {
+                        ...item,
+                        notaAnterior: historyEditDraft.notaAnterior,
+                        rows: historyEditDraft.rows,
+                        filledCount: draftFilledCount
+                      }
+                    : item;
+
                   return (
                     <div key={item.id} className="bg-white dark:bg-slate-900">
                       <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
@@ -1462,59 +1614,95 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             <span className="text-sm font-bold text-slate-900 dark:text-white font-['JetBrains_Mono',monospace] tabular-nums">
                               {item.dateLabel}
                             </span>
-                            {item.notaAnterior && (
+                            {(isEditingThis ? historyEditDraft.notaAnterior : item.notaAnterior) && (
                               <span className="text-xs font-semibold uppercase text-slate-600 dark:text-slate-300">
-                                · {item.notaAnterior}
+                                · {isEditingThis ? historyEditDraft.notaAnterior : item.notaAnterior}
+                              </span>
+                            )}
+                            {isEditingThis && (
+                              <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                                Editando
                               </span>
                             )}
                           </div>
                           <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-['JetBrains_Mono',monospace] tabular-nums">
-                            {item.filledCount} pedido(s) registrado(s)
+                            {draftFilledCount} pedido(s) registrado(s)
                             {item.updatedBy ? ` · ${item.updatedBy}` : ''}
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex items-center gap-2 flex-wrap shrink-0">
+                          {isEditingThis ? (
+                            <button
+                              type="button"
+                              disabled={historyEditSaving}
+                              onClick={handleCancelEditHistory}
+                              className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              <span>Cancelar</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditHistory(item)}
+                              title="Editar lista arquivada"
+                              className="h-8 px-2.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-xs font-bold text-amber-800 dark:text-amber-300 inline-flex items-center gap-1 transition cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Editar</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
-                            onClick={() => printSheet(item)}
+                            onClick={() => printSheet(printTarget)}
                             className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
                           >
                             <Printer className="w-3.5 h-3.5" />
                             <span>Imprimir</span>
                           </button>
 
-                          {confirmDeleteHistoryId === item.id ? (
-                            <div className="flex items-center gap-1">
+                          {!isEditingThis && (
+                            confirmDeleteHistoryId === item.id ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteHistory(item.id)}
+                                  className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                                >
+                                  Excluir
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteHistoryId(null)}
+                                  className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 cursor-pointer"
+                                >
+                                  Não
+                                </button>
+                              </div>
+                            ) : (
                               <button
                                 type="button"
-                                onClick={() => handleDeleteHistory(item.id)}
-                                className="h-8 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                                onClick={() => setConfirmDeleteHistoryId(item.id)}
+                                title="Excluir registro do histórico"
+                                className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 hover:border-rose-200 dark:hover:border-rose-800 transition cursor-pointer"
                               >
-                                Excluir
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteHistoryId(null)}
-                                className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 cursor-pointer"
-                              >
-                                Não
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteHistoryId(item.id)}
-                              title="Excluir registro do histórico"
-                              className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 hover:border-rose-200 dark:hover:border-rose-800 transition cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            )
                           )}
 
                           <button
                             type="button"
-                            onClick={() => setExpandedHistoryId(isExpanded ? null : item.id)}
+                            onClick={() => {
+                              if (isExpanded) {
+                                if (isEditingThis) handleCancelEditHistory();
+                                setExpandedHistoryId(null);
+                              } else {
+                                setExpandedHistoryId(item.id);
+                              }
+                            }}
                             className="h-8 px-3 rounded-lg bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
                           >
                             <span>{isExpanded ? 'Ocultar' : 'Ver Lista'}</span>
@@ -1528,7 +1716,81 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       </div>
 
                       {isExpanded && (
-                        <div className="px-4 pb-4 pt-1 bg-slate-50/70 dark:bg-slate-950/40">
+                        <div className="px-4 pb-4 pt-2 bg-slate-50/70 dark:bg-slate-950/40 space-y-2.5">
+                          {isEditingThis && (
+                            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 p-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/60 dark:bg-amber-950/25">
+                              <div className="flex-1 min-w-0 flex items-center gap-2">
+                                <label
+                                  htmlFor={`history-nota-${item.id}`}
+                                  className="text-[11px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300 whitespace-nowrap"
+                                >
+                                  Nota:
+                                </label>
+                                <input
+                                  id={`history-nota-${item.id}`}
+                                  type="text"
+                                  value={historyEditDraft.notaAnterior}
+                                  onChange={e =>
+                                    setHistoryEditDraft(prev =>
+                                      prev
+                                        ? {
+                                            ...prev,
+                                            notaAnterior: e.target.value.toUpperCase().slice(0, 120)
+                                          }
+                                        : prev
+                                    )
+                                  }
+                                  placeholder="NOTA ANTERIOR..."
+                                  className="w-full h-8 px-2.5 rounded-lg border border-amber-300/80 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-bold uppercase text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500/40"
+                                />
+                              </div>
+
+                              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                                {!historyEditShowAll && (
+                                  <button
+                                    type="button"
+                                    onClick={handleAddHistoryDraftRow}
+                                    className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                    <span>Adicionar linha</span>
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => setHistoryEditShowAll(v => !v)}
+                                  className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                                >
+                                  {historyEditShowAll ? 'Só preenchidas' : 'Mostrar todas (60)'}
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={historyEditSaving}
+                                  onClick={handleCancelEditHistory}
+                                  className="h-8 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                                >
+                                  Cancelar
+                                </button>
+
+                                <button
+                                  type="button"
+                                  disabled={historyEditSaving}
+                                  onClick={() => handleSaveHistoryEdit(item)}
+                                  className="h-8 px-3.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition cursor-pointer disabled:opacity-60"
+                                >
+                                  {historyEditSaving ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Save className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>{historyEditSaving ? 'Salvando...' : 'Salvar alterações'}</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
                           <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto bg-white dark:bg-slate-900">
                             <table className="w-full min-w-[620px] table-fixed border-collapse text-left">
                               <colgroup>
@@ -1552,59 +1814,186 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 </tr>
                               </thead>
                               <tbody>
-                                {filledRows.length === 0 ? (
+                                {displayRowsWithIdx.length === 0 ? (
                                   <tr>
                                     <td
                                       colSpan={4}
-                                      className="py-4 px-3 text-center text-xs text-slate-500"
+                                      className="py-5 px-3 text-center text-xs text-slate-500"
                                     >
-                                      Sem linhas preenchidas.
+                                      {isEditingThis
+                                        ? 'Nenhuma linha preenchida. Clique em "Adicionar linha" ou "Mostrar todas (60)".'
+                                        : 'Sem linhas preenchidas.'}
                                     </td>
                                   </tr>
                                 ) : (
-                                  filledRows.map((r, idx) => (
-                                    <tr
-                                      key={r.pedido}
-                                      className={`border-b border-slate-200/80 dark:border-slate-800 last:border-b-0 ${
-                                        idx % 2 === 0
-                                          ? 'bg-slate-50 dark:bg-slate-800/40'
-                                          : 'bg-white dark:bg-slate-900'
-                                      }`}
-                                    >
-                                      <td className="py-2 px-2 text-center border-r border-slate-200/80 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold text-slate-700 dark:text-slate-200">
-                                        {r.pedido}
-                                      </td>
-                                      <td className="py-2 px-3 border-r border-slate-200/80 dark:border-slate-800 text-xs font-bold uppercase text-slate-900 dark:text-slate-100">
-                                        <div className="flex items-center gap-1.5 min-w-0">
-                                          <span
-                                            className="truncate"
-                                            title={
-                                              r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
-                                                ? r.cliente
-                                                : undefined
-                                            }
-                                          >
-                                            {formatClienteDisplay(r.cliente)}
-                                          </span>
-                                          {Boolean(r.cliente.trim() && r.separador.trim()) && (
-                                            <span
-                                              title={`Separador: ${r.separador}`}
-                                              aria-label="Separador verificado"
-                                              className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
-                                            >
-                                              <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                            </span>
+                                  displayRowsWithIdx.map(({ row: r, idx }, displayIdx) => {
+                                    const hasRowContent = Boolean(
+                                      r.cliente.trim() || r.separador.trim() || String(r.obs ?? '').trim()
+                                    );
+                                    const hasVerifiedSeparator = Boolean(
+                                      r.cliente.trim() && r.separador.trim()
+                                    );
+                                    return (
+                                      <tr
+                                        key={r.pedido}
+                                        className={`border-b border-slate-200/80 dark:border-slate-800 last:border-b-0 ${
+                                          displayIdx % 2 === 0
+                                            ? 'bg-slate-50 dark:bg-slate-800/40'
+                                            : 'bg-white dark:bg-slate-900'
+                                        }`}
+                                      >
+                                        <td
+                                          className={`${
+                                            isEditingThis ? 'h-9' : 'py-2'
+                                          } px-2 text-center border-r border-slate-200/80 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold text-slate-700 dark:text-slate-200`}
+                                        >
+                                          {r.pedido}
+                                        </td>
+
+                                        <td
+                                          className={`${
+                                            isEditingThis ? 'h-9 p-0' : 'py-2 px-3'
+                                          } border-r border-slate-200/80 dark:border-slate-800 text-xs font-bold uppercase text-slate-900 dark:text-slate-100`}
+                                        >
+                                          {isEditingThis ? (
+                                            <div className="relative flex items-center h-9 w-full">
+                                              <input
+                                                type="text"
+                                                list="controle-pedidos-clientes-list"
+                                                aria-label={`Editar cliente pedido ${r.pedido}`}
+                                                value={
+                                                  focusedHistoryClientIdx === idx
+                                                    ? r.cliente
+                                                    : formatClienteDisplay(r.cliente)
+                                                }
+                                                title={
+                                                  focusedHistoryClientIdx !== idx &&
+                                                  r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                                    ? r.cliente
+                                                    : undefined
+                                                }
+                                                onFocus={() => setFocusedHistoryClientIdx(idx)}
+                                                onBlur={() =>
+                                                  setFocusedHistoryClientIdx(prev =>
+                                                    prev === idx ? null : prev
+                                                  )
+                                                }
+                                                onChange={e =>
+                                                  handleHistoryDraftFieldChange(
+                                                    idx,
+                                                    'cliente',
+                                                    e.target.value
+                                                  )
+                                                }
+                                                className={`w-full h-9 pl-3 ${
+                                                  hasVerifiedSeparator
+                                                    ? 'pr-14'
+                                                    : hasRowContent
+                                                    ? 'pr-9'
+                                                    : 'pr-3'
+                                                } bg-transparent text-xs font-bold uppercase text-slate-900 dark:text-slate-100 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
+                                              />
+                                              {(hasVerifiedSeparator || hasRowContent) && (
+                                                <div className="absolute right-1 flex items-center gap-1">
+                                                  {hasVerifiedSeparator && (
+                                                    <span
+                                                      title={`Separador: ${r.separador}`}
+                                                      aria-label="Separador verificado"
+                                                      className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0 pointer-events-none"
+                                                    >
+                                                      <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                                    </span>
+                                                  )}
+                                                  {hasRowContent && (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => handleHistoryDraftClearRow(idx)}
+                                                      title={`Limpar linha ${r.pedido}`}
+                                                      aria-label={`Limpar linha ${r.pedido}`}
+                                                      className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                                    >
+                                                      <Trash2 className="w-3 h-3" />
+                                                    </button>
+                                                  )}
+                                                </div>
+                                              )}
+                                            </div>
+                                          ) : (
+                                            <div className="flex items-center gap-1.5 min-w-0">
+                                              <span
+                                                className="truncate"
+                                                title={
+                                                  r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                                    ? r.cliente
+                                                    : undefined
+                                                }
+                                              >
+                                                {formatClienteDisplay(r.cliente)}
+                                              </span>
+                                              {hasVerifiedSeparator && (
+                                                <span
+                                                  title={`Separador: ${r.separador}`}
+                                                  aria-label="Separador verificado"
+                                                  className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
+                                                >
+                                                  <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                                </span>
+                                              )}
+                                            </div>
                                           )}
-                                        </div>
-                                      </td>
-                                      <td className="py-2 px-3 border-r border-slate-200/80 dark:border-slate-800 text-xs font-semibold uppercase text-slate-700 dark:text-slate-300 truncate">
-                                        {r.separador}
-                                      </td>
-                                      <td className="py-2 px-3 text-xs font-medium uppercase text-slate-600 dark:text-slate-300 truncate">
-                                        {r.obs || ''}
-                                      </td>
-                                    </tr>
-                                  ))
+                                        </td>
+
+                                        <td
+                                          className={`${
+                                            isEditingThis ? 'h-9 p-0' : 'py-2 px-3 truncate'
+                                          } border-r border-slate-200/80 dark:border-slate-800 text-xs font-semibold uppercase text-slate-700 dark:text-slate-300`}
+                                        >
+                                          {isEditingThis ? (
+                                            <input
+                                              type="text"
+                                              list="controle-pedidos-separadores-list"
+                                              aria-label={`Editar separador pedido ${r.pedido}`}
+                                              value={r.separador}
+                                              onChange={e =>
+                                                handleHistoryDraftFieldChange(
+                                                  idx,
+                                                  'separador',
+                                                  e.target.value
+                                                )
+                                              }
+                                              className="w-full h-9 px-3 bg-transparent text-xs font-semibold uppercase text-slate-800 dark:text-slate-200 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
+                                            />
+                                          ) : (
+                                            r.separador
+                                          )}
+                                        </td>
+
+                                        <td
+                                          className={`${
+                                            isEditingThis ? 'h-9 p-0' : 'py-2 px-3 truncate'
+                                          } text-xs font-medium uppercase text-slate-600 dark:text-slate-300`}
+                                        >
+                                          {isEditingThis ? (
+                                            <input
+                                              type="text"
+                                              aria-label={`Editar observação pedido ${r.pedido}`}
+                                              value={r.obs || ''}
+                                              onChange={e =>
+                                                handleHistoryDraftFieldChange(
+                                                  idx,
+                                                  'obs',
+                                                  e.target.value
+                                                )
+                                              }
+                                              className="w-full h-9 px-3 bg-transparent text-xs font-medium uppercase text-slate-700 dark:text-slate-300 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
+                                            />
+                                          ) : (
+                                            r.obs || ''
+                                          )}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })
                                 )}
                               </tbody>
                             </table>

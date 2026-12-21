@@ -1,15 +1,15 @@
-import React, { useState, useEffect, useId } from 'react';
+import React, { useState, useEffect, useMemo, useDeferredValue } from 'react';
+import { tryProxyFetch } from '../utils/apiClient';
 import { DataRow, RecordCategory } from '../types';
 import {
   fields,
   rowValue,
   rowName,
-  lookupScore,
   checkDuplicate,
   generateSearchTokens,
   findExistingKey,
-  esc,
-  norm
+  norm,
+  compact
 } from '../utils/searchEngine';
 import { db } from '../firebase';
 import { readCatalogCache } from '../utils/smartCache';
@@ -21,11 +21,19 @@ interface RecordModalProps {
   products: DataRow[];
   clients: DataRow[];
   currentUser: { uid: string; email?: string } | null;
+  initialCategory?: RecordCategory;
+  initialEditRow?: DataRow | null;
   onSaveRecord: (savedRow: DataRow, category: RecordCategory, isEditing: boolean) => void;
   onDeleteRecord: (docId: string, category: RecordCategory) => void;
   onToast: (msg: string) => void;
   showAppLoader: (title: string, text: string) => void;
   hideAppLoader: () => void;
+}
+
+function formatCepInput(value: string): string {
+  const digits = String(value || '').replace(/\D/g, '').slice(0, 8);
+  if (digits.length <= 5) return digits;
+  return `${digits.slice(0, 5)}-${digits.slice(5)}`;
 }
 
 export const RecordModal: React.FC<RecordModalProps> = ({
@@ -34,6 +42,8 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   products,
   clients,
   currentUser,
+  initialCategory,
+  initialEditRow,
   onSaveRecord,
   onDeleteRecord,
   onToast,
@@ -44,35 +54,150 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   const [editingDocId, setEditingDocId] = useState<string | null>(null);
   const [editingOriginal, setEditingOriginal] = useState<DataRow | null>(null);
   const [lookupQuery, setLookupQuery] = useState('');
-  const [lookupResults, setLookupResults] = useState<{ row: DataRow; score: number }[]>([]);
+  const deferredQuery = useDeferredValue(lookupQuery);
   const [formData, setFormData] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<{ text: string; type: 'ok' | 'err' } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [lookingUpCep, setLookingUpCep] = useState(false);
 
-  // Initialize or reset form on open or category switch
+  // Initialize or reset form on open
   useEffect(() => {
-    if (show) {
-      if (!editingDocId) {
-        resetForm();
+    if (!show) return;
+    if (initialEditRow) {
+      const targetCat: RecordCategory = initialCategory || initialEditRow._category || 'clientes';
+      setRecordCat(targetCat);
+      setEditingDocId(initialEditRow._docId || '');
+      setEditingOriginal(initialEditRow);
+      const newForm: Record<string, string> = {};
+      fields[targetCat].forEach(f => {
+        const val = rowValue(initialEditRow, f);
+        newForm[f] = f === 'CEP' ? formatCepInput(val) : val;
+      });
+      setFormData(newForm);
+      setLookupQuery(
+        rowValue(initialEditRow, 'Código') ||
+          rowValue(initialEditRow, 'CNPJ') ||
+          rowName(initialEditRow, targetCat)
+      );
+      setNotice({
+        text: 'Cliente carregado para edição. Informe ou ajuste o CEP e salve as alterações.',
+        type: 'ok'
+      });
+    } else {
+      if (initialCategory) setRecordCat(initialCategory);
+      resetForm();
+    }
+  }, [show, initialEditRow, initialCategory]);
+
+  // Pre-build lightweight search index once when modal opens or dataset/category changes
+  const indexedRows = useMemo(() => {
+    if (!show) return [];
+    const currentRows = recordCat === 'produtos' ? products : clients;
+    const isClient = recordCat === 'clientes';
+    return currentRows.map(row => {
+      const code = rowValue(row, 'Código');
+      const name = rowName(row, recordCat);
+      const cnpj = isClient ? rowValue(row, 'CNPJ') : '';
+      const alt = isClient ? rowValue(row, 'Nome Fantasia') : rowValue(row, 'Código de Barras');
+      const phone = rowValue(row, 'Telefone');
+      const cep = isClient ? rowValue(row, 'CEP') : '';
+      const extra = isClient
+        ? cnpj || alt
+        : alt || rowValue(row, 'Preço');
+      const codeCompact = compact(code);
+      const codeStripped = codeCompact.replace(/^0+(?=\d)/, '');
+
+      // Lightweight fallback over all non-internal values so unexpected column names still match
+      const allCompact = compact(
+        Object.entries(row)
+          .filter(([k]) => !k.startsWith('_'))
+          .map(([, v]) => String(v ?? ''))
+          .join(' ')
+      );
+
+      return {
+        row,
+        code,
+        name,
+        extra,
+        cepMeta: cep,
+        codeNorm: norm(code),
+        codeCompact,
+        codeStripped,
+        cnpjCompact: compact(cnpj),
+        nameNorm: norm(name),
+        altNorm: norm(alt),
+        altCompact: compact(alt),
+        phoneCompact: compact(phone),
+        cepCompact: compact(cep),
+        allCompact
+      };
+    });
+  }, [show, recordCat, products, clients]);
+
+  // Instant lookup against pre-indexed rows (zero heavy regex/NFD work per keystroke)
+  const lookupResults = useMemo(() => {
+    const q = deferredQuery.trim();
+    if (!show || !q) return [];
+    const nq = norm(q);
+    const cq = compact(q);
+    const cqStripped = /^\d+$/.test(cq) ? cq.replace(/^0+(?=\d)/, '') : '';
+    if (!nq && !cq) return [];
+
+    const scored: { item: (typeof indexedRows)[number]; score: number }[] = [];
+    for (let i = 0; i < indexedRows.length; i++) {
+      const it = indexedRows[i];
+      let best = 0;
+
+      // 1. Code (exact, leading-zero-insensitive, prefix, substring)
+      if (it.codeCompact) {
+        if (it.codeNorm === nq || it.codeCompact === cq) best = 130;
+        else if (cqStripped && it.codeStripped === cqStripped) best = 128;
+        else if (it.codeNorm.startsWith(nq) || it.codeCompact.startsWith(cq)) best = Math.max(best, 112);
+        else if (cqStripped && it.codeStripped.startsWith(cqStripped)) best = Math.max(best, 108);
+        else if (it.codeNorm.includes(nq) || it.codeCompact.includes(cq)) best = Math.max(best, 94);
+      }
+
+      // 2. CNPJ / CPF
+      if (best < 125 && it.cnpjCompact && cq) {
+        if (it.cnpjCompact === cq) best = 125;
+        else if (it.cnpjCompact.startsWith(cq)) best = Math.max(best, 108);
+        else if (it.cnpjCompact.includes(cq)) best = Math.max(best, 88);
+      }
+
+      // 3. Name / Razão Social / Descrição
+      if (best < 105 && it.nameNorm) {
+        if (it.nameNorm === nq) best = Math.max(best, 105);
+        else if (it.nameNorm.startsWith(nq)) best = Math.max(best, 92);
+        else if (it.nameNorm.includes(nq)) best = Math.max(best, 76);
+      }
+
+      // 4. Nome Fantasia / Código de Barras
+      if (best < 96 && it.altNorm) {
+        if (it.altNorm === nq || (cq && it.altCompact === cq)) best = Math.max(best, 96);
+        else if (it.altNorm.startsWith(nq) || (cq && it.altCompact.startsWith(cq))) best = Math.max(best, 84);
+        else if (it.altNorm.includes(nq) || (cq && it.altCompact.includes(cq))) best = Math.max(best, 68);
+      }
+
+      // 5. Phone / CEP
+      if (best < 72 && cq) {
+        if (it.phoneCompact && it.phoneCompact.includes(cq)) best = Math.max(best, 70);
+        if (it.cepCompact && it.cepCompact.includes(cq)) best = Math.max(best, 66);
+      }
+
+      // 6. Fallback across any other spreadsheet column (e.g., unusual code column header)
+      if (best === 0 && cq && it.allCompact.includes(cq)) {
+        best = 45;
+      }
+
+      if (best > 0) {
+        scored.push({ item: it, score: best });
       }
     }
-  }, [show, recordCat]);
 
-  // Lookup results updater
-  useEffect(() => {
-    const q = lookupQuery.trim();
-    if (!q) {
-      setLookupResults([]);
-      return;
-    }
-    const currentRows = recordCat === 'produtos' ? products : clients;
-    const matches = currentRows
-      .map(row => ({ row, score: lookupScore(row, q, recordCat) }))
-      .filter(x => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 5);
-    setLookupResults(matches);
-  }, [lookupQuery, recordCat, products, clients]);
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, 8);
+  }, [show, deferredQuery, indexedRows]);
 
   if (!show) return null;
 
@@ -81,7 +206,6 @@ export const RecordModal: React.FC<RecordModalProps> = ({
     setEditingOriginal(null);
     setFormData({});
     setLookupQuery('');
-    setLookupResults([]);
     setNotice(null);
   };
 
@@ -91,7 +215,67 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   };
 
   const handleFieldChange = (field: string, val: string) => {
-    setFormData(prev => ({ ...prev, [field]: val }));
+    const nextVal = field === 'CEP' ? formatCepInput(val) : val;
+    setFormData(prev => ({ ...prev, [field]: nextVal }));
+  };
+
+  const handleLookupCep = async () => {
+    const digits = String(formData['CEP'] || '').replace(/\D/g, '');
+    if (digits.length !== 8) {
+      setNotice({ text: 'Informe um CEP válido com 8 dígitos para buscar o endereço.', type: 'err' });
+      return;
+    }
+    setLookingUpCep(true);
+    setNotice(null);
+    try {
+      let data: any = null;
+      const viaCepRes = await tryProxyFetch(`/api/viacep/${digits}`);
+      if (viaCepRes?.ok) {
+        const json = await viaCepRes.json();
+        if (json && !json.erro) {
+          data = {
+            logradouro: json.logradouro || '',
+            bairro: json.bairro || '',
+            localidade: json.localidade || '',
+            uf: json.uf || ''
+          };
+        }
+      }
+      if (!data) {
+        const brRes = await tryProxyFetch(`/api/brasilapi/cep/${digits}`);
+        if (brRes?.ok) {
+          const json = await brRes.json();
+          if (json && !json.errors) {
+            data = {
+              logradouro: json.street || '',
+              bairro: json.neighborhood || '',
+              localidade: json.city || '',
+              uf: json.state || ''
+            };
+          }
+        }
+      }
+      if (!data) {
+        setNotice({ text: 'CEP não encontrado nas bases públicas. Você pode preencher os campos manualmente.', type: 'err' });
+        return;
+      }
+      setFormData(prev => ({
+        ...prev,
+        CEP: formatCepInput(digits),
+        Endereço: prev['Endereço']?.trim() ? prev['Endereço'] : data.logradouro,
+        Bairro: prev['Bairro']?.trim() ? prev['Bairro'] : data.bairro,
+        Cidade: prev['Cidade']?.trim() ? prev['Cidade'] : data.localidade,
+        UF: prev['UF']?.trim() ? prev['UF'] : data.uf
+      }));
+      setNotice({
+        text: `CEP localizado: ${[data.logradouro, data.bairro, data.localidade, data.uf].filter(Boolean).join(', ')}. Campos vazios foram preenchidos.`,
+        type: 'ok'
+      });
+    } catch {
+      setNotice({ text: 'Não foi possível consultar o CEP agora. Continue preenchendo manualmente.', type: 'err' });
+    } finally {
+      setLookingUpCep(false);
+    }
   };
 
   const handleAutoCode = () => {
@@ -106,7 +290,8 @@ export const RecordModal: React.FC<RecordModalProps> = ({
     const newForm: Record<string, string> = {};
     const catFields = fields[recordCat];
     catFields.forEach(f => {
-      newForm[f] = rowValue(row, f);
+      const val = rowValue(row, f);
+      newForm[f] = f === 'CEP' ? formatCepInput(val) : val;
     });
     setFormData(newForm);
     setLookupQuery(rowValue(row, 'Código') || rowValue(row, 'CNPJ') || rowName(row, recordCat));
@@ -143,7 +328,6 @@ export const RecordModal: React.FC<RecordModalProps> = ({
 
       onDeleteRecord(docId, recordCat);
       setLookupQuery('');
-      setLookupResults([]);
       if (editingDocId === docId) {
         resetForm();
       }
@@ -189,8 +373,12 @@ export const RecordModal: React.FC<RecordModalProps> = ({
         const now: Record<string, any> = Object.fromEntries(
           Object.entries(editingOriginal || {}).filter(([k]) => !k.startsWith('_'))
         );
+        const usedKeys = new Set<string>();
         Object.entries(formData).forEach(([k, v]) => {
-          now[findExistingKey(now, k)] = String(v ?? '').trim();
+          const candidateKey = findExistingKey(now, k);
+          const targetKey = usedKeys.has(candidateKey) ? k : candidateKey;
+          usedKeys.add(targetKey);
+          now[targetKey] = String(v ?? '').trim();
         });
         finalData = now;
         const tokens = generateSearchTokens(now);
@@ -350,19 +538,13 @@ export const RecordModal: React.FC<RecordModalProps> = ({
             />
           </div>
           <div id="lookupResult" className="lookup-result">
-            {lookupQuery.trim() && lookupResults.length === 0 && (
+            {deferredQuery.trim() && lookupResults.length === 0 && (
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 Nenhum cadastro encontrado. Você pode criar um novo registro.
               </div>
             )}
-            {lookupResults.map(({ row }) => {
-              const code = rowValue(row, 'Código');
-              const name = rowName(row, recordCat);
-              const extra =
-                recordCat === 'clientes'
-                  ? rowValue(row, 'CNPJ') || rowValue(row, 'Nome Fantasia')
-                  : rowValue(row, 'Código de Barras') || rowValue(row, 'Preço');
-
+            {lookupResults.map(({ item }) => {
+              const { row, code, name, extra, cepMeta } = item;
               return (
                 <div key={row._docId} className="lookup-item">
                   <div className="lookup-item-main">
@@ -370,6 +552,7 @@ export const RecordModal: React.FC<RecordModalProps> = ({
                     <div className="lookup-item-meta">
                       {code ? `Código: ${code} · ` : ''}
                       {extra || 'Cadastro existente'}
+                      {recordCat === 'clientes' && (cepMeta ? ` · CEP: ${formatCepInput(cepMeta)}` : ' · Sem CEP')}
                     </div>
                   </div>
                   <div className="lookup-actions" style={{ display: 'flex', gap: '6px' }}>
@@ -410,6 +593,35 @@ export const RecordModal: React.FC<RecordModalProps> = ({
             const isFull =
               recordCat === 'clientes' &&
               ['Endereço', 'Limite de Crédito'].includes(fieldName);
+
+            if (recordCat === 'clientes' && fieldName === 'CEP') {
+              return (
+                <div key={fieldName} className="form-field">
+                  <label>CEP (manual ou busca automática)</label>
+                  <div className="flex gap-2">
+                    <input
+                      data-field="CEP"
+                      inputMode="numeric"
+                      maxLength={9}
+                      placeholder="00000-000"
+                      className="flex-1 min-w-0"
+                      value={formData['CEP'] || ''}
+                      onChange={e => handleFieldChange('CEP', e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="secondary shrink-0 whitespace-nowrap"
+                      style={{ height: '40px' }}
+                      onClick={handleLookupCep}
+                      disabled={lookingUpCep}
+                      title="Consultar endereço pelo CEP e preencher campos vazios"
+                    >
+                      {lookingUpCep ? 'Buscando...' : 'Buscar CEP'}
+                    </button>
+                  </div>
+                </div>
+              );
+            }
 
             return (
               <div
