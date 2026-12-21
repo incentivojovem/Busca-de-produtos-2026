@@ -1176,7 +1176,11 @@ export default function App() {
     setFocusedIndex(-1);
     setShowDropdown(false);
     setStatusMessage('Cadastro atualizado com sucesso. Digite para pesquisar.');
-    setTimeout(() => searchInputRef.current?.focus(), 80);
+    setTimeout(() => {
+      if (!document.getElementById('recordModal')) {
+        searchInputRef.current?.focus();
+      }
+    }, 80);
   };
 
   // Delete record callback from modal (updates React state + IndexedDB cache write-through)

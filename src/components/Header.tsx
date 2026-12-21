@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShieldCheck, FileText, Sun, Moon, LifeBuoy, MessageSquare, ClipboardList, Plus, Route } from 'lucide-react';
+import { ShieldCheck, IdCard, Sun, Moon, LifeBuoy, MessageSquare, ClipboardList, Plus, Route } from 'lucide-react';
 import { UserAccessMode } from '../types';
 
 export type MainNavTab = 'search' | 'osint' | 'identificacao' | 'controle_pedidos' | 'rotas';
@@ -147,7 +147,7 @@ export const Header: React.FC<HeaderProps> = ({
                 aria-label="Identificação"
                 className={`${iconBtnBase} ${activeTab === 'identificacao' ? iconBtnActive : iconBtnInactive}`}
               >
-                <FileText className="w-4 h-4 shrink-0" />
+                <IdCard className="w-4 h-4 shrink-0" />
               </button>
 
               <button
