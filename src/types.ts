@@ -134,6 +134,7 @@ export interface DailyOrderRow {
   cliente: string;
   separador: string;
   obs: string;
+  prioridade?: boolean;
 }
 
 export interface DailyOrderControlData {

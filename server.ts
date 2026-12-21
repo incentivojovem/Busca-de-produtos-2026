@@ -1295,6 +1295,7 @@ interface ServerOrderRow {
   cliente: string;
   separador: string;
   obs: string;
+  prioridade?: boolean;
 }
 
 interface ServerOrderDay {
@@ -1342,7 +1343,8 @@ function createEmptyOrderRows(count = 60): ServerOrderRow[] {
     pedido: idx + 1,
     cliente: '',
     separador: '',
-    obs: ''
+    obs: '',
+    prioridade: false
   }));
 }
 
@@ -1364,7 +1366,8 @@ function sanitizeOrderRows(rawRows: any): ServerOrderRow[] {
       obs: String(incoming.obs ?? '')
         .slice(0, 120)
         .toUpperCase()
-        .trimStart()
+        .trimStart(),
+      prioridade: Boolean(incoming.prioridade)
     };
   });
 }
@@ -1966,7 +1969,8 @@ app.post('/api/order-control/register', async (req: Request, res: Response) => {
         pedido: slotIdx + 1,
         cliente: clienteText,
         separador: separadorText,
-        obs: ''
+        obs: '',
+        prioridade: false
       };
 
       store.current = {

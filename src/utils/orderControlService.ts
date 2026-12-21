@@ -80,7 +80,8 @@ export function normalizeDailyOrderRows(rawRows: unknown): DailyOrderRow[] {
       pedido: idx + 1,
       cliente: String(item.cliente ?? '').slice(0, 140).toUpperCase(),
       separador: String(item.separador ?? '').slice(0, 80).toUpperCase(),
-      obs: String(item.obs ?? '').slice(0, 120).toUpperCase()
+      obs: String(item.obs ?? '').slice(0, 120).toUpperCase(),
+      prioridade: Boolean(item.prioridade)
     };
   });
 }
@@ -899,7 +900,8 @@ export async function registerClientInOrderControl(payload: {
     pedido: slotIdx + 1,
     cliente: fallbackClienteText,
     separador: cleanSep.slice(0, 80),
-    obs: ''
+    obs: '',
+    prioridade: false
   };
 
   const savedRes = await saveCurrentOrderControl({

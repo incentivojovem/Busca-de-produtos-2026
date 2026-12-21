@@ -335,6 +335,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     scheduleAutoSave(updated);
   };
 
+  const handleRowPriorityToggle = (index: number, checked: boolean) => {
+    if (!isAdmin) return;
+    const nextRows = [...orderData.rows];
+    nextRows[index] = {
+      ...nextRows[index],
+      prioridade: checked
+    };
+    const updated: DailyOrderControlData = {
+      ...orderData,
+      rows: nextRows
+    };
+    setOrderData(updated);
+    scheduleAutoSave(updated);
+  };
+
   const handleClearRow = (index: number) => {
     if (!isAdmin) return;
     const nextRows = [...orderData.rows];
@@ -344,7 +359,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       pedido: targetRow.pedido,
       cliente: '',
       separador: '',
-      obs: ''
+      obs: '',
+      prioridade: false
     };
     const updated: DailyOrderControlData = {
       ...orderData,
@@ -559,7 +575,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         pedido: r.pedido,
         cliente: r.cliente || '',
         separador: r.separador || '',
-        obs: r.obs || ''
+        obs: r.obs || '',
+        prioridade: Boolean(r.prioridade)
       }))
     });
     setHistoryEditShowAll(false);
@@ -596,6 +613,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     });
   };
 
+  const handleHistoryDraftPriorityToggle = (rowIndex: number, checked: boolean) => {
+    setHistoryEditDraft(prev => {
+      if (!prev) return prev;
+      const nextRows = [...prev.rows];
+      nextRows[rowIndex] = {
+        ...nextRows[rowIndex],
+        prioridade: checked
+      };
+      return {
+        ...prev,
+        rows: nextRows
+      };
+    });
+  };
+
   const handleHistoryDraftClearRow = (rowIndex: number) => {
     setHistoryEditDraft(prev => {
       if (!prev) return prev;
@@ -604,7 +636,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         pedido: nextRows[rowIndex].pedido,
         cliente: '',
         separador: '',
-        obs: ''
+        obs: '',
+        prioridade: false
       };
       return {
         ...prev,
@@ -689,11 +722,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     const rowsHtml = target.rows
       .map(
         (r, idx) => `
-          <tr class="${idx % 2 === 0 ? 'zebra' : ''}">
+          <tr class="${idx % 2 === 0 ? 'zebra' : ''}${r.prioridade ? ' prio' : ''}">
             <td class="col-num">${r.pedido}</td>
             <td class="col-cli">${escapeHtml(formatClienteDisplay(r.cliente))}</td>
             <td class="col-sep">${escapeHtml(r.separador)}</td>
-            <td class="col-obs">${escapeHtml(r.obs || '')}</td>
+            <td class="col-obs">
+              <div class="obs-wrap">
+                <span class="obs-text">${escapeHtml(r.obs || '')}</span>
+                <span class="prio-box${r.prioridade ? ' checked' : ''}">${r.prioridade ? '✓' : ''}</span>
+              </div>
+            </td>
           </tr>`
       )
       .join('');
@@ -742,10 +780,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       text-transform: uppercase;
     }
     tr.zebra td { background: #dcdcdc; }
+    tr.prio td.col-cli { color: #dc2626 !important; font-weight: 900; }
+    tr.prio td.col-num { color: #dc2626 !important; }
     td.col-num { text-align: center; font-weight: 800; font-variant-numeric: tabular-nums; }
     td.col-cli { font-weight: 700; }
     td.col-sep { font-weight: 600; }
-    td.col-obs { font-weight: 500; }
+    td.col-obs { font-weight: 500; padding-right: 3px; }
+    .obs-wrap { display: flex; align-items: center; justify-content: space-between; gap: 4px; width: 100%; }
+    .obs-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .prio-box { display: inline-flex; align-items: center; justify-content: center; width: 10px; height: 10px; border: 1px solid #333; flex-shrink: 0; font-size: 8px; line-height: 1; font-weight: 900; }
+    .prio-box.checked { background: #dc2626; border-color: #dc2626; color: #fff; }
   </style>
 </head>
 <body>
@@ -1321,12 +1365,23 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           )}
                         </div>
                       </th>
-                      <th className="py-2.5 px-3">OBS:</th>
+                      <th className="py-2.5 px-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>OBS:</span>
+                          <span
+                            className="text-[9px] font-black text-red-600 dark:text-red-400 tracking-wider"
+                            title="Marque a caixa para destacar o cliente em vermelho como prioridade"
+                          >
+                            PRIO.
+                          </span>
+                        </div>
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredRows.map(({ row, index }) => {
                       const isZebra = index % 2 === 0;
+                      const isPriority = Boolean(row.prioridade);
                       const hasRowContent = Boolean(
                         row.cliente.trim() || row.separador.trim() || String(row.obs ?? '').trim()
                       );
@@ -1335,12 +1390,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         <tr
                           key={row.pedido}
                           className={`border-b border-slate-200/90 dark:border-slate-800 last:border-b-0 transition-colors ${
-                            isZebra
-                              ? 'bg-slate-100/80 dark:bg-slate-800/45'
-                              : 'bg-white dark:bg-slate-900'
-                          } hover:bg-blue-50/60 dark:hover:bg-blue-950/25`}
+                            isPriority
+                              ? 'bg-red-50/85 dark:bg-red-950/35 hover:bg-red-50 dark:hover:bg-red-950/50'
+                              : isZebra
+                              ? 'bg-slate-100/80 dark:bg-slate-800/45 hover:bg-blue-50/60 dark:hover:bg-blue-950/25'
+                              : 'bg-white dark:bg-slate-900 hover:bg-blue-50/60 dark:hover:bg-blue-950/25'
+                          }`}
                         >
-                          <td className="h-10 px-2 text-center border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums font-bold text-xs text-slate-700 dark:text-slate-200 select-none">
+                          <td
+                            className={`h-10 px-2 text-center border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums font-bold text-xs select-none ${
+                              isPriority
+                                ? 'text-red-600 dark:text-red-400 border-l-4 border-l-red-600'
+                                : 'text-slate-700 dark:text-slate-200'
+                            }`}
+                          >
                             {row.pedido}
                           </td>
 
@@ -1373,7 +1436,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   placeholder=""
                                   className={`w-full h-10 pl-3 ${
                                     hasVerifiedSeparator ? 'pr-15' : hasRowContent ? 'pr-9' : 'pr-3'
-                                  } bg-transparent text-xs sm:text-[13px] font-bold uppercase text-slate-900 dark:text-slate-100 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
+                                  } bg-transparent text-xs sm:text-[13px] ${
+                                    isPriority
+                                      ? 'font-extrabold text-red-600 dark:text-red-400'
+                                      : 'font-bold text-slate-900 dark:text-slate-100'
+                                  } uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
                                 />
                                 {(hasVerifiedSeparator || hasRowContent) && (
                                   <div className="absolute right-1.5 flex items-center gap-1">
@@ -1401,7 +1468,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 )}
                               </div>
                             ) : (
-                              <div className="h-10 px-3 flex items-center justify-between gap-2 min-w-0 text-xs sm:text-[13px] font-bold uppercase text-slate-900 dark:text-slate-100">
+                              <div
+                                className={`h-10 px-3 flex items-center justify-between gap-2 min-w-0 text-xs sm:text-[13px] uppercase ${
+                                  isPriority
+                                    ? 'font-extrabold text-red-600 dark:text-red-400'
+                                    : 'font-bold text-slate-900 dark:text-slate-100'
+                                }`}
+                              >
                                 <span
                                   className="truncate"
                                   title={
@@ -1489,25 +1562,48 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           </td>
 
                           <td className="h-10 p-0">
-                            {isAdmin ? (
-                              <input
-                                ref={el => {
-                                  obsInputRefs.current[index] = el;
-                                }}
-                                type="text"
-                                aria-label={`Observação pedido ${row.pedido}`}
-                                value={row.obs || ''}
-                                onChange={e => handleRowFieldChange(index, 'obs', e.target.value)}
-                                onKeyDown={e => handleCellKeyDown(e, index, 'obs')}
-                                maxLength={120}
-                                placeholder=""
-                                className="w-full h-10 px-3 bg-transparent text-xs sm:text-[13px] font-medium uppercase text-slate-700 dark:text-slate-300 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
-                              />
-                            ) : (
-                              <div className="h-10 px-3 flex items-center text-xs sm:text-[13px] font-medium uppercase text-slate-600 dark:text-slate-300 truncate">
-                                {row.obs || ''}
+                            <div className="flex items-center h-10 w-full">
+                              <div className="flex-1 min-w-0 h-full">
+                                {isAdmin ? (
+                                  <input
+                                    ref={el => {
+                                      obsInputRefs.current[index] = el;
+                                    }}
+                                    type="text"
+                                    aria-label={`Observação pedido ${row.pedido}`}
+                                    value={row.obs || ''}
+                                    onChange={e => handleRowFieldChange(index, 'obs', e.target.value)}
+                                    onKeyDown={e => handleCellKeyDown(e, index, 'obs')}
+                                    maxLength={120}
+                                    placeholder=""
+                                    className="w-full h-10 px-3 bg-transparent text-xs sm:text-[13px] font-medium uppercase text-slate-700 dark:text-slate-300 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
+                                  />
+                                ) : (
+                                  <div className="h-10 px-3 flex items-center text-xs sm:text-[13px] font-medium uppercase text-slate-600 dark:text-slate-300 truncate">
+                                    {row.obs || ''}
+                                  </div>
+                                )}
                               </div>
-                            )}
+                              <label
+                                title={
+                                  isPriority
+                                    ? 'Pedido marcado como prioridade'
+                                    : 'Marcar cliente como prioridade (vermelho)'
+                                }
+                                className={`h-10 w-10 shrink-0 border-l border-slate-200/90 dark:border-slate-800 inline-flex items-center justify-center ${
+                                  isAdmin ? 'cursor-pointer hover:bg-red-50/70 dark:hover:bg-red-950/40' : ''
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isPriority}
+                                  disabled={!isAdmin}
+                                  onChange={e => handleRowPriorityToggle(index, e.target.checked)}
+                                  aria-label={`Marcar pedido ${row.pedido} como prioridade`}
+                                  className="w-4 h-4 accent-red-600 cursor-pointer disabled:cursor-default"
+                                />
+                              </label>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1810,7 +1906,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-700">
                                     SEPARADOR:
                                   </th>
-                                  <th className="py-2 px-3">OBS:</th>
+                                  <th className="py-2 px-3">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span>OBS:</span>
+                                      <span className="text-[9px] font-black text-red-600 dark:text-red-400">
+                                        PRIO.
+                                      </span>
+                                    </div>
+                                  </th>
                                 </tr>
                               </thead>
                               <tbody>
@@ -1833,11 +1936,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     const hasVerifiedSeparator = Boolean(
                                       r.cliente.trim() && r.separador.trim()
                                     );
+                                    const isRowPriority = Boolean(r.prioridade);
                                     return (
                                       <tr
                                         key={r.pedido}
                                         className={`border-b border-slate-200/80 dark:border-slate-800 last:border-b-0 ${
-                                          displayIdx % 2 === 0
+                                          isRowPriority
+                                            ? 'bg-red-50/85 dark:bg-red-950/35'
+                                            : displayIdx % 2 === 0
                                             ? 'bg-slate-50 dark:bg-slate-800/40'
                                             : 'bg-white dark:bg-slate-900'
                                         }`}
@@ -1845,7 +1951,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         <td
                                           className={`${
                                             isEditingThis ? 'h-9' : 'py-2'
-                                          } px-2 text-center border-r border-slate-200/80 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold text-slate-700 dark:text-slate-200`}
+                                          } px-2 text-center border-r border-slate-200/80 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold ${
+                                            isRowPriority
+                                              ? 'text-red-600 dark:text-red-400 border-l-4 border-l-red-600'
+                                              : 'text-slate-700 dark:text-slate-200'
+                                          }`}
                                         >
                                           {r.pedido}
                                         </td>
@@ -1853,7 +1963,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         <td
                                           className={`${
                                             isEditingThis ? 'h-9 p-0' : 'py-2 px-3'
-                                          } border-r border-slate-200/80 dark:border-slate-800 text-xs font-bold uppercase text-slate-900 dark:text-slate-100`}
+                                          } border-r border-slate-200/80 dark:border-slate-800 text-xs uppercase ${
+                                            isRowPriority
+                                              ? 'font-extrabold text-red-600 dark:text-red-400'
+                                              : 'font-bold text-slate-900 dark:text-slate-100'
+                                          }`}
                                         >
                                           {isEditingThis ? (
                                             <div className="relative flex items-center h-9 w-full">
@@ -1891,7 +2005,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                     : hasRowContent
                                                     ? 'pr-9'
                                                     : 'pr-3'
-                                                } bg-transparent text-xs font-bold uppercase text-slate-900 dark:text-slate-100 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
+                                                } bg-transparent text-xs uppercase ${
+                                                  isRowPriority
+                                                    ? 'font-extrabold text-red-600 dark:text-red-400'
+                                                    : 'font-bold text-slate-900 dark:text-slate-100'
+                                                } outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
                                               />
                                               {(hasVerifiedSeparator || hasRowContent) && (
                                                 <div className="absolute right-1 flex items-center gap-1">
@@ -1970,26 +2088,55 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
                                         <td
                                           className={`${
-                                            isEditingThis ? 'h-9 p-0' : 'py-2 px-3 truncate'
+                                            isEditingThis ? 'h-9 p-0' : 'p-0'
                                           } text-xs font-medium uppercase text-slate-600 dark:text-slate-300`}
                                         >
-                                          {isEditingThis ? (
-                                            <input
-                                              type="text"
-                                              aria-label={`Editar observação pedido ${r.pedido}`}
-                                              value={r.obs || ''}
-                                              onChange={e =>
-                                                handleHistoryDraftFieldChange(
-                                                  idx,
-                                                  'obs',
-                                                  e.target.value
-                                                )
+                                          <div className={`flex items-center w-full ${isEditingThis ? 'h-9' : 'min-h-[32px]'}`}>
+                                            <div className="flex-1 min-w-0">
+                                              {isEditingThis ? (
+                                                <input
+                                                  type="text"
+                                                  aria-label={`Editar observação pedido ${r.pedido}`}
+                                                  value={r.obs || ''}
+                                                  onChange={e =>
+                                                    handleHistoryDraftFieldChange(
+                                                      idx,
+                                                      'obs',
+                                                      e.target.value
+                                                    )
+                                                  }
+                                                  className="w-full h-9 px-3 bg-transparent text-xs font-medium uppercase text-slate-700 dark:text-slate-300 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
+                                                />
+                                              ) : (
+                                                <div className="py-2 px-3 truncate">
+                                                  {r.obs || ''}
+                                                </div>
+                                              )}
+                                            </div>
+                                            <label
+                                              title={
+                                                isRowPriority
+                                                  ? 'Pedido marcado como prioridade'
+                                                  : 'Marcar cliente como prioridade (vermelho)'
                                               }
-                                              className="w-full h-9 px-3 bg-transparent text-xs font-medium uppercase text-slate-700 dark:text-slate-300 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
-                                            />
-                                          ) : (
-                                            r.obs || ''
-                                          )}
+                                              className={`w-9 shrink-0 self-stretch border-l border-slate-200/80 dark:border-slate-800 inline-flex items-center justify-center ${
+                                                isEditingThis
+                                                  ? 'cursor-pointer hover:bg-red-50/70 dark:hover:bg-red-950/40'
+                                                  : ''
+                                              }`}
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                checked={isRowPriority}
+                                                disabled={!isEditingThis}
+                                                onChange={e =>
+                                                  handleHistoryDraftPriorityToggle(idx, e.target.checked)
+                                                }
+                                                aria-label={`Prioridade pedido ${r.pedido}`}
+                                                className="w-3.5 h-3.5 accent-red-600 cursor-pointer disabled:cursor-default"
+                                              />
+                                            </label>
+                                          </div>
                                         </td>
                                       </tr>
                                     );
