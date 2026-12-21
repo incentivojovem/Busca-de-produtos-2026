@@ -80,16 +80,20 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Right Action Buttons */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <button
-            id="themeToggleBtn"
-            type="button"
-            onClick={onToggleTheme}
-            title={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
-            aria-label={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
-            className={`${iconBtnBase} bg-white dark:bg-slate-800 text-slate-600 dark:text-amber-400 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600`}
-          >
-            {isDark ? <Sun className="w-4 h-4 shrink-0" /> : <Moon className="w-4 h-4 shrink-0" />}
-          </button>
+          {!isOsintOnly && isAdmin && (
+            <button
+              id="controlePedidosBtn"
+              type="button"
+              onClick={() =>
+                onTabChange(activeTab === 'controle_pedidos' ? 'search' : 'controle_pedidos')
+              }
+              title="Controle de Pedidos (Planilha 60 linhas — ADM)"
+              aria-label="Controle de Pedidos"
+              className={`${iconBtnBase} ${activeTab === 'controle_pedidos' ? iconBtnActive : iconBtnInactive}`}
+            >
+              <ClipboardList className="w-4 h-4 shrink-0" />
+            </button>
+          )}
 
           <button
             id="osintBtn"
@@ -104,21 +108,6 @@ export const Header: React.FC<HeaderProps> = ({
 
           {!isOsintOnly && (
             <>
-              {isAdmin && (
-                <button
-                  id="controlePedidosBtn"
-                  type="button"
-                  onClick={() =>
-                    onTabChange(activeTab === 'controle_pedidos' ? 'search' : 'controle_pedidos')
-                  }
-                  title="Controle de Pedidos (Planilha 60 linhas — ADM)"
-                  aria-label="Controle de Pedidos"
-                  className={`${iconBtnBase} ${activeTab === 'controle_pedidos' ? iconBtnActive : iconBtnInactive}`}
-                >
-                  <ClipboardList className="w-4 h-4 shrink-0" />
-                </button>
-              )}
-
               <button
                 id="rotasBtn"
                 type="button"
@@ -201,6 +190,17 @@ export const Header: React.FC<HeaderProps> = ({
                 {adminOpenTicketsCount > 9 ? '9+' : adminOpenTicketsCount}
               </span>
             )}
+          </button>
+
+          <button
+            id="themeToggleBtn"
+            type="button"
+            onClick={onToggleTheme}
+            title={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+            aria-label={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+            className={`${iconBtnBase} bg-white dark:bg-slate-800 text-slate-600 dark:text-amber-400 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-slate-600`}
+          >
+            {isDark ? <Sun className="w-4 h-4 shrink-0" /> : <Moon className="w-4 h-4 shrink-0" />}
           </button>
 
           <button id="logoutBtn" className="logout whitespace-nowrap shrink-0" onClick={onLogout} type="button">
