@@ -85,18 +85,18 @@ interface SeparatorColorStyle {
   printHex: string;
 }
 
-// Paleta de cores distintas para separadores — propositalmente SEM tons de vermelho (reservado para prioridade)
+// Paleta de cores distintas e neutras/masculinas para separadores — SEM rosa, lilás/roxo ou vermelho (reservado para prioridade)
 const SEPARATOR_COLOR_PALETTE: SeparatorColorStyle[] = [
   { text: 'text-blue-700 dark:text-blue-400', dot: 'bg-blue-600 dark:bg-blue-400', printHex: '#1d4ed8' },
   { text: 'text-emerald-700 dark:text-emerald-400', dot: 'bg-emerald-600 dark:bg-emerald-400', printHex: '#047857' },
-  { text: 'text-purple-700 dark:text-purple-400', dot: 'bg-purple-600 dark:bg-purple-400', printHex: '#7e22ce' },
+  { text: 'text-slate-700 dark:text-slate-300', dot: 'bg-slate-600 dark:bg-slate-400', printHex: '#334155' },
   { text: 'text-amber-700 dark:text-amber-400', dot: 'bg-amber-600 dark:bg-amber-400', printHex: '#b45309' },
   { text: 'text-cyan-700 dark:text-cyan-400', dot: 'bg-cyan-600 dark:bg-cyan-400', printHex: '#0e7490' },
-  { text: 'text-indigo-700 dark:text-indigo-400', dot: 'bg-indigo-600 dark:bg-indigo-400', printHex: '#4338ca' },
   { text: 'text-teal-700 dark:text-teal-400', dot: 'bg-teal-600 dark:bg-teal-400', printHex: '#0f766e' },
-  { text: 'text-lime-700 dark:text-lime-400', dot: 'bg-lime-600 dark:bg-lime-400', printHex: '#4d7c0f' },
   { text: 'text-sky-700 dark:text-sky-400', dot: 'bg-sky-600 dark:bg-sky-400', printHex: '#0369a1' },
-  { text: 'text-yellow-700 dark:text-yellow-400', dot: 'bg-yellow-600 dark:bg-yellow-400', printHex: '#a16207' }
+  { text: 'text-stone-700 dark:text-stone-300', dot: 'bg-stone-600 dark:bg-stone-400', printHex: '#44403c' },
+  { text: 'text-green-800 dark:text-green-400', dot: 'bg-green-700 dark:bg-green-400', printHex: '#166534' },
+  { text: 'text-zinc-700 dark:text-zinc-300', dot: 'bg-zinc-600 dark:bg-zinc-400', printHex: '#3f3f46' }
 ];
 
 function hashSeparatorIndex(normalized: string): number {
@@ -815,7 +815,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       setSavedSeparators(next);
       onToast?.(`Separador "${name}" removido.`);
     } catch (err: any) {
-      setSeparatorModalError(err?.message || 'Não foi possível remover o separador.');
+      const msg = err?.message || 'Não foi possível remover o separador.';
+      setSeparatorModalError(msg);
+      onToast?.(msg);
     } finally {
       setRemovingSeparator(null);
     }
@@ -1078,15 +1080,22 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     [separatorColorMap]
   );
 
+  const clientDuplicateSeqs = useMemo(
+    () => computeDuplicateClientSequences(orderData.rows),
+    [orderData.rows]
+  );
+
   const printSheet = (target: DailyOrderControlData) => {
+    const printDupSeqs = computeDuplicateClientSequences(target.rows);
     const rowsHtml = target.rows
       .map(
         (r, idx) => {
           const sepColor = getSeparatorColor(r.separador);
+          const dupSeq = printDupSeqs[idx] || 0;
           return `
           <tr class="${idx % 2 === 0 ? 'zebra' : ''}${r.prioridade ? ' prio' : ''}">
             <td class="col-num">${r.pedido}</td>
-            <td class="col-cli">${escapeHtml(formatClienteDisplay(r.cliente))}</td>
+            <td class="col-cli">${escapeHtml(formatClienteDisplay(r.cliente, MAX_CLIENTE_DISPLAY_LENGTH, dupSeq))}</td>
             <td class="col-sep"${sepColor ? ` style="color:${sepColor.printHex}"` : ''}>${escapeHtml(r.separador)}</td>
             <td class="col-obs">
               <div class="obs-wrap">
@@ -1941,6 +1950,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   {pendingRequests.map(reqItem => {
                     const isBusy = resolvingPedido === reqItem.pedido || resolvingPedido === 'all';
                     const sepColor = getSeparatorColor(reqItem.separador);
+                    const reqDupSeq = clientDuplicateSeqs[reqItem.pedido - 1] || 0;
                     return (
                       <div
                         key={reqItem.id}
@@ -1949,8 +1959,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         <span className="font-['JetBrains_Mono',monospace] font-extrabold text-slate-900 dark:text-white shrink-0">
                           #{reqItem.pedido}
                         </span>
-                        <span className="font-bold uppercase text-slate-700 dark:text-slate-200 truncate max-w-[160px]">
-                          {formatClienteDisplay(reqItem.cliente, 20)}
+                        <span
+                          title={
+                            reqDupSeq > 0 || reqItem.cliente.length > 20
+                              ? reqItem.cliente
+                              : undefined
+                          }
+                          className="font-bold uppercase text-slate-700 dark:text-slate-200 truncate max-w-[160px]"
+                        >
+                          {formatClienteDisplay(reqItem.cliente, 20, reqDupSeq)}
                         </span>
                         <span className="text-slate-400 shrink-0">→</span>
                         <span
@@ -2270,7 +2287,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span
                                 title={
-                                  hasCliente && row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                  hasCliente &&
+                                  (row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                    (clientDuplicateSeqs[index] || 0) > 0)
                                     ? row.cliente
                                     : undefined
                                 }
@@ -2282,7 +2301,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     : 'font-bold text-slate-900 dark:text-slate-100'
                                 }`}
                               >
-                                {hasCliente ? formatClienteDisplay(row.cliente) : '—'}
+                                {hasCliente
+                                  ? formatClienteDisplay(
+                                      row.cliente,
+                                      MAX_CLIENTE_DISPLAY_LENGTH,
+                                      clientDuplicateSeqs[index] || 0
+                                    )
+                                  : '—'}
                               </span>
                               {hasVerifiedSeparator ? (
                                 <span
@@ -2479,10 +2504,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   value={
                                     focusedClientRowIndex === index
                                       ? row.cliente
-                                      : formatClienteDisplay(row.cliente)
+                                      : formatClienteDisplay(
+                                          row.cliente,
+                                          MAX_CLIENTE_DISPLAY_LENGTH,
+                                          clientDuplicateSeqs[index] || 0
+                                        )
                                   }
                                   title={
-                                    focusedClientRowIndex !== index && row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                    focusedClientRowIndex !== index &&
+                                    (row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                      (clientDuplicateSeqs[index] || 0) > 0)
                                       ? row.cliente
                                       : undefined
                                   }
@@ -2550,12 +2581,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 <span
                                   className="truncate"
                                   title={
-                                    row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                    row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                    (clientDuplicateSeqs[index] || 0) > 0
                                       ? row.cliente
                                       : undefined
                                   }
                                 >
-                                  {formatClienteDisplay(row.cliente)}
+                                  {formatClienteDisplay(
+                                    row.cliente,
+                                    MAX_CLIENTE_DISPLAY_LENGTH,
+                                    clientDuplicateSeqs[index] || 0
+                                  )}
                                 </span>
                                 {hasVerifiedSeparator ? (
                                   <span
@@ -2890,6 +2926,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 {filteredHistory.map(item => {
                   const isExpanded = expandedHistoryId === item.id;
                   const isEditingThis = editingHistoryId === item.id && historyEditDraft !== null;
+                  const historySourceRows = isEditingThis ? historyEditDraft.rows : item.rows;
+                  const historyDuplicateSeqs = computeDuplicateClientSequences(historySourceRows);
                   const displayRowsWithIdx = isEditingThis
                     ? historyEditDraft.rows
                         .map((row, idx) => ({ row, idx }))
@@ -3198,11 +3236,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                 value={
                                                   focusedHistoryClientIdx === idx
                                                     ? r.cliente
-                                                    : formatClienteDisplay(r.cliente)
+                                                    : formatClienteDisplay(
+                                                        r.cliente,
+                                                        MAX_CLIENTE_DISPLAY_LENGTH,
+                                                        historyDuplicateSeqs[idx] || 0
+                                                      )
                                                 }
                                                 title={
                                                   focusedHistoryClientIdx !== idx &&
-                                                  r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                                  (r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                                    (historyDuplicateSeqs[idx] || 0) > 0)
                                                     ? r.cliente
                                                     : undefined
                                                 }
@@ -3261,12 +3304,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                               <span
                                                 className="truncate"
                                                 title={
-                                                  r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                                  r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                                  (historyDuplicateSeqs[idx] || 0) > 0
                                                     ? r.cliente
                                                     : undefined
                                                 }
                                               >
-                                                {formatClienteDisplay(r.cliente)}
+                                                {formatClienteDisplay(
+                                                  r.cliente,
+                                                  MAX_CLIENTE_DISPLAY_LENGTH,
+                                                  historyDuplicateSeqs[idx] || 0
+                                                )}
                                               </span>
                                               {hasVerifiedSeparator && (
                                                 <span
@@ -3528,22 +3576,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   ? activePickerValue === name
                   : activePickerPendingRequest?.separador === name;
                 const sepColor = getSeparatorColor(name);
+                const isRemovingThis = removingSeparator === name;
                 return (
-                  <button
+                  <div
                     key={name}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    disabled={!isAdmin && requestingPedido !== null}
-                    onMouseDown={e => e.preventDefault()}
-                    onClick={() => {
-                      if (isAdmin) {
-                        handleSelectSavedSeparator(openSepPicker.index, name);
-                      } else {
-                        void handlePublicRequestSeparator(openSepPicker.index, name);
-                      }
-                    }}
-                    className={`w-full px-3 py-2.5 sm:py-2 text-left text-xs font-bold uppercase flex items-center justify-between gap-2 transition cursor-pointer disabled:opacity-60 ${
+                    className={`w-full flex items-center transition ${
                       isSelected
                         ? isAdmin
                           ? 'bg-blue-50 dark:bg-blue-950/60'
@@ -3551,23 +3588,59 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         : 'hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <span className="inline-flex items-center gap-2 min-w-0">
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${sepColor?.dot || 'bg-slate-400'}`}
-                        aria-hidden="true"
-                      />
-                      <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
-                        {name}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      disabled={(!isAdmin && requestingPedido !== null) || isRemovingThis}
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => {
+                        if (isAdmin) {
+                          handleSelectSavedSeparator(openSepPicker.index, name);
+                        } else {
+                          void handlePublicRequestSeparator(openSepPicker.index, name);
+                        }
+                      }}
+                      className="flex-1 min-w-0 px-3 py-2.5 sm:py-2 text-left text-xs font-bold uppercase flex items-center justify-between gap-2 cursor-pointer disabled:opacity-60"
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${sepColor?.dot || 'bg-slate-400'}`}
+                          aria-hidden="true"
+                        />
+                        <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
+                          {name}
+                        </span>
                       </span>
-                    </span>
-                    {isSelected && (
-                      isAdmin ? (
-                        <Check className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
-                      ) : (
-                        <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                      )
+                      {isSelected && (
+                        isAdmin ? (
+                          <Check className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+                        ) : (
+                          <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        )
+                      )}
+                    </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        disabled={removingSeparator !== null}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={e => {
+                          e.stopPropagation();
+                          void handleDeleteSeparator(name);
+                        }}
+                        title={`Excluir ${name}`}
+                        aria-label={`Excluir separador ${name}`}
+                        className="mr-1.5 h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 transition cursor-pointer disabled:opacity-50"
+                      >
+                        {isRemovingThis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
                     )}
-                  </button>
+                  </div>
                 );
               })
             )}
@@ -3797,8 +3870,52 @@ function escapeHtml(text: string): string {
 
 const MAX_CLIENTE_DISPLAY_LENGTH = 30;
 
-function formatClienteDisplay(text: string, maxLength = MAX_CLIENTE_DISPLAY_LENGTH): string {
+function stripTrailingDuplicateTag(value: string): string {
+  return value.replace(/\s*\(\d+\)\s*$/, '').trimEnd();
+}
+
+function extractClientBaseName(raw: string): string {
+  const cleaned = stripTrailingDuplicateTag(String(raw ?? '').replace(/\s+/g, ' ').trim()).toUpperCase();
+  if (!cleaned) return '';
+  const withoutCode = cleaned.match(/^\d+\s*[-–—]\s*(.+)$/);
+  return (withoutCode ? withoutCode[1] : cleaned).trim();
+}
+
+function computeDuplicateClientSequences(rows: DailyOrderRow[]): number[] {
+  const counts = new Map<string, number>();
+  const baseNames = rows.map(row => {
+    const base = extractClientBaseName(row.cliente);
+    if (base) {
+      counts.set(base, (counts.get(base) || 0) + 1);
+    }
+    return base;
+  });
+
+  const seen = new Map<string, number>();
+  return baseNames.map(base => {
+    if (!base || (counts.get(base) || 0) < 2) return 0;
+    const next = (seen.get(base) || 0) + 1;
+    seen.set(base, next);
+    return next;
+  });
+}
+
+function formatClienteDisplay(
+  text: string,
+  maxLength = MAX_CLIENTE_DISPLAY_LENGTH,
+  duplicateSeq = 0
+): string {
   const value = String(text ?? '');
+  if (duplicateSeq > 0) {
+    const base = stripTrailingDuplicateTag(value);
+    const suffix = ` (${duplicateSeq})`;
+    const available = Math.max(1, maxLength - suffix.length);
+    const trimmed =
+      base.length > available
+        ? base.slice(0, available).replace(/[\s\-–—,./]+$/g, '')
+        : base.trimEnd();
+    return `${trimmed}${suffix}`;
+  }
   if (value.length <= maxLength) return value;
   return `${value.slice(0, maxLength).trimEnd()}...`;
 }
