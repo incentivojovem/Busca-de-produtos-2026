@@ -359,6 +359,80 @@ service cloud.firestore {
       allow delete: if isAdminUser() && isValidOrderRequestId(requestId);
     }
 
+    function isValidOrderNoteFields(noteId, data) {
+      return data.id is string &&
+        data.id == noteId &&
+        data.dateKey is string &&
+        data.dateKey.size() == 10 &&
+        data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.pedido is int &&
+        data.pedido >= 1 &&
+        data.pedido <= 60 &&
+        data.id == (data.dateKey + '_' + string(data.pedido)) &&
+        data.cliente is string &&
+        data.cliente.size() >= 1 &&
+        data.cliente.size() <= 140 &&
+        data.note is string &&
+        data.note.size() >= 1 &&
+        data.note.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrderNoteCreate(noteId, data) {
+      return data.keys().hasAll([
+          'id',
+          'dateKey',
+          'pedido',
+          'cliente',
+          'note',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'dateKey',
+          'pedido',
+          'cliente',
+          'note',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidOrderNoteFields(noteId, data) &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidOrderNoteUpdate(noteId, incoming, existing) {
+      return incoming.keys().hasOnly([
+          'id',
+          'dateKey',
+          'pedido',
+          'cliente',
+          'note',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        incoming.diff(existing).affectedKeys().hasOnly(['note', 'updatedAt']) &&
+        isValidOrderNoteFields(noteId, incoming) &&
+        incoming.id == existing.id &&
+        incoming.dateKey == existing.dateKey &&
+        incoming.pedido == existing.pedido &&
+        incoming.cliente == existing.cliente &&
+        incoming.createdAt == existing.createdAt &&
+        incoming.updatedAt == request.time;
+    }
+
+    match /orderControlNotes/{noteId} {
+      allow get: if isValidOrderRequestId(noteId);
+      allow list: if request.query.limit <= 60 && resource.data.dateKey is string;
+      allow create: if isValidOrderRequestId(noteId) &&
+        isValidOrderNoteCreate(noteId, request.resource.data);
+      allow update: if isValidOrderRequestId(noteId) && resource != null &&
+        isValidOrderNoteUpdate(noteId, request.resource.data, resource.data);
+      allow delete: if isAdminUser() && isValidOrderRequestId(noteId);
+    }
+
     match /deliveryRoutes/{routeId} {
       allow read: if isAuthorizedUser();
       allow create: if isAdminUser() &&

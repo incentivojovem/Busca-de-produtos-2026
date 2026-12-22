@@ -167,6 +167,18 @@ export interface OrderSeparatorRequest {
   resolvedBy?: string;
 }
 
+export const ORDER_SHORTAGE_NOTE_MAX_LENGTH = 200;
+
+export interface OrderShortageNote {
+  id: string;
+  dateKey: string;
+  pedido: number;
+  cliente: string;
+  note: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface DeliveryDeparturePoint {
   label: string;
   address: string;

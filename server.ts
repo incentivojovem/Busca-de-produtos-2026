@@ -1328,11 +1328,24 @@ interface ServerOrderSeparatorRequest {
   resolvedBy?: string;
 }
 
+const ORDER_SHORTAGE_NOTE_MAX_LENGTH = 200;
+
+interface ServerOrderShortageNote {
+  id: string;
+  dateKey: string;
+  pedido: number;
+  cliente: string;
+  note: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface OrderControlStore {
   current: ServerOrderDay;
   history: ServerOrderHistoryEntry[];
   separators: string[];
   requests: ServerOrderSeparatorRequest[];
+  shortageNotes: ServerOrderShortageNote[];
 }
 
 function getSaoPauloDateKey(date = new Date()): string {
@@ -1460,6 +1473,42 @@ function removePendingRequestsForPedidos(store: OrderControlStore, pedidos: numb
   );
 }
 
+function sanitizeOrderShortageNotes(raw: unknown, currentDateKey: string): ServerOrderShortageNote[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, ServerOrderShortageNote>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<ServerOrderShortageNote>;
+    const pedido = Number(obj.pedido);
+    if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) continue;
+    const dateKey = typeof obj.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.dateKey)
+      ? obj.dateKey
+      : currentDateKey;
+    if (dateKey !== currentDateKey) continue;
+    const cliente = String(obj.cliente ?? '').slice(0, 140).toUpperCase().trim();
+    const note = String(obj.note ?? '').trim().slice(0, ORDER_SHORTAGE_NOTE_MAX_LENGTH);
+    if (!cliente || !note) continue;
+    const id = makeOrderRequestId(dateKey, pedido);
+    const nowIso = new Date().toISOString();
+    byId.set(id, {
+      id,
+      dateKey,
+      pedido,
+      cliente,
+      note,
+      createdAt: String(obj.createdAt || nowIso),
+      updatedAt: String(obj.updatedAt || nowIso)
+    });
+  }
+  return Array.from(byId.values()).sort((a, b) => a.pedido - b.pedido);
+}
+
+function removeShortageNotesForPedidos(store: OrderControlStore, pedidos: number[]): void {
+  if (!Array.isArray(store.shortageNotes) || pedidos.length === 0) return;
+  const set = new Set(pedidos);
+  store.shortageNotes = store.shortageNotes.filter(n => !set.has(n.pedido));
+}
+
 function hasOrderDayContent(day: ServerOrderDay): boolean {
   if (String(day.notaAnterior || '').trim() !== '') return true;
   return (
@@ -1531,7 +1580,8 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
       : [];
     const separators = sanitizeSeparatorsList(parsed?.separators);
     const requests = sanitizeOrderRequests(parsed?.requests, currentDateKey);
-    const store: OrderControlStore = { current, history, separators, requests };
+    const shortageNotes = sanitizeOrderShortageNotes(parsed?.shortageNotes, currentDateKey);
+    const store: OrderControlStore = { current, history, separators, requests, shortageNotes };
     orderStoreMemCache = { store, loadedAt: Date.now() };
     return store;
   } catch {
@@ -1545,7 +1595,8 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
       },
       history: [],
       separators: [],
-      requests: []
+      requests: [],
+      shortageNotes: []
     };
     orderStoreMemCache = { store: emptyStore, loadedAt: Date.now() };
     return emptyStore;
@@ -1562,6 +1613,7 @@ function broadcastOrderControlUpdate(store: OrderControlStore, rolledOverFrom: s
     data: store.current,
     separators: store.separators,
     requests: store.requests,
+    shortageNotes: store.shortageNotes,
     rolledOverFrom
   });
   const chunk = `event: update\ndata: ${payload}\n\n`;
@@ -1622,6 +1674,7 @@ async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolled
       updatedBy: 'auto-rollover-00h'
     };
     store.requests = [];
+    store.shortageNotes = [];
     await writeOrderStore(store, rolledOverFrom);
   }
 
@@ -1816,6 +1869,7 @@ app.get('/api/order-control', async (_req: Request, res: Response) => {
       data: result.store.current,
       separators: result.store.separators,
       requests: result.store.requests,
+      shortageNotes: result.store.shortageNotes,
       rolledOverFrom: result.rolledOverFrom
     });
   } catch (err: any) {
@@ -1840,6 +1894,7 @@ app.get('/api/order-control/stream', async (req: Request, res: Response) => {
       data: result.store.current,
       separators: result.store.separators,
       requests: result.store.requests,
+      shortageNotes: result.store.shortageNotes,
       rolledOverFrom: result.rolledOverFrom
     });
     res.write(`event: update\ndata: ${payload}\n\n`);
@@ -2178,6 +2233,99 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
   }
 });
 
+// Public endpoint: save/update item shortage observation for a filled order (max 200 chars)
+app.post('/api/order-control/shortage-note', async (req: Request, res: Response) => {
+  const pedido = Number(req.body?.pedido);
+  const clientDateKey = typeof req.body?.dateKey === 'string' ? req.body.dateKey.trim() : '';
+  const rawNote = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+
+  if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
+    return res.status(400).json({ error: 'Número do pedido inválido (deve ser entre 1 e 60).' });
+  }
+  if (!rawNote) {
+    return res.status(400).json({ error: 'Digite a observação de falta de itens antes de confirmar.' });
+  }
+  if (rawNote.length > ORDER_SHORTAGE_NOTE_MAX_LENGTH) {
+    return res.status(400).json({
+      error: `A observação deve ter no máximo ${ORDER_SHORTAGE_NOTE_MAX_LENGTH} caracteres.`
+    });
+  }
+
+  try {
+    const outcome = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      const todayKey = store.current.dateKey;
+
+      if (clientDateKey && clientDateKey !== todayKey) {
+        return { errorStatus: 409 as const, error: 'O dia virou após 00h. Atualize a página antes de enviar.' };
+      }
+
+      const row = store.current.rows[pedido - 1];
+      if (!row || !row.cliente.trim()) {
+        return { errorStatus: 400 as const, error: 'Este pedido não possui cliente preenchido.' };
+      }
+
+      const id = makeOrderRequestId(todayKey, pedido);
+      const nowIso = new Date().toISOString();
+      const existing = store.shortageNotes.find(n => n.id === id);
+      const nextNote: ServerOrderShortageNote = {
+        id,
+        dateKey: todayKey,
+        pedido,
+        cliente: row.cliente.trim().slice(0, 140).toUpperCase(),
+        note: rawNote.slice(0, ORDER_SHORTAGE_NOTE_MAX_LENGTH),
+        createdAt: existing ? existing.createdAt : nowIso,
+        updatedAt: nowIso
+      };
+
+      store.shortageNotes = [
+        ...store.shortageNotes.filter(n => n.id !== id),
+        nextNote
+      ].sort((a, b) => a.pedido - b.pedido);
+
+      await writeOrderStore(store);
+      return { ok: true as const, shortageNote: nextNote, shortageNotes: store.shortageNotes };
+    });
+
+    if ('errorStatus' in outcome && typeof outcome.errorStatus === 'number') {
+      return res.status(outcome.errorStatus).json({ error: outcome.error });
+    }
+
+    return res.json({
+      success: true,
+      shortageNote: outcome.shortageNote,
+      shortageNotes: outcome.shortageNotes
+    });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao salvar observação de falta de itens.' });
+  }
+});
+
+// ADM-only endpoint: remove a shortage note once resolved
+app.delete('/api/order-control/shortage-note/:pedido', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  const pedido = Number(req.params.pedido);
+  if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
+    return res.status(400).json({ error: 'Número do pedido inválido.' });
+  }
+
+  try {
+    const shortageNotes = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      removeShortageNotesForPedidos(store, [pedido]);
+      await writeOrderStore(store);
+      return store.shortageNotes;
+    });
+    return res.json({ success: true, shortageNotes });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao remover observação de falta de itens.' });
+  }
+});
+
 // ADM-only save endpoint
 app.put('/api/order-control', async (req: Request, res: Response) => {
   const authCheck = await verifyAdminRequest(req);
@@ -2279,10 +2427,14 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
         };
       }
 
-      // Clear stale pending requests for rows where ADM manually set a separator or cleared the row
+      // Clear stale pending requests and shortage notes for cleared rows
       const pedidosToClearReq: number[] = [];
+      const pedidosToClearNote: number[] = [];
       for (let i = 0; i < store.current.rows.length; i++) {
         const r = store.current.rows[i];
+        if (!r.cliente.trim()) {
+          pedidosToClearNote.push(r.pedido);
+        }
         if (!r.cliente.trim() || r.separador.trim()) {
           pedidosToClearReq.push(r.pedido);
         }
@@ -2290,12 +2442,16 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
       if (pedidosToClearReq.length > 0) {
         removePendingRequestsForPedidos(store, pedidosToClearReq);
       }
+      if (pedidosToClearNote.length > 0) {
+        removeShortageNotesForPedidos(store, pedidosToClearNote);
+      }
 
       await writeOrderStore(store);
       return {
         conflictRollover: false,
         data: store.current,
         requests: store.requests,
+        shortageNotes: store.shortageNotes,
         rolledOverFrom
       };
     });
@@ -2313,6 +2469,7 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
       success: true,
       data: result.data,
       requests: result.requests,
+      shortageNotes: result.shortageNotes,
       rolledOverFrom: result.rolledOverFrom
     });
   } catch (err: any) {
@@ -2367,6 +2524,7 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
         updatedBy: authCheck.email
       };
       store.requests = [];
+      store.shortageNotes = [];
 
       await writeOrderStore(store);
       return store;
@@ -2376,7 +2534,8 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
       success: true,
       data: result.current,
       history: result.history,
-      requests: result.requests
+      requests: result.requests,
+      shortageNotes: result.shortageNotes
     });
   } catch (err: any) {
     return res.status(500).json({ error: 'Falha ao arquivar lista atual.' });

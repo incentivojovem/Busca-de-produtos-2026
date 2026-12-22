@@ -20,7 +20,9 @@ import {
   DailyOrderHistoryRecord,
   DailyOrderRow,
   OrderSeparatorRequest,
-  OrderSeparatorRequestStatus
+  OrderSeparatorRequestStatus,
+  OrderShortageNote,
+  ORDER_SHORTAGE_NOTE_MAX_LENGTH
 } from '../types';
 import { CACHE_TTL, memGet, memSet, memDelete, withInFlight } from './smartCache';
 
@@ -29,14 +31,17 @@ const CURRENT_DOC_ID = 'current';
 const SEPARATORS_DOC_ID = 'separators';
 const HISTORY_COLLECTION = 'orderControlHistory';
 const REQUESTS_COLLECTION = 'orderControlRequests';
+const SHORTAGE_NOTES_COLLECTION = 'orderControlNotes';
 const LOCAL_CACHE_KEY = 'sf_order_control_current_v1';
 const LOCAL_HISTORY_KEY = 'sf_order_control_history_v1';
 const LOCAL_SEPARATORS_KEY = 'sf_order_control_separators_v1';
 const LOCAL_REQUESTS_KEY = 'sf_order_control_requests_v1';
+const LOCAL_SHORTAGE_NOTES_KEY = 'sf_order_control_shortage_notes_v1';
 const MEM_ORDER_CURRENT_KEY = 'order_control_current_v1';
 const MEM_ORDER_HISTORY_KEY = 'order_control_history_v1';
 const MEM_ORDER_SEPARATORS_KEY = 'order_control_separators_v1';
 const MEM_ORDER_REQUESTS_KEY = 'order_control_requests_v1';
+const MEM_ORDER_SHORTAGE_NOTES_KEY = 'order_control_shortage_notes_v1';
 const BROADCAST_CHANNEL_NAME = 'sf_order_control_sync_v1';
 
 export type OrderControlPatchOp =
@@ -56,6 +61,7 @@ function notifyOrderControlBroadcast(payload: {
   data?: DailyOrderControlData;
   separators?: string[];
   requests?: OrderSeparatorRequest[];
+  shortageNotes?: OrderShortageNote[];
   rolledOverFrom?: string | null;
 }): void {
   if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
@@ -392,6 +398,93 @@ async function clearStaleFirestoreRequestsIfAdmin(data: DailyOrderControlData): 
   }
 }
 
+export function sanitizeOrderShortageNotesList(
+  raw: unknown,
+  currentDateKey = getSaoPauloDateKey()
+): OrderShortageNote[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, OrderShortageNote>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<OrderShortageNote>;
+    const pedido = Number(obj.pedido);
+    if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) continue;
+    const dateKey =
+      typeof obj.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.dateKey)
+        ? obj.dateKey
+        : currentDateKey;
+    if (dateKey !== currentDateKey) continue;
+    const cliente = String(obj.cliente ?? '').slice(0, 140).toUpperCase().trim();
+    const note = String(obj.note ?? '').trim().slice(0, ORDER_SHORTAGE_NOTE_MAX_LENGTH);
+    if (!cliente || !note) continue;
+    const id = makeOrderRequestId(dateKey, pedido);
+    byId.set(id, {
+      id,
+      dateKey,
+      pedido,
+      cliente,
+      note,
+      createdAt: timestampToIso(obj.createdAt),
+      updatedAt: timestampToIso(obj.updatedAt)
+    });
+  }
+  return Array.from(byId.values()).sort((a, b) => a.pedido - b.pedido);
+}
+
+function saveLocalShortageNotes(list: OrderShortageNote[], dateKey = getSaoPauloDateKey()): void {
+  try {
+    localStorage.setItem(
+      LOCAL_SHORTAGE_NOTES_KEY,
+      JSON.stringify(sanitizeOrderShortageNotesList(list, dateKey))
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readLocalShortageNotes(dateKey = getSaoPauloDateKey()): OrderShortageNote[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_SHORTAGE_NOTES_KEY);
+    if (!raw) return [];
+    return sanitizeOrderShortageNotesList(JSON.parse(raw), dateKey);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchFirestoreShortageNotesForDate(dateKey: string): Promise<OrderShortageNote[]> {
+  try {
+    const q = query(
+      collection(db, SHORTAGE_NOTES_COLLECTION),
+      where('dateKey', '==', dateKey),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    return sanitizeOrderShortageNotesList(
+      snap.docs.map(d => ({ ...d.data(), id: d.id })),
+      dateKey
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function clearStaleFirestoreShortageNotesIfAdmin(data: DailyOrderControlData): Promise<void> {
+  if (!auth.currentUser) return;
+  try {
+    const notes = await fetchFirestoreShortageNotesForDate(data.dateKey);
+    const toRemove = notes.filter(n => {
+      const row = data.rows[n.pedido - 1];
+      return !row || !row.cliente.trim();
+    });
+    for (const item of toRemove) {
+      await deleteDoc(doc(db, SHORTAGE_NOTES_COLLECTION, item.id)).catch(() => undefined);
+    }
+  } catch {
+    // non-blocking
+  }
+}
+
 async function getIdTokenOrNull(): Promise<string | null> {
   try {
     if (!auth.currentUser) return null;
@@ -452,6 +545,7 @@ export async function fetchCurrentOrderControl(options?: {
   rolledOverFrom: string | null;
   separators?: string[];
   requests?: OrderSeparatorRequest[];
+  shortageNotes?: OrderShortageNote[];
 }> {
   const todayKey = getSaoPauloDateKey();
   const forceRefresh = Boolean(options?.forceRefresh);
@@ -462,6 +556,7 @@ export async function fetchCurrentOrderControl(options?: {
       rolledOverFrom: string | null;
       separators?: string[];
       requests?: OrderSeparatorRequest[];
+      shortageNotes?: OrderShortageNote[];
     }>(MEM_ORDER_CURRENT_KEY);
     if (cached && cached.data?.dateKey === todayKey) {
       return cached;
@@ -507,13 +602,20 @@ export async function fetchCurrentOrderControl(options?: {
               memSet(MEM_ORDER_REQUESTS_KEY, requests, CACHE_TTL.ORDER_CONTROL_MS);
             }
 
+            let shortageNotes: OrderShortageNote[] | undefined;
+            if (Array.isArray(json.shortageNotes)) {
+              shortageNotes = sanitizeOrderShortageNotesList(json.shortageNotes, normalized.dateKey);
+              saveLocalShortageNotes(shortageNotes, normalized.dateKey);
+              memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, shortageNotes, CACHE_TTL.ORDER_CONTROL_MS);
+            }
+
             // Keep Firestore mirror synced on rollover when ADM opens/logs in
             if (rolledOverFrom) {
               const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
               if (!rolledOverFrom && fsRolled) rolledOverFrom = fsRolled;
             }
 
-            const result = { data: normalized, rolledOverFrom, separators, requests };
+            const result = { data: normalized, rolledOverFrom, separators, requests, shortageNotes };
             memSet(MEM_ORDER_CURRENT_KEY, result, CACHE_TTL.ORDER_CONTROL_MS);
             return result;
           }
@@ -527,10 +629,11 @@ export async function fetchCurrentOrderControl(options?: {
         const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
         if (fsRolled) rolledOverFrom = fsRolled;
 
-        const [snap, sepSnap, fsRequests] = await Promise.all([
+        const [snap, sepSnap, fsRequests, fsShortageNotes] = await Promise.all([
           getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID)),
           getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID)).catch(() => null),
-          fetchFirestoreRequestsForDate(todayKey)
+          fetchFirestoreRequestsForDate(todayKey),
+          fetchFirestoreShortageNotesForDate(todayKey)
         ]);
 
         let separators: string[] | undefined;
@@ -546,6 +649,11 @@ export async function fetchCurrentOrderControl(options?: {
           memSet(MEM_ORDER_REQUESTS_KEY, fsRequests, CACHE_TTL.ORDER_CONTROL_MS);
         }
 
+        if (fsShortageNotes.length > 0) {
+          saveLocalShortageNotes(fsShortageNotes, todayKey);
+          memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, fsShortageNotes, CACHE_TTL.ORDER_CONTROL_MS);
+        }
+
         if (snap.exists()) {
           const raw = snap.data() as Partial<DailyOrderControlData>;
           const fsKey = String(raw?.dateKey || todayKey);
@@ -559,13 +667,20 @@ export async function fetchCurrentOrderControl(options?: {
               ...(raw?.updatedBy ? { updatedBy: String(raw.updatedBy) } : {})
             };
             saveLocalCurrent(data);
-            return { data, rolledOverFrom, separators, requests: fsRequests };
+            return {
+              data,
+              rolledOverFrom,
+              separators,
+              requests: fsRequests,
+              shortageNotes: fsShortageNotes
+            };
           } else {
             // Day changed on read-only static host
             const blank = createBlankDailyOrderData(todayKey);
             saveLocalCurrent(blank);
             saveLocalRequests([], todayKey);
-            return { data: blank, rolledOverFrom: fsKey, separators, requests: [] };
+            saveLocalShortageNotes([], todayKey);
+            return { data: blank, rolledOverFrom: fsKey, separators, requests: [], shortageNotes: [] };
           }
         }
       } catch {
@@ -590,13 +705,21 @@ export async function fetchCurrentOrderControl(options?: {
           const blank = createBlankDailyOrderData(todayKey);
           saveLocalCurrent(blank);
           saveLocalRequests([], todayKey);
-          return { data: blank, rolledOverFrom: local.dateKey, separators: localSeps, requests: [] };
+          saveLocalShortageNotes([], todayKey);
+          return {
+            data: blank,
+            rolledOverFrom: local.dateKey,
+            separators: localSeps,
+            requests: [],
+            shortageNotes: []
+          };
         }
         return {
           data: local,
           rolledOverFrom: null,
           separators: localSeps,
-          requests: readLocalRequests(todayKey)
+          requests: readLocalRequests(todayKey),
+          shortageNotes: readLocalShortageNotes(todayKey)
         };
       }
 
@@ -606,7 +729,8 @@ export async function fetchCurrentOrderControl(options?: {
         data: fresh,
         rolledOverFrom: null,
         separators: localSeps,
-        requests: readLocalRequests(todayKey)
+        requests: readLocalRequests(todayKey),
+        shortageNotes: readLocalShortageNotes(todayKey)
       };
     }
   );
@@ -736,6 +860,7 @@ export async function saveCurrentOrderControl(payload: {
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID), effectiveData);
     await clearStaleFirestoreRequestsIfAdmin(effectiveData);
+    await clearStaleFirestoreShortageNotesIfAdmin(effectiveData);
   } catch {
     // Non-blocking if firestore.rules hasn't been deployed yet on productsearch231
   }
@@ -748,6 +873,13 @@ export async function saveCurrentOrderControl(payload: {
   saveLocalRequests(nextLocalRequests, effectiveData.dateKey);
   memSet(MEM_ORDER_REQUESTS_KEY, nextLocalRequests, CACHE_TTL.ORDER_CONTROL_MS);
 
+  const nextLocalShortageNotes = readLocalShortageNotes(effectiveData.dateKey).filter(n => {
+    const row = effectiveData.rows[n.pedido - 1];
+    return Boolean(row && row.cliente.trim());
+  });
+  saveLocalShortageNotes(nextLocalShortageNotes, effectiveData.dateKey);
+  memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, nextLocalShortageNotes, CACHE_TTL.ORDER_CONTROL_MS);
+
   saveLocalCurrent(effectiveData);
   memSet(
     MEM_ORDER_CURRENT_KEY,
@@ -755,11 +887,16 @@ export async function saveCurrentOrderControl(payload: {
       data: effectiveData,
       rolledOverFrom: null,
       separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
-      requests: nextLocalRequests
+      requests: nextLocalRequests,
+      shortageNotes: nextLocalShortageNotes
     },
     CACHE_TTL.ORDER_CONTROL_MS
   );
-  notifyOrderControlBroadcast({ data: effectiveData, requests: nextLocalRequests });
+  notifyOrderControlBroadcast({
+    data: effectiveData,
+    requests: nextLocalRequests,
+    shortageNotes: nextLocalShortageNotes
+  });
   return { data: effectiveData };
 }
 
@@ -872,10 +1009,12 @@ export async function archiveAndClearCurrentOrderControl(): Promise<{
   const blank = createBlankDailyOrderData(getSaoPauloDateKey());
   saveLocalCurrent(blank);
   saveLocalRequests([], blank.dateKey);
+  saveLocalShortageNotes([], blank.dateKey);
   memDelete(MEM_ORDER_CURRENT_KEY);
   memDelete(MEM_ORDER_HISTORY_KEY);
   memSet(MEM_ORDER_REQUESTS_KEY, [], CACHE_TTL.ORDER_CONTROL_MS);
-  notifyOrderControlBroadcast({ data: blank, requests: [] });
+  memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, [], CACHE_TTL.ORDER_CONTROL_MS);
+  notifyOrderControlBroadcast({ data: blank, requests: [], shortageNotes: [] });
   const mergedHistory = await fetchOrderControlHistory({ forceRefresh: true }).catch(() => nextLocalHistory);
   return { data: blank, history: mergedHistory };
 }
@@ -1731,12 +1870,189 @@ export async function resolveOrderSeparationRequest(payload: {
   };
 }
 
+export async function saveOrderShortageNote(payload: {
+  dateKey: string;
+  pedido: number;
+  cliente: string;
+  note: string;
+}): Promise<{ shortageNote: OrderShortageNote; shortageNotes: OrderShortageNote[] }> {
+  const todayKey = payload.dateKey || getSaoPauloDateKey();
+  const pedido = Number(payload.pedido);
+  const cleanCliente = String(payload.cliente ?? '').trim().slice(0, 140).toUpperCase();
+  const cleanNote = String(payload.note ?? '').trim().slice(0, ORDER_SHORTAGE_NOTE_MAX_LENGTH);
+
+  if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
+    throw new Error('Número do pedido inválido.');
+  }
+  if (!cleanCliente) {
+    throw new Error('Este pedido não possui cliente preenchido.');
+  }
+  if (!cleanNote) {
+    throw new Error('Digite a observação de falta de itens antes de confirmar.');
+  }
+
+  let serverNote: OrderShortageNote | null = null;
+  let serverList: OrderShortageNote[] | null = null;
+
+  try {
+    const res = await tryProxyFetch('/api/order-control/shortage-note', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dateKey: todayKey,
+        pedido,
+        note: cleanNote
+      })
+    });
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Não foi possível salvar a observação.');
+      }
+      if (json?.shortageNote) {
+        serverNote = sanitizeOrderShortageNotesList([json.shortageNote], todayKey)[0] || null;
+      }
+      if (Array.isArray(json?.shortageNotes)) {
+        serverList = sanitizeOrderShortageNotesList(json.shortageNotes, todayKey);
+      }
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (
+      msg.includes('Digite a observação') ||
+      msg.includes('máximo') ||
+      msg.includes('não possui cliente') ||
+      msg.includes('virou após 00h') ||
+      msg.includes('Número do pedido inválido')
+    ) {
+      throw err;
+    }
+  }
+
+  const noteId = makeOrderRequestId(todayKey, pedido);
+  let fsSynced = false;
+
+  // Best-effort Firestore mirror compliant with /orderControlNotes/{noteId}
+  try {
+    const noteRef = doc(db, SHORTAGE_NOTES_COLLECTION, noteId);
+    const existingSnap = await getDoc(noteRef);
+    if (existingSnap.exists()) {
+      await updateDoc(noteRef, {
+        note: cleanNote,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(noteRef, {
+        id: noteId,
+        dateKey: todayKey,
+        pedido,
+        cliente: cleanCliente,
+        note: cleanNote,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    fsSynced = true;
+  } catch (err: any) {
+    if (!serverNote) {
+      const code = String(err?.code || '');
+      if (code.includes('permission-denied')) {
+        throw new Error(
+          'Permissão negada ao gravar a observação no Firebase. Publique as regras atualizadas de firestore.rules.'
+        );
+      }
+      throw new Error(err?.message || 'Não foi possível salvar a observação de falta de itens.');
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const effectiveNote: OrderShortageNote = serverNote || {
+    id: noteId,
+    dateKey: todayKey,
+    pedido,
+    cliente: cleanCliente,
+    note: cleanNote,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+
+  const nextList = serverList
+    ? serverList
+    : sanitizeOrderShortageNotesList(
+        [...readLocalShortageNotes(todayKey).filter(n => n.id !== noteId), effectiveNote],
+        todayKey
+      );
+
+  if (serverNote || fsSynced) {
+    saveLocalShortageNotes(nextList, todayKey);
+    memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, nextList, CACHE_TTL.ORDER_CONTROL_MS);
+    notifyOrderControlBroadcast({ shortageNotes: nextList });
+  }
+
+  return { shortageNote: effectiveNote, shortageNotes: nextList };
+}
+
+export async function deleteOrderShortageNote(payload: {
+  dateKey: string;
+  pedido: number;
+}): Promise<{ shortageNotes: OrderShortageNote[] }> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para remover observações.');
+  }
+
+  const todayKey = payload.dateKey || getSaoPauloDateKey();
+  const pedido = Number(payload.pedido);
+  if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
+    throw new Error('Número do pedido inválido.');
+  }
+
+  let serverList: OrderShortageNote[] | null = null;
+  try {
+    const res = await tryProxyFetch(`/api/order-control/shortage-note/${pedido}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Não foi possível remover a observação.');
+      }
+      if (Array.isArray(json?.shortageNotes)) {
+        serverList = sanitizeOrderShortageNotesList(json.shortageNotes, todayKey);
+      }
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('administradores') || msg.includes('Sessão')) {
+      throw err;
+    }
+  }
+
+  const noteId = makeOrderRequestId(todayKey, pedido);
+  try {
+    await deleteDoc(doc(db, SHORTAGE_NOTES_COLLECTION, noteId));
+  } catch {
+    // non-blocking
+  }
+
+  const nextList =
+    serverList ?? readLocalShortageNotes(todayKey).filter(n => n.id !== noteId);
+  saveLocalShortageNotes(nextList, todayKey);
+  memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, nextList, CACHE_TTL.ORDER_CONTROL_MS);
+  notifyOrderControlBroadcast({ shortageNotes: nextList });
+  return { shortageNotes: nextList };
+}
+
 export function subscribeToOrderControlUpdates(options: {
   isAdmin: boolean;
   onUpdate: (payload: {
     data?: DailyOrderControlData;
     separators?: string[];
     requests?: OrderSeparatorRequest[];
+    shortageNotes?: OrderShortageNote[];
     rolledOverFrom?: string | null;
     source: 'sse' | 'firestore' | 'broadcast';
   }) => void;
@@ -1771,6 +2087,12 @@ export function subscribeToOrderControlUpdates(options: {
         const nextReqs = Array.isArray(evt.data.requests)
           ? sanitizeOrderRequestsList(evt.data.requests, nextData?.dateKey || getSaoPauloDateKey())
           : undefined;
+        const nextNotes = Array.isArray(evt.data.shortageNotes)
+          ? sanitizeOrderShortageNotesList(
+              evt.data.shortageNotes,
+              nextData?.dateKey || getSaoPauloDateKey()
+            )
+          : undefined;
         if (nextData) {
           saveLocalCurrent(nextData);
           memSet(
@@ -1779,7 +2101,9 @@ export function subscribeToOrderControlUpdates(options: {
               data: nextData,
               rolledOverFrom: evt.data.rolledOverFrom || null,
               separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
-              requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined
+              requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
+              shortageNotes:
+                nextNotes ?? memGet<OrderShortageNote[]>(MEM_ORDER_SHORTAGE_NOTES_KEY) ?? undefined
             },
             CACHE_TTL.ORDER_CONTROL_MS
           );
@@ -1792,11 +2116,16 @@ export function subscribeToOrderControlUpdates(options: {
           saveLocalRequests(nextReqs, nextData?.dateKey || getSaoPauloDateKey());
           memSet(MEM_ORDER_REQUESTS_KEY, nextReqs, CACHE_TTL.ORDER_CONTROL_MS);
         }
-        if (nextData || nextSeps || nextReqs) {
+        if (nextNotes) {
+          saveLocalShortageNotes(nextNotes, nextData?.dateKey || getSaoPauloDateKey());
+          memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, nextNotes, CACHE_TTL.ORDER_CONTROL_MS);
+        }
+        if (nextData || nextSeps || nextReqs || nextNotes) {
           options.onUpdate({
             data: nextData,
             separators: nextSeps,
             requests: nextReqs,
+            shortageNotes: nextNotes,
             rolledOverFrom: evt.data.rolledOverFrom || null,
             source: 'broadcast'
           });
@@ -1829,6 +2158,12 @@ export function subscribeToOrderControlUpdates(options: {
           const nextReqs = Array.isArray(parsed?.requests)
             ? sanitizeOrderRequestsList(parsed.requests, nextData?.dateKey || getSaoPauloDateKey())
             : undefined;
+          const nextNotes = Array.isArray(parsed?.shortageNotes)
+            ? sanitizeOrderShortageNotesList(
+                parsed.shortageNotes,
+                nextData?.dateKey || getSaoPauloDateKey()
+              )
+            : undefined;
           if (nextData) {
             saveLocalCurrent(nextData);
             memSet(
@@ -1837,7 +2172,9 @@ export function subscribeToOrderControlUpdates(options: {
                 data: nextData,
                 rolledOverFrom: parsed?.rolledOverFrom || null,
                 separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
-                requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined
+                requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
+                shortageNotes:
+                  nextNotes ?? memGet<OrderShortageNote[]>(MEM_ORDER_SHORTAGE_NOTES_KEY) ?? undefined
               },
               CACHE_TTL.ORDER_CONTROL_MS
             );
@@ -1850,11 +2187,16 @@ export function subscribeToOrderControlUpdates(options: {
             saveLocalRequests(nextReqs, nextData?.dateKey || getSaoPauloDateKey());
             memSet(MEM_ORDER_REQUESTS_KEY, nextReqs, CACHE_TTL.ORDER_CONTROL_MS);
           }
-          if (nextData || nextSeps || nextReqs) {
+          if (nextNotes) {
+            saveLocalShortageNotes(nextNotes, nextData?.dateKey || getSaoPauloDateKey());
+            memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, nextNotes, CACHE_TTL.ORDER_CONTROL_MS);
+          }
+          if (nextData || nextSeps || nextReqs || nextNotes) {
             options.onUpdate({
               data: nextData,
               separators: nextSeps,
               requests: nextReqs,
+              shortageNotes: nextNotes,
               rolledOverFrom: parsed?.rolledOverFrom || null,
               source: 'sse'
             });
@@ -1887,6 +2229,7 @@ export function subscribeToOrderControlUpdates(options: {
           rolledOverFrom: string | null;
           separators?: string[];
           requests?: OrderSeparatorRequest[];
+          shortageNotes?: OrderShortageNote[];
         }>(MEM_ORDER_CURRENT_KEY);
         if (!cached?.data?.updatedAt || nextData.updatedAt >= cached.data.updatedAt) {
           saveLocalCurrent(nextData);
@@ -1896,7 +2239,8 @@ export function subscribeToOrderControlUpdates(options: {
               data: nextData,
               rolledOverFrom: null,
               separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
-              requests: memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined
+              requests: memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
+              shortageNotes: memGet<OrderShortageNote[]>(MEM_ORDER_SHORTAGE_NOTES_KEY) ?? undefined
             },
             CACHE_TTL.ORDER_CONTROL_MS
           );
@@ -1963,6 +2307,37 @@ export function subscribeToOrderControlUpdates(options: {
       }
     );
     cleanups.push(unsubReqs);
+  } catch {
+    // ignore listener setup failure
+  }
+
+  // Listen to today's shortage notes in real time for both public & ADM views
+  try {
+    const todayKey = getSaoPauloDateKey();
+    const unsubNotes = onSnapshot(
+      query(
+        collection(db, SHORTAGE_NOTES_COLLECTION),
+        where('dateKey', '==', todayKey),
+        limit(60)
+      ),
+      snap => {
+        if (disposed) return;
+        const nextNotes = sanitizeOrderShortageNotesList(
+          snap.docs.map(d => ({ ...d.data(), id: d.id })),
+          todayKey
+        );
+        saveLocalShortageNotes(nextNotes, todayKey);
+        memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, nextNotes, CACHE_TTL.ORDER_CONTROL_MS);
+        options.onUpdate({
+          shortageNotes: nextNotes,
+          source: 'firestore'
+        });
+      },
+      () => {
+        // Silent fallback if rules haven't been deployed yet
+      }
+    );
+    cleanups.push(unsubNotes);
   } catch {
     // ignore listener setup failure
   }
