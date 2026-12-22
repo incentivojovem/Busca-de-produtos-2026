@@ -23,7 +23,8 @@ import {
   Plus,
   UserPlus,
   Loader2,
-  Pencil
+  Pencil,
+  BarChart3
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
@@ -42,7 +43,11 @@ import {
   fetchSavedSeparators,
   addSavedSeparator,
   removeSavedSeparator,
-  normalizeSeparatorName
+  normalizeSeparatorName,
+  subscribeToOrderControlUpdates,
+  applyOrderControlPatch,
+  OrderControlPatch,
+  OrderControlPatchOp
 } from '../utils/orderControlService';
 
 interface ControlePedidosViewProps {
@@ -58,7 +63,9 @@ interface ControlePedidosViewProps {
 }
 
 type ViewTab = 'lista' | 'historico';
-type RowFilter = 'all' | 'filled' | 'pending_sep';
+type RowFilter = 'all' | 'filled' | 'pending_sep' | 'dados';
+
+const HEADER_EXPANDED_STORAGE_KEY = 'sf_order_control_header_expanded_v1';
 
 interface SeparatorColorStyle {
   text: string;
@@ -109,6 +116,25 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [activeSubTab, setActiveSubTab] = useState<ViewTab>('lista');
   const [searchTerm, setSearchTerm] = useState('');
   const [rowFilter, setRowFilter] = useState<RowFilter>('all');
+  const [isHeaderExpanded, setIsHeaderExpanded] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(HEADER_EXPANDED_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleHeaderExpanded = useCallback(() => {
+    setIsHeaderExpanded(prev => {
+      const next = !prev;
+      try {
+        localStorage.setItem(HEADER_EXPANDED_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   // QR Modal & Archive Confirmation
   const [showQrModal, setShowQrModal] = useState(false);
@@ -151,6 +177,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [focusedClientRowIndex, setFocusedClientRowIndex] = useState<number | null>(null);
 
   const dirtyRef = useRef(false);
+  const savingRef = useRef(false);
+  const pendingOpsRef = useRef<OrderControlPatchOp[]>([]);
+  const sseConnectedRef = useRef(false);
   const latestDataRef = useRef<DailyOrderControlData>(orderData);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clientInputRefs = useRef<Array<HTMLInputElement | null>>([]);
@@ -206,7 +235,75 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     loadCurrent(false);
   }, [loadCurrent]);
 
-  // Automatic midnight 00h check & public live sync every 60s (paused when tab is hidden)
+  // Real-time live sync across tabs & devices (BroadcastChannel + SSE + Firestore onSnapshot)
+  useEffect(() => {
+    const mergeIncoming = (incoming: DailyOrderControlData, rolledOverFrom?: string | null) => {
+      const current = latestDataRef.current;
+      const isNewerDay = Boolean(incoming.dateKey && current?.dateKey && incoming.dateKey !== current.dateKey);
+      const isNewerTs =
+        !current?.updatedAt ||
+        !incoming.updatedAt ||
+        incoming.updatedAt > current.updatedAt ||
+        isNewerDay;
+
+      if (!isNewerTs && !rolledOverFrom) return;
+
+      if (rolledOverFrom || isNewerDay) {
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        pendingOpsRef.current = [];
+        dirtyRef.current = false;
+        setOrderData(incoming);
+        setSaveState('saved');
+        if (rolledOverFrom) {
+          const [y, m, d] = rolledOverFrom.split('-');
+          const formattedOld = y && m && d ? `${d}/${m}/${y}` : rolledOverFrom;
+          setRolloverNotice(
+            `Novo dia após 00h: os pedidos de ${formattedOld} foram salvos no histórico e a lista de 60 linhas foi limpa automaticamente.`
+          );
+        }
+        return;
+      }
+
+      // Preserve any locally queued unsaved edits while updating every other row immediately
+      if (pendingOpsRef.current.length > 0) {
+        const merged = applyOrderControlPatch(incoming, {
+          type: 'batch',
+          ops: pendingOpsRef.current
+        });
+        setOrderData(merged);
+      } else {
+        setOrderData(incoming);
+        if (!savingRef.current) {
+          dirtyRef.current = false;
+          setSaveState('saved');
+        }
+      }
+    };
+
+    const unsubscribe = subscribeToOrderControlUpdates({
+      isAdmin,
+      onSseStatusChange: connected => {
+        sseConnectedRef.current = connected;
+      },
+      onUpdate: ({ data, separators, rolledOverFrom }) => {
+        if (data) {
+          mergeIncoming(data, rolledOverFrom);
+        }
+        if (isAdmin && Array.isArray(separators)) {
+          setSavedSeparators(separators);
+        }
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [isAdmin]);
+
+  // Automatic midnight 00h check & fallback polling when SSE is disconnected (paused when tab is hidden)
   useEffect(() => {
     const checkDateOrRefresh = () => {
       if (document.visibilityState !== 'visible') return;
@@ -217,19 +314,24 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           clearTimeout(saveTimerRef.current);
           saveTimerRef.current = null;
         }
+        pendingOpsRef.current = [];
         dirtyRef.current = false;
         loadCurrent(true, true);
         return;
       }
-      if (!isAdmin && !dirtyRef.current) {
-        loadCurrent(true, false);
+      if (!sseConnectedRef.current && !savingRef.current && pendingOpsRef.current.length === 0) {
+        loadCurrent(true, true);
       }
     };
 
-    const interval = setInterval(checkDateOrRefresh, 60_000);
-    const onFocus = () => checkDateOrRefresh();
+    const interval = setInterval(checkDateOrRefresh, 8_000);
+    const onFocus = () => {
+      if (!savingRef.current && pendingOpsRef.current.length === 0) {
+        loadCurrent(true, true);
+      }
+    };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') checkDateOrRefresh();
+      if (document.visibilityState === 'visible') onFocus();
     };
 
     window.addEventListener('focus', onFocus);
@@ -239,7 +341,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isAdmin, loadCurrent]);
+  }, [loadCurrent]);
 
   useEffect(() => {
     return () => {
@@ -281,13 +383,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   }, [openSepPicker]);
 
   const persistNow = useCallback(
-    async (dataToSave: DailyOrderControlData, showToastOnSuccess = false) => {
+    async (
+      dataToSave: DailyOrderControlData,
+      showToastOnSuccess = false,
+      patch?: OrderControlPatch
+    ) => {
       if (!isAdmin) return;
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
 
+      savingRef.current = true;
       setSaving(true);
       setSaveState('saving');
       setErrorMessage(null);
@@ -296,52 +403,123 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         const res = await saveCurrentOrderControl({
           dateKey: dataToSave.dateKey,
           notaAnterior: dataToSave.notaAnterior,
-          rows: dataToSave.rows
+          rows: dataToSave.rows,
+          patch
         });
 
-        dirtyRef.current = false;
-        setOrderData(res.data);
-        setSaveState('saved');
-
         if (res.conflictRollover) {
+          pendingOpsRef.current = [];
+          dirtyRef.current = false;
+          setOrderData(res.data);
+          setSaveState('saved');
           setRolloverNotice(
             'Virada de dia (00h) detectada: a lista anterior foi salva no histórico e uma nova planilha limpa foi aberta para hoje.'
           );
           onToast?.('Dia virado após 00h — nova lista limpa iniciada.');
-        } else if (showToastOnSuccess) {
+          return;
+        }
+
+        if (pendingOpsRef.current.length > 0) {
+          const merged = applyOrderControlPatch(res.data, {
+            type: 'batch',
+            ops: pendingOpsRef.current
+          });
+          setOrderData(merged);
+        } else {
+          dirtyRef.current = false;
+          setOrderData(res.data);
+          setSaveState('saved');
+        }
+
+        if (showToastOnSuccess) {
           onToast?.('Lista de Controle de Pedidos salva.');
         }
       } catch (err: any) {
         setSaveState('error');
         setErrorMessage(err?.message || 'Erro ao salvar alterações.');
       } finally {
+        savingRef.current = false;
         setSaving(false);
       }
     },
     [isAdmin, onToast]
   );
 
-  const scheduleAutoSave = useCallback(
-    (nextData: DailyOrderControlData) => {
+  const enqueuePatchOp = useCallback((op: OrderControlPatchOp) => {
+    const queue = pendingOpsRef.current;
+    if (op.type === 'nota') {
+      pendingOpsRef.current = [...queue.filter(q => q.type !== 'nota'), op];
+      return;
+    }
+    if (op.type === 'clear_row') {
+      pendingOpsRef.current = [
+        ...queue.filter(q => !((q.type === 'row' || q.type === 'clear_row') && q.index === op.index)),
+        op
+      ];
+      return;
+    }
+    // Merge row field updates for the same row index
+    const existingIdx = queue.findIndex(q => q.type === 'row' && q.index === op.index);
+    if (existingIdx >= 0) {
+      const existing = queue[existingIdx] as Extract<OrderControlPatchOp, { type: 'row' }>;
+      const nextQueue = [...queue];
+      nextQueue[existingIdx] = {
+        type: 'row',
+        index: op.index,
+        fields: { ...existing.fields, ...op.fields }
+      };
+      pendingOpsRef.current = nextQueue;
+      return;
+    }
+    pendingOpsRef.current = [...queue, op];
+  }, []);
+
+  const flushPendingOps = useCallback(
+    async (showToastOnSuccess = false) => {
       if (!isAdmin) return;
-      dirtyRef.current = true;
-      setSaveState('dirty');
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = setTimeout(() => {
-        persistNow(latestDataRef.current, false);
-      }, 900);
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const ops = pendingOpsRef.current;
+      if (ops.length === 0) return;
+      pendingOpsRef.current = [];
+      const patch: OrderControlPatch = ops.length === 1 ? ops[0] : { type: 'batch', ops };
+      await persistNow(latestDataRef.current, showToastOnSuccess, patch);
     },
     [isAdmin, persistNow]
   );
 
+  const schedulePatchSave = useCallback(
+    (op: OrderControlPatchOp, immediate = false) => {
+      if (!isAdmin) return;
+      enqueuePatchOp(op);
+      dirtyRef.current = true;
+      setSaveState('dirty');
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (immediate) {
+        void flushPendingOps(false);
+        return;
+      }
+      saveTimerRef.current = setTimeout(() => {
+        void flushPendingOps(false);
+      }, 350);
+    },
+    [isAdmin, enqueuePatchOp, flushPendingOps]
+  );
+
   const handleNotaChange = (val: string) => {
     if (!isAdmin) return;
+    const upper = val.toUpperCase();
     const updated: DailyOrderControlData = {
-      ...orderData,
-      notaAnterior: val.toUpperCase()
+      ...latestDataRef.current,
+      notaAnterior: upper
     };
     setOrderData(updated);
-    scheduleAutoSave(updated);
+    schedulePatchSave({ type: 'nota', notaAnterior: upper }, false);
   };
 
   const handleRowFieldChange = (
@@ -350,37 +528,40 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     value: string
   ) => {
     if (!isAdmin) return;
-    const nextRows = [...orderData.rows];
+    const upper = value.toUpperCase();
+    const nextRows = [...latestDataRef.current.rows];
+    if (!nextRows[index]) return;
     nextRows[index] = {
       ...nextRows[index],
-      [field]: value.toUpperCase()
+      [field]: upper
     };
     const updated: DailyOrderControlData = {
-      ...orderData,
+      ...latestDataRef.current,
       rows: nextRows
     };
     setOrderData(updated);
-    scheduleAutoSave(updated);
+    schedulePatchSave({ type: 'row', index, fields: { [field]: upper } }, false);
   };
 
   const handleRowPriorityToggle = (index: number, checked: boolean) => {
     if (!isAdmin) return;
-    const nextRows = [...orderData.rows];
+    const nextRows = [...latestDataRef.current.rows];
+    if (!nextRows[index]) return;
     nextRows[index] = {
       ...nextRows[index],
       prioridade: checked
     };
     const updated: DailyOrderControlData = {
-      ...orderData,
+      ...latestDataRef.current,
       rows: nextRows
     };
     setOrderData(updated);
-    scheduleAutoSave(updated);
+    schedulePatchSave({ type: 'row', index, fields: { prioridade: checked } }, true);
   };
 
   const handleClearRow = (index: number) => {
     if (!isAdmin) return;
-    const nextRows = [...orderData.rows];
+    const nextRows = [...latestDataRef.current.rows];
     const targetRow = nextRows[index];
     if (!targetRow) return;
     nextRows[index] = {
@@ -391,11 +572,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       prioridade: false
     };
     const updated: DailyOrderControlData = {
-      ...orderData,
+      ...latestDataRef.current,
       rows: nextRows
     };
     setOrderData(updated);
-    scheduleAutoSave(updated);
+    schedulePatchSave({ type: 'clear_row', index }, true);
     onToast?.(`Linha ${targetRow.pedido} limpa para lançamento manual.`);
     requestAnimationFrame(() => {
       clientInputRefs.current[index]?.focus();
@@ -430,22 +611,23 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const handleSelectSavedSeparator = useCallback(
     (index: number, value: string) => {
       if (!isAdmin) return;
+      const upper = value.toUpperCase();
       const nextRows = [...latestDataRef.current.rows];
       if (!nextRows[index]) return;
       nextRows[index] = {
         ...nextRows[index],
-        separador: value.toUpperCase()
+        separador: upper
       };
       const updated: DailyOrderControlData = {
         ...latestDataRef.current,
         rows: nextRows
       };
       setOrderData(updated);
-      scheduleAutoSave(updated);
+      schedulePatchSave({ type: 'row', index, fields: { separador: upper } }, true);
       setOpenSepPicker(null);
       setSepFilterActive(false);
     },
-    [isAdmin, scheduleAutoSave]
+    [isAdmin, schedulePatchSave]
   );
 
   const handleOpenSeparatorsModal = useCallback((rowIdx: number | null = null) => {
@@ -902,6 +1084,60 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     [orderData.rows]
   );
 
+  const orderStats = useMemo(() => {
+    const map = new Map<string, { count: number; priorityCount: number }>();
+    let separatedCount = 0;
+    let withoutSepCount = 0;
+    let priorityTotal = 0;
+
+    for (const row of orderData.rows) {
+      const hasCliente = row.cliente.trim() !== '';
+      const sepName = normalizeSeparatorName(row.separador);
+      const isPrio = Boolean(row.prioridade);
+
+      if (sepName) {
+        separatedCount += 1;
+        if (isPrio) priorityTotal += 1;
+        const curr = map.get(sepName) || { count: 0, priorityCount: 0 };
+        curr.count += 1;
+        if (isPrio) curr.priorityCount += 1;
+        map.set(sepName, curr);
+      } else if (hasCliente) {
+        withoutSepCount += 1;
+        if (isPrio) priorityTotal += 1;
+      }
+    }
+
+    const totalTracked = separatedCount + withoutSepCount;
+    const bySeparator = Array.from(map.entries())
+      .map(([name, info]) => ({
+        name,
+        count: info.count,
+        priorityCount: info.priorityCount,
+        pctOfSeparated: separatedCount > 0 ? (info.count / separatedCount) * 100 : 0,
+        pctOfTotal: totalTracked > 0 ? (info.count / totalTracked) * 100 : 0
+      }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'pt-BR'));
+
+    return {
+      separatedCount,
+      withoutSepCount,
+      totalTracked,
+      priorityTotal,
+      separatedPctNum: totalTracked > 0 ? (separatedCount / totalTracked) * 100 : 0,
+      withoutSepPctNum: totalTracked > 0 ? (withoutSepCount / totalTracked) * 100 : 0,
+      separatedPct: formatPct(separatedCount, totalTracked),
+      withoutSepPct: formatPct(withoutSepCount, totalTracked),
+      bySeparator
+    };
+  }, [orderData.rows]);
+
+  const filteredStatsBySeparator = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return orderStats.bySeparator;
+    return orderStats.bySeparator.filter(item => item.name.toLowerCase().includes(q));
+  }, [orderStats.bySeparator, searchTerm]);
+
   const activePickerValue = useMemo(() => {
     if (!openSepPicker) return '';
     return normalizeSeparatorName(orderData.rows[openSepPicker.index]?.separador ?? '');
@@ -1021,34 +1257,106 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         {/* Top Control Panel */}
         <section
           className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl ${
-            isAdmin ? 'p-4 sm:p-5 space-y-4' : 'px-4 py-3 sm:px-5 sm:py-3.5 space-y-3'
+            isAdmin ? 'p-3 sm:p-4 space-y-3' : 'px-4 py-3 sm:px-5 sm:py-3.5 space-y-3'
           }`}
         >
           {isAdmin && (
             <div className="space-y-3">
-              {/* Row 1: Title + View Tabs + Refresh */}
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0 flex-1">
+              {/* Compact collapsible header bar */}
+              <div className="flex items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   {onBack && (
                     <button
                       type="button"
                       onClick={onBack}
-                      className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+                      className="h-8 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
                     >
-                      <ArrowLeft className="w-4 h-4" />
-                      <span>Voltar</span>
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Voltar</span>
                     </button>
                   )}
 
-                  <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-                    <ClipboardList className="w-5 h-5" />
-                  </div>
+                  <button
+                    type="button"
+                    onClick={toggleHeaderExpanded}
+                    aria-expanded={isHeaderExpanded}
+                    aria-controls="controle-pedidos-admin-header-details"
+                    className="flex items-center gap-2.5 min-w-0 flex-1 text-left group cursor-pointer rounded-xl py-0.5 pr-2 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition"
+                  >
+                    <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                      <ClipboardList className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <h1 className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif] leading-tight truncate">
+                        Controle de Pedidos
+                      </h1>
+                      <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                        <span>{orderData.dateLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{filledCount}/60</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{withSeparatorCount} sep.</span>
+                        {activeSubTab === 'historico' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-blue-600 dark:text-blue-400 font-bold font-sans">Histórico</span>
+                          </>
+                        )}
+                      </span>
+                    </div>
+                  </button>
+                </div>
 
-                  <div className="min-w-0">
-                    <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif] leading-tight truncate">
-                      Controle de Pedidos
-                    </h1>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    title={
+                      saveState === 'saving'
+                        ? 'Salvando alterações...'
+                        : saveState === 'dirty'
+                        ? 'Alterações não salvas...'
+                        : saveState === 'error'
+                        ? 'Falha ao salvar'
+                        : updatedTimeLabel
+                        ? `Salvo às ${updatedTimeLabel}`
+                        : 'Sincronizado'
+                    }
+                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                      saveState === 'saving'
+                        ? 'bg-blue-500 animate-pulse'
+                        : saveState === 'dirty'
+                        ? 'bg-amber-500'
+                        : saveState === 'error'
+                        ? 'bg-rose-500'
+                        : 'bg-emerald-500'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={toggleHeaderExpanded}
+                    aria-expanded={isHeaderExpanded}
+                    aria-controls="controle-pedidos-admin-header-details"
+                    title={isHeaderExpanded ? 'Ocultar cabeçalho' : 'Exibir cabeçalho completo'}
+                    className="h-8 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer"
+                  >
+                    <span className="hidden sm:inline">{isHeaderExpanded ? 'Ocultar' : 'Exibir'}</span>
+                    {isHeaderExpanded ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* Expandable full admin header content */}
+              {isHeaderExpanded && (
+                <div
+                  id="controle-pedidos-admin-header-details"
+                  className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3"
+                >
+                  {/* Row 1: Metadata + View Tabs + Refresh */}
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums">
                       <span>{orderData.dateLabel}</span>
                       <span aria-hidden="true">·</span>
                       <span>60 linhas</span>
@@ -1057,124 +1365,127 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       <span aria-hidden="true">·</span>
                       <span>{withSeparatorCount} com separador</span>
                     </div>
-                  </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <div
-                    role="tablist"
-                    aria-label="Visualização do Controle de Pedidos"
-                    className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeSubTab === 'lista'}
-                      onClick={() => handleSwitchSubTab('lista')}
-                      className={`h-8 px-3 rounded-lg text-xs font-bold whitespace-nowrap transition cursor-pointer ${
-                        activeSubTab === 'lista'
-                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      Planilha (60)
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeSubTab === 'historico'}
-                      onClick={() => handleSwitchSubTab('historico')}
-                      className={`h-8 px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
-                        activeSubTab === 'historico'
-                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      <History className="w-3.5 h-3.5" />
-                      <span>Histórico</span>
-                    </button>
-                  </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <div
+                        role="tablist"
+                        aria-label="Visualização do Controle de Pedidos"
+                        className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeSubTab === 'lista'}
+                          onClick={() => handleSwitchSubTab('lista')}
+                          className={`h-8 px-3 rounded-lg text-xs font-bold whitespace-nowrap transition cursor-pointer ${
+                            activeSubTab === 'lista'
+                              ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          Planilha (60)
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeSubTab === 'historico'}
+                          onClick={() => handleSwitchSubTab('historico')}
+                          className={`h-8 px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
+                            activeSubTab === 'historico'
+                              ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          <History className="w-3.5 h-3.5" />
+                          <span>Histórico</span>
+                        </button>
+                      </div>
 
-                  <button
-                    type="button"
-                    onClick={() => loadCurrent(false, true)}
-                    disabled={loading}
-                    title="Atualizar lista"
-                    className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                    <span>Atualizar</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Row 2: Save Status + Sheet Action Buttons */}
-              {activeSubTab === 'lista' && (
-                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
-                  <div className="inline-flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 font-medium whitespace-nowrap">
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        saveState === 'saving'
-                          ? 'bg-blue-500 animate-pulse'
-                          : saveState === 'dirty'
-                          ? 'bg-amber-500'
-                          : saveState === 'error'
-                          ? 'bg-rose-500'
-                          : 'bg-emerald-500'
-                      }`}
-                    />
-                    <span>
-                      {saveState === 'saving'
-                        ? 'Salvando alterações...'
-                        : saveState === 'dirty'
-                        ? 'Alterações não salvas...'
-                        : saveState === 'error'
-                        ? 'Falha ao salvar'
-                        : updatedTimeLabel
-                        ? `Salvo às ${updatedTimeLabel}`
-                        : 'Sincronizado'}
-                    </span>
+                      <button
+                        type="button"
+                        onClick={() => loadCurrent(false, true)}
+                        disabled={loading}
+                        title="Atualizar lista"
+                        className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                        <span>Atualizar</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowQrModal(true)}
-                      className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
-                    >
-                      <QrCode className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                      <span>QR / Link</span>
-                    </button>
+                  {/* Row 2: Save Status + Sheet Action Buttons */}
+                  {activeSubTab === 'lista' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+                      <div className="inline-flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 font-medium whitespace-nowrap">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            saveState === 'saving'
+                              ? 'bg-blue-500 animate-pulse'
+                              : saveState === 'dirty'
+                              ? 'bg-amber-500'
+                              : saveState === 'error'
+                              ? 'bg-rose-500'
+                              : 'bg-emerald-500'
+                          }`}
+                        />
+                        <span>
+                          {saveState === 'saving'
+                            ? 'Salvando alterações...'
+                            : saveState === 'dirty'
+                            ? 'Alterações não salvas...'
+                            : saveState === 'error'
+                            ? 'Falha ao salvar'
+                            : updatedTimeLabel
+                            ? `Salvo às ${updatedTimeLabel}`
+                            : 'Sincronizado'}
+                        </span>
+                      </div>
 
-                    <button
-                      type="button"
-                      onClick={() => printSheet(orderData)}
-                      className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>Imprimir</span>
-                    </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowQrModal(true)}
+                          className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                        >
+                          <QrCode className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                          <span>QR / Link</span>
+                        </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setConfirmArchive(true)}
-                      disabled={archiving}
-                      className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:border-rose-200 dark:hover:border-rose-800 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Arquivar e Limpar</span>
-                    </button>
+                        <button
+                          type="button"
+                          onClick={() => printSheet(orderData)}
+                          className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Imprimir</span>
+                        </button>
 
-                    <button
-                      type="button"
-                      onClick={() => persistNow(orderData, true)}
-                      disabled={saving}
-                      className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm shadow-blue-500/20 transition cursor-pointer"
-                    >
-                      <Save className="w-3.5 h-3.5" />
-                      <span>{saving ? 'Salvando...' : 'Salvar'}</span>
-                    </button>
-                  </div>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmArchive(true)}
+                          disabled={archiving}
+                          className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:border-rose-200 dark:hover:border-rose-800 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Arquivar e Limpar</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pendingOpsRef.current = [];
+                            void persistNow(orderData, true);
+                          }}
+                          disabled={saving}
+                          className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm shadow-blue-500/20 transition cursor-pointer"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          <span>{saving ? 'Salvando...' : 'Salvar'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1292,6 +1603,19 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   >
                     Sem separador
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setRowFilter('dados')}
+                    title="Exibir dados e estatísticas de separação"
+                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center gap-1 transition cursor-pointer ${
+                      rowFilter === 'dados'
+                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <BarChart3 className="w-3.5 h-3.5" />
+                    <span>Dados</span>
+                  </button>
                 </div>
 
                 {!isAdmin && updatedTimeLabel && (
@@ -1332,6 +1656,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     placeholder="Ex: + 15 DE ONTEM"
                     value={orderData.notaAnterior}
                     onChange={e => handleNotaChange(e.target.value)}
+                    onBlur={() => {
+                      if (pendingOpsRef.current.length > 0) void flushPendingOps(false);
+                    }}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
                     maxLength={80}
                     className="w-full sm:max-w-[240px] h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold uppercase text-slate-800 dark:text-slate-100 placeholder:text-slate-400 placeholder:font-normal outline-none focus:border-blue-500 transition"
                   />
@@ -1356,7 +1688,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
 
 
-            {/* Table Grid (4 Columns: PEDIDO | CLIENTE: | SEPARADOR: | OBS:) */}
+            {/* Dados Tab (Live stats) or Table Grid (4 Columns: PEDIDO | CLIENTE: | SEPARADOR: | OBS:) */}
             {loading ? (
               <div className="p-4 space-y-2">
                 {Array.from({ length: 12 }).map((_, idx) => (
@@ -1365,6 +1697,208 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     className="h-9 rounded-lg bg-slate-100 dark:bg-slate-800/70 animate-pulse"
                   />
                 ))}
+              </div>
+            ) : rowFilter === 'dados' ? (
+              <div className="p-4 sm:p-6 space-y-6">
+                {/* Summary Metrics */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Total de pedidos
+                    </span>
+                    <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white font-['JetBrains_Mono',monospace] tabular-nums">
+                      {orderStats.totalTracked}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {orderStats.priorityTotal > 0
+                        ? `${orderStats.priorityTotal} com prioridade`
+                        : `${filledCount} linha(s) preenchida(s)`}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/70 bg-emerald-50/50 dark:bg-emerald-950/25 p-4 space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                      Separados
+                    </span>
+                    <div className="flex items-baseline gap-2">
+                      <span className="text-2xl sm:text-3xl font-extrabold text-emerald-700 dark:text-emerald-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                        {orderStats.separatedPct}
+                      </span>
+                      <span className="text-sm font-bold text-emerald-600/80 dark:text-emerald-300/80 font-['JetBrains_Mono',monospace] tabular-nums">
+                        ({orderStats.separatedCount})
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
+                      pedidos com separador
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/25 p-4 space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                      Sem separador
+                    </span>
+                    <div className="flex items-baseline gap-2">
+                      <span className="text-2xl sm:text-3xl font-extrabold text-amber-700 dark:text-amber-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                        {orderStats.withoutSepPct}
+                      </span>
+                      <span className="text-sm font-bold text-amber-600/80 dark:text-amber-300/80 font-['JetBrains_Mono',monospace] tabular-nums">
+                        ({orderStats.withoutSepCount})
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
+                      aguardando separador
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/25 p-4 space-y-1">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400">
+                      Separadores ativos
+                    </span>
+                    <div className="text-2xl sm:text-3xl font-extrabold text-blue-700 dark:text-blue-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                      {orderStats.bySeparator.length}
+                    </div>
+                    <div className="text-[11px] text-blue-700/80 dark:text-blue-300/80">
+                      {orderStats.bySeparator.length === 1
+                        ? 'separador com pedidos'
+                        : 'separadores com pedidos'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Proportion Stacked Bar */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                      Distribuição: Separados vs Sem separador
+                    </h2>
+                    <span className="text-[11px] font-['JetBrains_Mono',monospace] tabular-nums text-slate-500 dark:text-slate-400">
+                      {orderStats.separatedCount} de {orderStats.totalTracked} pedido(s)
+                    </span>
+                  </div>
+
+                  <div className="h-3.5 w-full rounded-full overflow-hidden bg-slate-200 dark:bg-slate-800 flex">
+                    {orderStats.totalTracked > 0 && (
+                      <>
+                        <div
+                          className="h-full bg-emerald-500 transition-all duration-300"
+                          style={{ width: `${orderStats.separatedPctNum}%` }}
+                          title={`Separados: ${orderStats.separatedCount} (${orderStats.separatedPct})`}
+                        />
+                        <div
+                          className="h-full bg-amber-400 transition-all duration-300"
+                          style={{ width: `${orderStats.withoutSepPctNum}%` }}
+                          title={`Sem separador: ${orderStats.withoutSepCount} (${orderStats.withoutSepPct})`}
+                        />
+                      </>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setRowFilter('filled')}
+                      className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-200 hover:text-emerald-700 dark:hover:text-emerald-400 font-semibold cursor-pointer"
+                    >
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
+                      <span className="tabular-nums">
+                        Separados: {orderStats.separatedPct} ({orderStats.separatedCount})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRowFilter('pending_sep')}
+                      className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-200 hover:text-amber-700 dark:hover:text-amber-400 font-semibold cursor-pointer"
+                    >
+                      <span className="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0" />
+                      <span className="tabular-nums">
+                        Sem separador: {orderStats.withoutSepPct} ({orderStats.withoutSepCount})
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Orders by Separator Breakdown */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                      Pedidos separados por separador
+                    </h2>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Clique em um nome para filtrar na planilha
+                    </span>
+                  </div>
+
+                  {filteredStatsBySeparator.length === 0 ? (
+                    <div className="py-10 px-4 rounded-xl border border-dashed border-slate-200 dark:border-slate-800 text-center space-y-1">
+                      <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                        {searchTerm.trim()
+                          ? 'Nenhum separador encontrado para a busca.'
+                          : 'Nenhum pedido separado ainda hoje.'}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Assim que um separador for preenchido na planilha, os números serão atualizados automaticamente aqui.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                      {filteredStatsBySeparator.map(item => {
+                        const sepColor = getSeparatorColor(item.name);
+                        const pctSepLabel = formatPct(item.count, orderStats.separatedCount);
+                        const pctTotalLabel = formatPct(item.count, orderStats.totalTracked);
+                        return (
+                          <button
+                            key={item.name}
+                            type="button"
+                            onClick={() => {
+                              setSearchTerm(item.name);
+                              setRowFilter('filled');
+                            }}
+                            className="w-full px-4 py-3 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition text-left space-y-2 cursor-pointer"
+                          >
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <span
+                                  className={`w-2.5 h-2.5 rounded-full shrink-0 ${sepColor?.dot || 'bg-blue-600'}`}
+                                  aria-hidden="true"
+                                />
+                                <span
+                                  className={`text-xs sm:text-sm font-bold uppercase truncate ${
+                                    sepColor?.text || 'text-slate-900 dark:text-slate-100'
+                                  }`}
+                                >
+                                  {item.name}
+                                </span>
+                                {item.priorityCount > 0 && (
+                                  <span className="text-[10px] font-bold text-red-600 dark:text-red-400 whitespace-nowrap tabular-nums">
+                                    · {item.priorityCount} prio.
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-baseline gap-2 shrink-0 font-['JetBrains_Mono',monospace] tabular-nums">
+                                <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                                  {item.count}
+                                </span>
+                                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                                  {item.count === 1 ? 'pedido' : 'pedidos'} ({pctSepLabel} dos sep. · {pctTotalLabel} total)
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-300 ${
+                                  sepColor?.dot || 'bg-blue-600'
+                                }`}
+                                style={{ width: `${Math.max(item.pctOfSeparated, 2)}%` }}
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             ) : filteredRows.length === 0 ? (
               <div className="py-14 px-4 text-center space-y-2">
@@ -1479,9 +2013,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       : undefined
                                   }
                                   onFocus={() => setFocusedClientRowIndex(index)}
-                                  onBlur={() =>
-                                    setFocusedClientRowIndex(prev => (prev === index ? null : prev))
-                                  }
+                                  onBlur={() => {
+                                    setFocusedClientRowIndex(prev => (prev === index ? null : prev));
+                                    if (pendingOpsRef.current.length > 0) void flushPendingOps(false);
+                                  }}
                                   onChange={e => handleRowFieldChange(index, 'cliente', e.target.value)}
                                   onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
                                   placeholder=""
@@ -1568,6 +2103,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     value={row.separador}
                                     onClick={e => openSeparatorDropdown(index, e.currentTarget)}
                                     onFocus={e => openSeparatorDropdown(index, e.currentTarget)}
+                                    onBlur={() => {
+                                      if (pendingOpsRef.current.length > 0) void flushPendingOps(false);
+                                    }}
                                     onChange={e => {
                                       handleRowFieldChange(index, 'separador', e.target.value);
                                       setSepFilterActive(true);
@@ -1631,6 +2169,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     aria-label={`Observação pedido ${row.pedido}`}
                                     value={row.obs || ''}
                                     onChange={e => handleRowFieldChange(index, 'obs', e.target.value)}
+                                    onBlur={() => {
+                                      if (pendingOpsRef.current.length > 0) void flushPendingOps(false);
+                                    }}
                                     onKeyDown={e => handleCellKeyDown(e, index, 'obs')}
                                     maxLength={120}
                                     placeholder=""
@@ -2580,4 +3121,10 @@ function formatClienteDisplay(text: string, maxLength = MAX_CLIENTE_DISPLAY_LENG
   const value = String(text ?? '');
   if (value.length <= maxLength) return value;
   return `${value.slice(0, maxLength).trimEnd()}...`;
+}
+
+function formatPct(count: number, total: number): string {
+  if (total <= 0) return '0%';
+  const pct = (count / total) * 100;
+  return `${pct % 1 === 0 ? pct.toFixed(0) : pct.toFixed(1).replace('.', ',')}%`;
 }

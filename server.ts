@@ -1484,12 +1484,34 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
   }
 }
 
-async function writeOrderStore(store: OrderControlStore): Promise<void> {
+type OrderControlSseClient = { id: number; res: Response };
+let orderControlSseNextId = 1;
+const orderControlSseClients = new Set<OrderControlSseClient>();
+
+function broadcastOrderControlUpdate(store: OrderControlStore, rolledOverFrom: string | null = null): void {
+  if (orderControlSseClients.size === 0) return;
+  const payload = JSON.stringify({
+    data: store.current,
+    separators: store.separators,
+    rolledOverFrom
+  });
+  const chunk = `event: update\ndata: ${payload}\n\n`;
+  for (const client of orderControlSseClients) {
+    try {
+      client.res.write(chunk);
+    } catch {
+      orderControlSseClients.delete(client);
+    }
+  }
+}
+
+async function writeOrderStore(store: OrderControlStore, rolledOverFrom: string | null = null): Promise<void> {
   await fs.mkdir(ORDER_CONTROL_DIR, { recursive: true });
   const tmpFile = `${ORDER_CONTROL_FILE}.tmp-${Date.now()}`;
   await fs.writeFile(tmpFile, JSON.stringify(store, null, 2), 'utf-8');
   await fs.rename(tmpFile, ORDER_CONTROL_FILE);
   orderStoreMemCache = { store, loadedAt: Date.now() };
+  broadcastOrderControlUpdate(store, rolledOverFrom);
 }
 
 async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolledOverFrom: string | null }> {
@@ -1530,7 +1552,7 @@ async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolled
       updatedAt: new Date().toISOString(),
       updatedBy: 'auto-rollover-00h'
     };
-    await writeOrderStore(store);
+    await writeOrderStore(store, rolledOverFrom);
   }
 
   return { store, rolledOverFrom };
@@ -1730,6 +1752,44 @@ app.get('/api/order-control', async (_req: Request, res: Response) => {
   }
 });
 
+// Real-time Server-Sent Events stream for instant cross-device/tab updates
+app.get('/api/order-control/stream', async (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const client: OrderControlSseClient = { id: orderControlSseNextId++, res };
+  orderControlSseClients.add(client);
+
+  try {
+    const result = await runWithOrderControlLock(() => ensureOrderRollover());
+    const payload = JSON.stringify({
+      data: result.store.current,
+      separators: result.store.separators,
+      rolledOverFrom: result.rolledOverFrom
+    });
+    res.write(`event: update\ndata: ${payload}\n\n`);
+  } catch {
+    // Keep stream open if snapshot read transiently fails
+  }
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': keep-alive\n\n');
+    } catch {
+      clearInterval(keepAlive);
+      orderControlSseClients.delete(client);
+    }
+  }, 25_000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    orderControlSseClients.delete(client);
+  });
+});
+
 // Read saved separator names
 app.get('/api/order-control/separators', async (_req: Request, res: Response) => {
   try {
@@ -1822,7 +1882,7 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
   }
 
   try {
-    const { notaAnterior = '', rows = [], dateKey: clientDateKey } = req.body || {};
+    const { notaAnterior = '', rows = [], dateKey: clientDateKey, patch } = req.body || {};
     const result = await runWithOrderControlLock(async () => {
       const { store, rolledOverFrom } = await ensureOrderRollover();
       const todayKey = getSaoPauloDateKey();
@@ -1835,14 +1895,85 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
         };
       }
 
-      store.current = {
-        dateKey: todayKey,
-        dateLabel: formatPtBrDateFromKey(todayKey),
-        notaAnterior: String(notaAnterior ?? '').slice(0, 120).toUpperCase(),
-        rows: sanitizeOrderRows(rows),
-        updatedAt: new Date().toISOString(),
-        updatedBy: authCheck.email
-      };
+      if (patch && typeof patch === 'object' && typeof patch.type === 'string') {
+        const nextRows = store.current.rows.map(r => ({ ...r }));
+        let nextNota = store.current.notaAnterior;
+
+        if (patch.type === 'row' && Number.isInteger(patch.index) && patch.index >= 0 && patch.index < nextRows.length && patch.fields && typeof patch.fields === 'object') {
+          const target = { ...nextRows[patch.index] };
+          if ('cliente' in patch.fields) {
+            target.cliente = String(patch.fields.cliente ?? '').slice(0, 140).toUpperCase();
+          }
+          if ('separador' in patch.fields) {
+            target.separador = String(patch.fields.separador ?? '').slice(0, 80).toUpperCase();
+          }
+          if ('obs' in patch.fields) {
+            target.obs = String(patch.fields.obs ?? '').slice(0, 120).toUpperCase();
+          }
+          if ('prioridade' in patch.fields) {
+            target.prioridade = Boolean(patch.fields.prioridade);
+          }
+          nextRows[patch.index] = target;
+        } else if (patch.type === 'clear_row' && Number.isInteger(patch.index) && patch.index >= 0 && patch.index < nextRows.length) {
+          nextRows[patch.index] = {
+            pedido: patch.index + 1,
+            cliente: '',
+            separador: '',
+            obs: '',
+            prioridade: false
+          };
+        } else if (patch.type === 'nota') {
+          nextNota = String(patch.notaAnterior ?? '').slice(0, 120).toUpperCase();
+        } else if (patch.type === 'batch' && Array.isArray(patch.ops)) {
+          for (const op of patch.ops) {
+            if (!op || typeof op !== 'object') continue;
+            if (op.type === 'row' && Number.isInteger(op.index) && op.index >= 0 && op.index < nextRows.length && op.fields && typeof op.fields === 'object') {
+              const target = { ...nextRows[op.index] };
+              if ('cliente' in op.fields) {
+                target.cliente = String(op.fields.cliente ?? '').slice(0, 140).toUpperCase();
+              }
+              if ('separador' in op.fields) {
+                target.separador = String(op.fields.separador ?? '').slice(0, 80).toUpperCase();
+              }
+              if ('obs' in op.fields) {
+                target.obs = String(op.fields.obs ?? '').slice(0, 120).toUpperCase();
+              }
+              if ('prioridade' in op.fields) {
+                target.prioridade = Boolean(op.fields.prioridade);
+              }
+              nextRows[op.index] = target;
+            } else if (op.type === 'clear_row' && Number.isInteger(op.index) && op.index >= 0 && op.index < nextRows.length) {
+              nextRows[op.index] = {
+                pedido: op.index + 1,
+                cliente: '',
+                separador: '',
+                obs: '',
+                prioridade: false
+              };
+            } else if (op.type === 'nota') {
+              nextNota = String(op.notaAnterior ?? '').slice(0, 120).toUpperCase();
+            }
+          }
+        }
+
+        store.current = {
+          dateKey: todayKey,
+          dateLabel: formatPtBrDateFromKey(todayKey),
+          notaAnterior: nextNota,
+          rows: nextRows,
+          updatedAt: new Date().toISOString(),
+          updatedBy: authCheck.email
+        };
+      } else {
+        store.current = {
+          dateKey: todayKey,
+          dateLabel: formatPtBrDateFromKey(todayKey),
+          notaAnterior: String(notaAnterior ?? '').slice(0, 120).toUpperCase(),
+          rows: sanitizeOrderRows(rows),
+          updatedAt: new Date().toISOString(),
+          updatedBy: authCheck.email
+        };
+      }
 
       await writeOrderStore(store);
       return {

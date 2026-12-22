@@ -7,10 +7,11 @@ import {
   collection,
   query,
   orderBy,
-  limit
+  limit,
+  onSnapshot
 } from 'firebase/firestore';
 import { auth, db } from '../firebase';
-import { tryProxyFetch } from './apiClient';
+import { tryProxyFetch, shouldTryBackendProxy } from './apiClient';
 import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
 import { CACHE_TTL, memGet, memSet, memDelete, withInFlight } from './smartCache';
 
@@ -24,6 +25,79 @@ const LOCAL_SEPARATORS_KEY = 'sf_order_control_separators_v1';
 const MEM_ORDER_CURRENT_KEY = 'order_control_current_v1';
 const MEM_ORDER_HISTORY_KEY = 'order_control_history_v1';
 const MEM_ORDER_SEPARATORS_KEY = 'order_control_separators_v1';
+const BROADCAST_CHANNEL_NAME = 'sf_order_control_sync_v1';
+
+export type OrderControlPatchOp =
+  | {
+      type: 'row';
+      index: number;
+      fields: Partial<Pick<DailyOrderRow, 'cliente' | 'separador' | 'obs' | 'prioridade'>>;
+    }
+  | { type: 'clear_row'; index: number }
+  | { type: 'nota'; notaAnterior: string };
+
+export type OrderControlPatch =
+  | OrderControlPatchOp
+  | { type: 'batch'; ops: OrderControlPatchOp[] };
+
+function notifyOrderControlBroadcast(payload: {
+  data?: DailyOrderControlData;
+  separators?: string[];
+  rolledOverFrom?: string | null;
+}): void {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+  try {
+    const channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    channel.postMessage(payload);
+    channel.close();
+  } catch {
+    // ignore BroadcastChannel errors
+  }
+}
+
+export function applyOrderControlPatch(
+  base: DailyOrderControlData,
+  patch: OrderControlPatch
+): DailyOrderControlData {
+  const nextRows = base.rows.map(r => ({ ...r }));
+  let nextNota = base.notaAnterior;
+  const ops: OrderControlPatchOp[] = patch.type === 'batch' ? patch.ops : [patch];
+
+  for (const op of ops) {
+    if (op.type === 'row' && op.index >= 0 && op.index < nextRows.length) {
+      const target = { ...nextRows[op.index] };
+      if ('cliente' in op.fields) {
+        target.cliente = String(op.fields.cliente ?? '').slice(0, 140).toUpperCase();
+      }
+      if ('separador' in op.fields) {
+        target.separador = String(op.fields.separador ?? '').slice(0, 80).toUpperCase();
+      }
+      if ('obs' in op.fields) {
+        target.obs = String(op.fields.obs ?? '').slice(0, 120).toUpperCase();
+      }
+      if ('prioridade' in op.fields) {
+        target.prioridade = Boolean(op.fields.prioridade);
+      }
+      nextRows[op.index] = target;
+    } else if (op.type === 'clear_row' && op.index >= 0 && op.index < nextRows.length) {
+      nextRows[op.index] = {
+        pedido: op.index + 1,
+        cliente: '',
+        separador: '',
+        obs: '',
+        prioridade: false
+      };
+    } else if (op.type === 'nota') {
+      nextNota = String(op.notaAnterior ?? '').slice(0, 120).toUpperCase();
+    }
+  }
+
+  return {
+    ...base,
+    notaAnterior: nextNota,
+    rows: nextRows
+  };
+}
 
 export function getSaoPauloDateKey(date = new Date()): string {
   try {
@@ -374,6 +448,7 @@ export async function saveCurrentOrderControl(payload: {
   dateKey: string;
   notaAnterior: string;
   rows: DailyOrderRow[];
+  patch?: OrderControlPatch;
 }): Promise<{ data: DailyOrderControlData; rolledOverFrom?: string | null; conflictRollover?: boolean }> {
   const token = await getIdTokenOrNull();
   if (!token) {
@@ -392,7 +467,8 @@ export async function saveCurrentOrderControl(payload: {
       body: JSON.stringify({
         dateKey: payload.dateKey,
         notaAnterior: payload.notaAnterior,
-        rows: payload.rows
+        rows: payload.rows,
+        ...(payload.patch ? { patch: payload.patch } : {})
       })
     });
 
@@ -404,6 +480,10 @@ export async function saveCurrentOrderControl(payload: {
           rows: normalizeDailyOrderRows(json.data.rows)
         };
         saveLocalCurrent(rolledData);
+        notifyOrderControlBroadcast({
+          data: rolledData,
+          rolledOverFrom: json.rolledOverFrom || payload.dateKey
+        });
         return {
           data: rolledData,
           rolledOverFrom: json.rolledOverFrom || payload.dateKey,
@@ -437,14 +517,52 @@ export async function saveCurrentOrderControl(payload: {
 
   const todayKey = getSaoPauloDateKey();
   const updaterEmail = auth.currentUser?.email ? String(auth.currentUser.email) : '';
-  const effectiveData: DailyOrderControlData = serverSaved || {
-    dateKey: todayKey,
-    dateLabel: formatPtBrDateFromKey(todayKey),
-    notaAnterior: String(payload.notaAnterior ?? '').toUpperCase(),
-    rows: normalizeDailyOrderRows(payload.rows),
-    updatedAt: new Date().toISOString(),
-    ...(updaterEmail ? { updatedBy: updaterEmail } : {})
-  };
+  let effectiveData: DailyOrderControlData;
+
+  if (serverSaved) {
+    effectiveData = serverSaved;
+  } else if (payload.patch) {
+    let baseData: DailyOrderControlData = {
+      dateKey: todayKey,
+      dateLabel: formatPtBrDateFromKey(todayKey),
+      notaAnterior: String(payload.notaAnterior ?? '').toUpperCase(),
+      rows: normalizeDailyOrderRows(payload.rows),
+      updatedAt: new Date().toISOString(),
+      ...(updaterEmail ? { updatedBy: updaterEmail } : {})
+    };
+    try {
+      const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
+      if (snap.exists()) {
+        const raw = snap.data() as Partial<DailyOrderControlData>;
+        if (String(raw?.dateKey || '') === todayKey) {
+          baseData = {
+            dateKey: todayKey,
+            dateLabel: String(raw?.dateLabel || formatPtBrDateFromKey(todayKey)),
+            notaAnterior: String(raw?.notaAnterior ?? ''),
+            rows: normalizeDailyOrderRows(raw?.rows),
+            updatedAt: String(raw?.updatedAt || new Date().toISOString())
+          };
+        }
+      }
+    } catch {
+      // fall back to payload base
+    }
+    const patched = applyOrderControlPatch(baseData, payload.patch);
+    effectiveData = {
+      ...patched,
+      updatedAt: new Date().toISOString(),
+      ...(updaterEmail ? { updatedBy: updaterEmail } : {})
+    };
+  } else {
+    effectiveData = {
+      dateKey: todayKey,
+      dateLabel: formatPtBrDateFromKey(todayKey),
+      notaAnterior: String(payload.notaAnterior ?? '').toUpperCase(),
+      rows: normalizeDailyOrderRows(payload.rows),
+      updatedAt: new Date().toISOString(),
+      ...(updaterEmail ? { updatedBy: updaterEmail } : {})
+    };
+  }
 
   // Best-effort Firestore mirror (succeeds when updated firestore.rules are deployed)
   try {
@@ -463,6 +581,7 @@ export async function saveCurrentOrderControl(payload: {
     },
     CACHE_TTL.ORDER_CONTROL_MS
   );
+  notifyOrderControlBroadcast({ data: effectiveData });
   return { data: effectiveData };
 }
 
@@ -543,7 +662,10 @@ export async function archiveAndClearCurrentOrderControl(): Promise<{
     // non-blocking
   }
 
-  if (serverResult) return serverResult;
+  if (serverResult) {
+    notifyOrderControlBroadcast({ data: serverResult.data });
+    return serverResult;
+  }
 
   if (!archivedEntry) {
     const localPrev = readLocalCurrent();
@@ -573,6 +695,7 @@ export async function archiveAndClearCurrentOrderControl(): Promise<{
   saveLocalCurrent(blank);
   memDelete(MEM_ORDER_CURRENT_KEY);
   memDelete(MEM_ORDER_HISTORY_KEY);
+  notifyOrderControlBroadcast({ data: blank });
   const mergedHistory = await fetchOrderControlHistory({ forceRefresh: true }).catch(() => nextLocalHistory);
   return { data: blank, history: mergedHistory };
 }
@@ -861,6 +984,7 @@ export async function registerClientInOrderControl(payload: {
           },
           CACHE_TTL.ORDER_CONTROL_MS
         );
+        notifyOrderControlBroadcast({ data: normalizedData });
 
         return {
           data: normalizedData,
@@ -1020,6 +1144,7 @@ export async function addSavedSeparator(name: string): Promise<{ separators: str
     // non-blocking Firestore mirror
   }
 
+  notifyOrderControlBroadcast({ separators: nextList });
   return { separators: nextList, added: cleanName };
 }
 
@@ -1077,5 +1202,192 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
     // non-blocking Firestore mirror
   }
 
+  notifyOrderControlBroadcast({ separators: nextList });
   return nextList;
+}
+
+export function subscribeToOrderControlUpdates(options: {
+  isAdmin: boolean;
+  onUpdate: (payload: {
+    data?: DailyOrderControlData;
+    separators?: string[];
+    rolledOverFrom?: string | null;
+    source: 'sse' | 'firestore' | 'broadcast';
+  }) => void;
+  onSseStatusChange?: (connected: boolean) => void;
+}): () => void {
+  const cleanups: Array<() => void> = [];
+  let disposed = false;
+
+  const normalizeIncomingData = (raw: any): DailyOrderControlData | undefined => {
+    if (!raw || typeof raw !== 'object' || !raw.dateKey) return undefined;
+    const dk = String(raw.dateKey);
+    return {
+      dateKey: dk,
+      dateLabel: String(raw.dateLabel || formatPtBrDateFromKey(dk)),
+      notaAnterior: String(raw.notaAnterior ?? ''),
+      rows: normalizeDailyOrderRows(raw.rows),
+      updatedAt: String(raw.updatedAt || new Date().toISOString()),
+      ...(raw.updatedBy ? { updatedBy: String(raw.updatedBy) } : {})
+    };
+  };
+
+  // 1. Same-browser multi-tab instant sync
+  if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+    try {
+      const channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+      channel.onmessage = evt => {
+        if (disposed || !evt?.data) return;
+        const nextData = normalizeIncomingData(evt.data.data);
+        const nextSeps = Array.isArray(evt.data.separators)
+          ? sanitizeSeparatorsList(evt.data.separators)
+          : undefined;
+        if (nextData) {
+          saveLocalCurrent(nextData);
+          memSet(
+            MEM_ORDER_CURRENT_KEY,
+            {
+              data: nextData,
+              rolledOverFrom: evt.data.rolledOverFrom || null,
+              separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+            },
+            CACHE_TTL.ORDER_CONTROL_MS
+          );
+        }
+        if (nextSeps) {
+          saveLocalSeparators(nextSeps);
+          memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
+        if (nextData || nextSeps) {
+          options.onUpdate({
+            data: nextData,
+            separators: nextSeps,
+            rolledOverFrom: evt.data.rolledOverFrom || null,
+            source: 'broadcast'
+          });
+        }
+      };
+      cleanups.push(() => channel.close());
+    } catch {
+      // ignore BroadcastChannel failures
+    }
+  }
+
+  // 2. Server-Sent Events stream (instant cross-device updates when Express backend is running)
+  if (typeof window !== 'undefined' && typeof EventSource !== 'undefined' && shouldTryBackendProxy()) {
+    try {
+      const es = new EventSource('/api/order-control/stream');
+      es.onopen = () => {
+        if (!disposed) options.onSseStatusChange?.(true);
+      };
+      es.onerror = () => {
+        if (!disposed) options.onSseStatusChange?.(false);
+      };
+      es.addEventListener('update', (evt: MessageEvent) => {
+        if (disposed) return;
+        try {
+          const parsed = JSON.parse(evt.data);
+          const nextData = normalizeIncomingData(parsed?.data);
+          const nextSeps = Array.isArray(parsed?.separators)
+            ? sanitizeSeparatorsList(parsed.separators)
+            : undefined;
+          if (nextData) {
+            saveLocalCurrent(nextData);
+            memSet(
+              MEM_ORDER_CURRENT_KEY,
+              {
+                data: nextData,
+                rolledOverFrom: parsed?.rolledOverFrom || null,
+                separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+              },
+              CACHE_TTL.ORDER_CONTROL_MS
+            );
+          }
+          if (nextSeps) {
+            saveLocalSeparators(nextSeps);
+            memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+          }
+          if (nextData || nextSeps) {
+            options.onUpdate({
+              data: nextData,
+              separators: nextSeps,
+              rolledOverFrom: parsed?.rolledOverFrom || null,
+              source: 'sse'
+            });
+          }
+        } catch {
+          // ignore malformed event payload
+        }
+      });
+      cleanups.push(() => {
+        options.onSseStatusChange?.(false);
+        es.close();
+      });
+    } catch {
+      options.onSseStatusChange?.(false);
+    }
+  }
+
+  // 3. Firestore real-time listener (covers cross-device sync on static hosts & Firebase mirror updates)
+  try {
+    const unsubCurrent = onSnapshot(
+      doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID),
+      snap => {
+        if (disposed || !snap.exists()) return;
+        const todayKey = getSaoPauloDateKey();
+        const raw = snap.data();
+        const nextData = normalizeIncomingData(raw);
+        if (!nextData || nextData.dateKey !== todayKey) return;
+        options.onUpdate({
+          data: nextData,
+          rolledOverFrom: null,
+          source: 'firestore'
+        });
+      },
+      () => {
+        // Silent fallback if Firestore listener is unavailable
+      }
+    );
+    cleanups.push(unsubCurrent);
+  } catch {
+    // ignore listener setup failure
+  }
+
+  if (options.isAdmin) {
+    try {
+      const unsubSeps = onSnapshot(
+        doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
+        snap => {
+          if (disposed || !snap.exists()) return;
+          const raw = snap.data() as { names?: unknown };
+          const nextSeps = sanitizeSeparatorsList(raw?.names);
+          if (nextSeps.length > 0) {
+            saveLocalSeparators(nextSeps);
+            memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+            options.onUpdate({
+              separators: nextSeps,
+              source: 'firestore'
+            });
+          }
+        },
+        () => {
+          // Silent fallback
+        }
+      );
+      cleanups.push(unsubSeps);
+    } catch {
+      // ignore listener setup failure
+    }
+  }
+
+  return () => {
+    disposed = true;
+    for (const fn of cleanups) {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  };
 }
