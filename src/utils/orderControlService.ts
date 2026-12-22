@@ -1338,6 +1338,19 @@ export function subscribeToOrderControlUpdates(options: {
         const raw = snap.data();
         const nextData = normalizeIncomingData(raw);
         if (!nextData || nextData.dateKey !== todayKey) return;
+        const cached = memGet<{ data: DailyOrderControlData; rolledOverFrom: string | null; separators?: string[] }>(MEM_ORDER_CURRENT_KEY);
+        if (!cached?.data?.updatedAt || nextData.updatedAt >= cached.data.updatedAt) {
+          saveLocalCurrent(nextData);
+          memSet(
+            MEM_ORDER_CURRENT_KEY,
+            {
+              data: nextData,
+              rolledOverFrom: null,
+              separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+            },
+            CACHE_TTL.ORDER_CONTROL_MS
+          );
+        }
         options.onUpdate({
           data: nextData,
           rolledOverFrom: null,
