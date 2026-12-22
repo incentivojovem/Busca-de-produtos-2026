@@ -1313,10 +1313,26 @@ interface ServerOrderHistoryEntry extends ServerOrderDay {
   filledCount: number;
 }
 
+type ServerOrderRequestStatus = 'pendente' | 'aceito' | 'recusado' | 'cancelado';
+
+interface ServerOrderSeparatorRequest {
+  id: string;
+  dateKey: string;
+  pedido: number;
+  cliente: string;
+  separador: string;
+  status: ServerOrderRequestStatus;
+  requestedAt: string;
+  updatedAt: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+}
+
 interface OrderControlStore {
   current: ServerOrderDay;
   history: ServerOrderHistoryEntry[];
   separators: string[];
+  requests: ServerOrderSeparatorRequest[];
 }
 
 function getSaoPauloDateKey(date = new Date()): string {
@@ -1394,6 +1410,56 @@ function sanitizeSeparatorsList(raw: unknown): string[] {
   return result.sort((a, b) => a.localeCompare(b, 'pt-BR'));
 }
 
+function makeOrderRequestId(dateKey: string, pedido: number): string {
+  return `${dateKey}_${pedido}`;
+}
+
+function sanitizeOrderRequests(raw: unknown, currentDateKey: string): ServerOrderSeparatorRequest[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, ServerOrderSeparatorRequest>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<ServerOrderSeparatorRequest>;
+    const pedido = Number(obj.pedido);
+    if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) continue;
+    const dateKey = typeof obj.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.dateKey)
+      ? obj.dateKey
+      : currentDateKey;
+    if (dateKey !== currentDateKey) continue;
+    const cliente = String(obj.cliente ?? '').slice(0, 140).toUpperCase().trim();
+    const separador = normalizeSeparatorName(obj.separador);
+    if (!cliente || !separador) continue;
+    const statusRaw = String(obj.status ?? 'pendente');
+    const status: ServerOrderRequestStatus =
+      statusRaw === 'aceito' || statusRaw === 'recusado' || statusRaw === 'cancelado'
+        ? statusRaw
+        : 'pendente';
+    const id = makeOrderRequestId(dateKey, pedido);
+    const nowIso = new Date().toISOString();
+    byId.set(id, {
+      id,
+      dateKey,
+      pedido,
+      cliente,
+      separador,
+      status,
+      requestedAt: String(obj.requestedAt || nowIso),
+      updatedAt: String(obj.updatedAt || nowIso),
+      ...(obj.resolvedAt ? { resolvedAt: String(obj.resolvedAt) } : {}),
+      ...(obj.resolvedBy ? { resolvedBy: String(obj.resolvedBy).slice(0, 160) } : {})
+    });
+  }
+  return Array.from(byId.values()).sort((a, b) => a.pedido - b.pedido);
+}
+
+function removePendingRequestsForPedidos(store: OrderControlStore, pedidos: number[]): void {
+  if (!Array.isArray(store.requests) || pedidos.length === 0) return;
+  const set = new Set(pedidos);
+  store.requests = store.requests.filter(
+    r => !(r.status === 'pendente' && set.has(r.pedido))
+  );
+}
+
 function hasOrderDayContent(day: ServerOrderDay): boolean {
   if (String(day.notaAnterior || '').trim() !== '') return true;
   return (
@@ -1464,7 +1530,8 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
         })
       : [];
     const separators = sanitizeSeparatorsList(parsed?.separators);
-    const store: OrderControlStore = { current, history, separators };
+    const requests = sanitizeOrderRequests(parsed?.requests, currentDateKey);
+    const store: OrderControlStore = { current, history, separators, requests };
     orderStoreMemCache = { store, loadedAt: Date.now() };
     return store;
   } catch {
@@ -1477,7 +1544,8 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
         updatedAt: new Date().toISOString()
       },
       history: [],
-      separators: []
+      separators: [],
+      requests: []
     };
     orderStoreMemCache = { store: emptyStore, loadedAt: Date.now() };
     return emptyStore;
@@ -1493,6 +1561,7 @@ function broadcastOrderControlUpdate(store: OrderControlStore, rolledOverFrom: s
   const payload = JSON.stringify({
     data: store.current,
     separators: store.separators,
+    requests: store.requests,
     rolledOverFrom
   });
   const chunk = `event: update\ndata: ${payload}\n\n`;
@@ -1552,6 +1621,7 @@ async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolled
       updatedAt: new Date().toISOString(),
       updatedBy: 'auto-rollover-00h'
     };
+    store.requests = [];
     await writeOrderStore(store, rolledOverFrom);
   }
 
@@ -1745,6 +1815,7 @@ app.get('/api/order-control', async (_req: Request, res: Response) => {
       success: true,
       data: result.store.current,
       separators: result.store.separators,
+      requests: result.store.requests,
       rolledOverFrom: result.rolledOverFrom
     });
   } catch (err: any) {
@@ -1768,6 +1839,7 @@ app.get('/api/order-control/stream', async (req: Request, res: Response) => {
     const payload = JSON.stringify({
       data: result.store.current,
       separators: result.store.separators,
+      requests: result.store.requests,
       rolledOverFrom: result.rolledOverFrom
     });
     res.write(`event: update\ndata: ${payload}\n\n`);
@@ -1874,6 +1946,238 @@ app.delete('/api/order-control/separators', async (req: Request, res: Response) 
   }
 });
 
+// Public read endpoint for pending separation requests of today
+app.get('/api/order-control/separator-requests', async (_req: Request, res: Response) => {
+  try {
+    const result = await runWithOrderControlLock(() => ensureOrderRollover());
+    return res.json({
+      success: true,
+      requests: result.store.requests
+    });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao carregar solicitações de separação.' });
+  }
+});
+
+// Public endpoint: non-admin separator requests to mark an order with an existing ADM-created separator name
+app.post('/api/order-control/separator-request', async (req: Request, res: Response) => {
+  const pedido = Number(req.body?.pedido);
+  const rawSep = normalizeSeparatorName(req.body?.separador);
+  const clientDateKey = typeof req.body?.dateKey === 'string' ? req.body.dateKey.trim() : '';
+
+  if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
+    return res.status(400).json({ error: 'Número do pedido inválido (deve ser entre 1 e 60).' });
+  }
+  if (!rawSep) {
+    return res.status(400).json({ error: 'Selecione um nome de separador válido.' });
+  }
+
+  try {
+    const outcome = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      const todayKey = store.current.dateKey;
+
+      if (clientDateKey && clientDateKey !== todayKey) {
+        return { errorStatus: 409 as const, error: 'O dia virou após 00h. Atualize a página antes de solicitar.' };
+      }
+
+      if (!store.separators.includes(rawSep)) {
+        return {
+          errorStatus: 400 as const,
+          error: 'Escolha apenas um nome de separador cadastrado pelo administrador.'
+        };
+      }
+
+      const row = store.current.rows[pedido - 1];
+      if (!row || !row.cliente.trim()) {
+        return { errorStatus: 400 as const, error: 'Este pedido não possui cliente preenchido.' };
+      }
+      if (row.separador.trim()) {
+        return { errorStatus: 409 as const, error: `Este pedido já foi separado por ${row.separador}.` };
+      }
+
+      const id = makeOrderRequestId(todayKey, pedido);
+      const nowIso = new Date().toISOString();
+      const existing = store.requests.find(r => r.id === id);
+      const nextReq: ServerOrderSeparatorRequest = {
+        id,
+        dateKey: todayKey,
+        pedido,
+        cliente: row.cliente.trim().slice(0, 140).toUpperCase(),
+        separador: rawSep,
+        status: 'pendente',
+        requestedAt: existing && existing.status === 'pendente' ? existing.requestedAt : nowIso,
+        updatedAt: nowIso
+      };
+
+      store.requests = [
+        ...store.requests.filter(r => r.id !== id),
+        nextReq
+      ].sort((a, b) => a.pedido - b.pedido);
+
+      await writeOrderStore(store);
+      return { ok: true as const, request: nextReq, requests: store.requests };
+    });
+
+    if ('errorStatus' in outcome && typeof outcome.errorStatus === 'number') {
+      return res.status(outcome.errorStatus).json({ error: outcome.error });
+    }
+
+    return res.json({
+      success: true,
+      request: outcome.request,
+      requests: outcome.requests
+    });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao enviar solicitação de separação.' });
+  }
+});
+
+// Public endpoint: cancel a pending separation request for a row
+app.post('/api/order-control/separator-request/cancel', async (req: Request, res: Response) => {
+  const pedido = Number(req.body?.pedido);
+  if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
+    return res.status(400).json({ error: 'Número do pedido inválido.' });
+  }
+
+  try {
+    const outcome = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      const id = makeOrderRequestId(store.current.dateKey, pedido);
+      const existing = store.requests.find(r => r.id === id);
+      if (!existing || existing.status !== 'pendente') {
+        return { requests: store.requests };
+      }
+      const nowIso = new Date().toISOString();
+      const updated: ServerOrderSeparatorRequest = {
+        ...existing,
+        status: 'cancelado',
+        updatedAt: nowIso
+      };
+      store.requests = [
+        ...store.requests.filter(r => r.id !== id),
+        updated
+      ].sort((a, b) => a.pedido - b.pedido);
+      await writeOrderStore(store);
+      return { request: updated, requests: store.requests };
+    });
+
+    return res.json({
+      success: true,
+      request: outcome.request ?? null,
+      requests: outcome.requests
+    });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao cancelar solicitação.' });
+  }
+});
+
+// ADM-only endpoint: accept or reject a pending separation request (or accept all pending)
+app.post('/api/order-control/separator-request/resolve', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  const action = String(req.body?.action ?? '').trim().toLowerCase();
+  const acceptAll = Boolean(req.body?.acceptAll);
+  const pedido = Number(req.body?.pedido);
+
+  if (action !== 'accept' && action !== 'reject') {
+    return res.status(400).json({ error: 'Ação inválida. Use "accept" ou "reject".' });
+  }
+  if (!acceptAll && (!Number.isInteger(pedido) || pedido < 1 || pedido > 60)) {
+    return res.status(400).json({ error: 'Número do pedido inválido.' });
+  }
+
+  try {
+    const outcome = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      const nowIso = new Date().toISOString();
+      const nextRows = store.current.rows.map(r => ({ ...r }));
+      let changedData = false;
+      let resolvedCount = 0;
+
+      const targets = acceptAll
+        ? store.requests.filter(r => r.status === 'pendente')
+        : store.requests.filter(r => r.status === 'pendente' && r.pedido === pedido);
+
+      if (targets.length === 0) {
+        return {
+          errorStatus: 404 as const,
+          error: 'Nenhuma solicitação pendente encontrada para este pedido.'
+        };
+      }
+
+      const targetIds = new Set(targets.map(t => t.id));
+      const updatedMap = new Map<string, ServerOrderSeparatorRequest>();
+
+      for (const reqItem of targets) {
+        const rowIdx = reqItem.pedido - 1;
+        const row = nextRows[rowIdx];
+        if (action === 'accept' && row && row.cliente.trim()) {
+          nextRows[rowIdx] = {
+            ...row,
+            separador: normalizeSeparatorName(reqItem.separador)
+          };
+          changedData = true;
+          updatedMap.set(reqItem.id, {
+            ...reqItem,
+            status: 'aceito',
+            updatedAt: nowIso,
+            resolvedAt: nowIso,
+            resolvedBy: authCheck.email
+          });
+          resolvedCount += 1;
+        } else {
+          updatedMap.set(reqItem.id, {
+            ...reqItem,
+            status: 'recusado',
+            updatedAt: nowIso,
+            resolvedAt: nowIso,
+            resolvedBy: authCheck.email
+          });
+          resolvedCount += 1;
+        }
+      }
+
+      store.requests = store.requests.map(r =>
+        targetIds.has(r.id) ? updatedMap.get(r.id)! : r
+      );
+
+      if (changedData) {
+        store.current = {
+          ...store.current,
+          rows: nextRows,
+          updatedAt: nowIso,
+          updatedBy: authCheck.email
+        };
+      }
+
+      await writeOrderStore(store);
+      return {
+        ok: true as const,
+        resolvedCount,
+        data: store.current,
+        requests: store.requests
+      };
+    });
+
+    if ('errorStatus' in outcome && typeof outcome.errorStatus === 'number') {
+      return res.status(outcome.errorStatus).json({ error: outcome.error });
+    }
+
+    return res.json({
+      success: true,
+      resolvedCount: outcome.resolvedCount,
+      data: outcome.data,
+      requests: outcome.requests
+    });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao processar solicitação de separação.' });
+  }
+});
+
 // ADM-only save endpoint
 app.put('/api/order-control', async (req: Request, res: Response) => {
   const authCheck = await verifyAdminRequest(req);
@@ -1975,10 +2279,23 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
         };
       }
 
+      // Clear stale pending requests for rows where ADM manually set a separator or cleared the row
+      const pedidosToClearReq: number[] = [];
+      for (let i = 0; i < store.current.rows.length; i++) {
+        const r = store.current.rows[i];
+        if (!r.cliente.trim() || r.separador.trim()) {
+          pedidosToClearReq.push(r.pedido);
+        }
+      }
+      if (pedidosToClearReq.length > 0) {
+        removePendingRequestsForPedidos(store, pedidosToClearReq);
+      }
+
       await writeOrderStore(store);
       return {
         conflictRollover: false,
         data: store.current,
+        requests: store.requests,
         rolledOverFrom
       };
     });
@@ -1995,6 +2312,7 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
     return res.json({
       success: true,
       data: result.data,
+      requests: result.requests,
       rolledOverFrom: result.rolledOverFrom
     });
   } catch (err: any) {
@@ -2048,6 +2366,7 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
         updatedAt: new Date().toISOString(),
         updatedBy: authCheck.email
       };
+      store.requests = [];
 
       await writeOrderStore(store);
       return store;
@@ -2056,7 +2375,8 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
     return res.json({
       success: true,
       data: result.current,
-      history: result.history
+      history: result.history,
+      requests: result.requests
     });
   } catch (err: any) {
     return res.status(500).json({ error: 'Falha ao arquivar lista atual.' });

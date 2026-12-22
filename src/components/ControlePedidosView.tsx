@@ -24,10 +24,19 @@ import {
   UserPlus,
   Loader2,
   Pencil,
-  BarChart3
+  BarChart3,
+  Clock,
+  List,
+  ListChecks,
+  UserMinus
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
-import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
+import {
+  DailyOrderControlData,
+  DailyOrderHistoryRecord,
+  DailyOrderRow,
+  OrderSeparatorRequest
+} from '../types';
 import { getControlePedidosPublicUrl } from '../utils/searchEngine';
 import {
   fetchCurrentOrderControl,
@@ -43,6 +52,9 @@ import {
   fetchSavedSeparators,
   addSavedSeparator,
   removeSavedSeparator,
+  requestOrderSeparation,
+  cancelOrderSeparationRequest,
+  resolveOrderSeparationRequest,
   normalizeSeparatorName,
   subscribeToOrderControlUpdates,
   applyOrderControlPatch,
@@ -63,7 +75,7 @@ interface ControlePedidosViewProps {
 }
 
 type ViewTab = 'lista' | 'historico';
-type RowFilter = 'all' | 'filled' | 'pending_sep' | 'dados';
+type RowFilter = 'all' | 'filled' | 'pending_sep' | 'solicitacoes' | 'dados';
 
 const HEADER_EXPANDED_STORAGE_KEY = 'sf_order_control_header_expanded_v1';
 
@@ -158,8 +170,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [historyEditSaving, setHistoryEditSaving] = useState(false);
   const [focusedHistoryClientIdx, setFocusedHistoryClientIdx] = useState<number | null>(null);
 
-  // Saved separators (ADM manages list; shown on click in SEPARADOR column)
+  // Saved separators (ADM manages list; shown on click in SEPARADOR column for ADM & public requests)
   const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
+  const [separatorRequests, setSeparatorRequests] = useState<OrderSeparatorRequest[]>([]);
+  const [requestingPedido, setRequestingPedido] = useState<number | null>(null);
+  const [resolvingPedido, setResolvingPedido] = useState<number | 'all' | null>(null);
   const [showSeparatorsModal, setShowSeparatorsModal] = useState(false);
   const [targetRowForModal, setTargetRowForModal] = useState<number | null>(null);
   const [newSeparatorInput, setNewSeparatorInput] = useState('');
@@ -184,6 +199,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clientInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const sepInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const publicSepButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const obsInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const sepDropdownRef = useRef<HTMLDivElement | null>(null);
 
@@ -204,14 +220,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           dirtyRef.current = false;
           setSaveState('saved');
         }
-        if (isAdmin) {
-          if (Array.isArray(res.separators) && res.separators.length > 0) {
-            setSavedSeparators(res.separators);
-          } else {
-            fetchSavedSeparators()
-              .then(list => setSavedSeparators(list))
-              .catch(() => undefined);
-          }
+        if (Array.isArray(res.separators) && res.separators.length > 0) {
+          setSavedSeparators(res.separators);
+        } else {
+          fetchSavedSeparators({ forceRefresh })
+            .then(list => setSavedSeparators(list))
+            .catch(() => undefined);
+        }
+        if (Array.isArray(res.requests)) {
+          setSeparatorRequests(res.requests);
         }
         if (res.rolledOverFrom) {
           const [y, m, d] = res.rolledOverFrom.split('-');
@@ -288,12 +305,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       onSseStatusChange: connected => {
         sseConnectedRef.current = connected;
       },
-      onUpdate: ({ data, separators, rolledOverFrom }) => {
+      onUpdate: ({ data, separators, requests, rolledOverFrom }) => {
         if (data) {
           mergeIncoming(data, rolledOverFrom);
         }
-        if (isAdmin && Array.isArray(separators)) {
+        if (Array.isArray(separators)) {
           setSavedSeparators(separators);
+        }
+        if (Array.isArray(requests)) {
+          setSeparatorRequests(requests);
+        } else if (rolledOverFrom) {
+          setSeparatorRequests([]);
         }
       }
     });
@@ -359,6 +381,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       if (sepDropdownRef.current?.contains(target)) return;
       const activeInput = sepInputRefs.current[openSepPicker.index];
       if (activeInput?.contains(target)) return;
+      const activePublicBtn = publicSepButtonRefs.current[openSepPicker.index];
+      if (activePublicBtn?.contains(target)) return;
       const toggleBtn = (target as HTMLElement)?.closest?.(`[data-sep-toggle="${openSepPicker.index}"]`);
       if (toggleBtn) return;
       setOpenSepPicker(null);
@@ -576,6 +600,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       rows: nextRows
     };
     setOrderData(updated);
+    setSeparatorRequests(prev => prev.filter(r => !(r.status === 'pendente' && r.pedido === targetRow.pedido)));
     schedulePatchSave({ type: 'clear_row', index }, true);
     onToast?.(`Linha ${targetRow.pedido} limpa para lançamento manual.`);
     requestAnimationFrame(() => {
@@ -583,14 +608,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     });
   };
 
-  const openSeparatorDropdown = useCallback((index: number, el: HTMLInputElement | null) => {
-    if (!isAdmin || !el) return;
+  const openSeparatorDropdown = useCallback((index: number, el: HTMLElement | null) => {
+    if (!el) return;
+    if (!isAdmin) {
+      const targetRow = latestDataRef.current.rows[index];
+      if (!targetRow || !targetRow.cliente.trim() || targetRow.separador.trim()) return;
+    }
     const rect = el.getBoundingClientRect();
-    const width = Math.max(rect.width, 224);
+    const isNarrow = window.innerWidth < 640;
+    const width = isNarrow
+      ? Math.min(window.innerWidth - 16, Math.max(rect.width, 256))
+      : Math.max(rect.width, 232);
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
     const spaceBelow = window.innerHeight - rect.bottom;
     const spaceAbove = rect.top;
-    if (spaceBelow < 240 && spaceAbove > spaceBelow) {
+    if (spaceBelow < 260 && spaceAbove > spaceBelow) {
       setOpenSepPicker({
         index,
         bottom: window.innerHeight - rect.top + 4,
@@ -623,11 +655,108 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         rows: nextRows
       };
       setOrderData(updated);
+      if (upper.trim()) {
+        const pedidoNum = nextRows[index].pedido;
+        setSeparatorRequests(prev =>
+          prev.filter(r => !(r.status === 'pendente' && r.pedido === pedidoNum))
+        );
+      }
       schedulePatchSave({ type: 'row', index, fields: { separador: upper } }, true);
       setOpenSepPicker(null);
       setSepFilterActive(false);
     },
     [isAdmin, schedulePatchSave]
+  );
+
+  const handlePublicRequestSeparator = useCallback(
+    async (index: number, sepName: string) => {
+      if (isAdmin) return;
+      const targetRow = latestDataRef.current.rows[index];
+      if (!targetRow || !targetRow.cliente.trim()) {
+        onToast?.('Este pedido não possui cliente preenchido.');
+        return;
+      }
+      if (targetRow.separador.trim()) {
+        onToast?.(`Este pedido já foi separado por ${targetRow.separador}.`);
+        setOpenSepPicker(null);
+        return;
+      }
+      const cleanSep = normalizeSeparatorName(sepName);
+      if (!cleanSep || !savedSeparators.includes(cleanSep)) {
+        onToast?.('Escolha um nome válido da lista criada pelo administrador.');
+        return;
+      }
+      setRequestingPedido(targetRow.pedido);
+      try {
+        const res = await requestOrderSeparation({
+          dateKey: latestDataRef.current.dateKey,
+          pedido: targetRow.pedido,
+          cliente: targetRow.cliente,
+          separador: cleanSep
+        });
+        setSeparatorRequests(res.requests);
+        setOpenSepPicker(null);
+        onToast?.(`Solicitação enviada: Pedido ${targetRow.pedido} → ${cleanSep}. Aguardando aprovação do ADM.`);
+      } catch (err: any) {
+        onToast?.(err?.message || 'Não foi possível enviar a solicitação.');
+      } finally {
+        setRequestingPedido(null);
+      }
+    },
+    [isAdmin, savedSeparators, onToast]
+  );
+
+  const handlePublicCancelRequest = useCallback(
+    async (index: number) => {
+      if (isAdmin) return;
+      const targetRow = latestDataRef.current.rows[index];
+      if (!targetRow) return;
+      setRequestingPedido(targetRow.pedido);
+      try {
+        const res = await cancelOrderSeparationRequest({
+          dateKey: latestDataRef.current.dateKey,
+          pedido: targetRow.pedido
+        });
+        setSeparatorRequests(res.requests);
+        setOpenSepPicker(null);
+        onToast?.(`Solicitação do Pedido ${targetRow.pedido} cancelada.`);
+      } catch (err: any) {
+        onToast?.(err?.message || 'Não foi possível cancelar a solicitação.');
+      } finally {
+        setRequestingPedido(null);
+      }
+    },
+    [isAdmin, onToast]
+  );
+
+  const handleAdminResolveRequest = useCallback(
+    async (action: 'accept' | 'reject', pedido?: number, acceptAll = false) => {
+      if (!isAdmin) return;
+      setResolvingPedido(acceptAll ? 'all' : pedido ?? null);
+      try {
+        const res = await resolveOrderSeparationRequest({
+          action,
+          pedido,
+          acceptAll,
+          currentData: latestDataRef.current,
+          requests: separatorRequests
+        });
+        setOrderData(res.data);
+        setSeparatorRequests(res.requests);
+        if (acceptAll) {
+          onToast?.(`${res.resolvedCount} solicitação(ões) aceita(s) e marcada(s) como separada(s).`);
+        } else if (action === 'accept') {
+          onToast?.(`Pedido ${pedido} confirmado como separado.`);
+        } else {
+          onToast?.(`Solicitação do Pedido ${pedido} recusada.`);
+        }
+      } catch (err: any) {
+        onToast?.(err?.message || 'Não foi possível processar a solicitação.');
+      } finally {
+        setResolvingPedido(null);
+      }
+    },
+    [isAdmin, separatorRequests, onToast]
   );
 
   const handleOpenSeparatorsModal = useCallback((rowIdx: number | null = null) => {
@@ -764,6 +893,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       dirtyRef.current = false;
       setOrderData(res.data);
       setHistoryList(res.history);
+      setSeparatorRequests([]);
       setSaveState('saved');
       setConfirmArchive(false);
       onToast?.('Lista arquivada no histórico e limpa para novos lançamentos.');
@@ -1138,10 +1268,35 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     return orderStats.bySeparator.filter(item => item.name.toLowerCase().includes(q));
   }, [orderStats.bySeparator, searchTerm]);
 
+  const pendingRequests = useMemo(() => {
+    return separatorRequests
+      .filter(reqItem => {
+        if (reqItem.status !== 'pendente') return false;
+        const row = orderData.rows[reqItem.pedido - 1];
+        return Boolean(row && row.cliente.trim() && !row.separador.trim());
+      })
+      .sort((a, b) => a.pedido - b.pedido);
+  }, [separatorRequests, orderData.rows]);
+
+  const pendingRequestByPedido = useMemo(() => {
+    const map = new Map<number, OrderSeparatorRequest>();
+    for (const item of pendingRequests) {
+      map.set(item.pedido, item);
+    }
+    return map;
+  }, [pendingRequests]);
+
   const activePickerValue = useMemo(() => {
     if (!openSepPicker) return '';
     return normalizeSeparatorName(orderData.rows[openSepPicker.index]?.separador ?? '');
   }, [openSepPicker, orderData.rows]);
+
+  const activePickerPendingRequest = useMemo(() => {
+    if (!openSepPicker) return null;
+    const pedido = orderData.rows[openSepPicker.index]?.pedido;
+    if (!pedido) return null;
+    return pendingRequestByPedido.get(pedido) || null;
+  }, [openSepPicker, orderData.rows, pendingRequestByPedido]);
 
   const pickerOptions = useMemo(() => {
     if (!openSepPicker) return [];
@@ -1151,31 +1306,35 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   }, [openSepPicker, sepFilterActive, activePickerValue, savedSeparators]);
 
   const canQuickSaveTyped = useMemo(() => {
-    if (!openSepPicker || !activePickerValue) return false;
+    if (!isAdmin || !openSepPicker || !activePickerValue) return false;
     return !savedSeparators.includes(activePickerValue);
-  }, [openSepPicker, activePickerValue, savedSeparators]);
+  }, [isAdmin, openSepPicker, activePickerValue, savedSeparators]);
 
   const filteredRows = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return orderData.rows
       .map((row, index) => ({ row, index }))
       .filter(({ row }) => {
+        const pendingReq = pendingRequestByPedido.get(row.pedido);
         if (rowFilter === 'filled') {
           if (!row.cliente.trim() && !row.separador.trim() && !String(row.obs ?? '').trim()) {
             return false;
           }
         } else if (rowFilter === 'pending_sep') {
           if (!row.cliente.trim() || row.separador.trim()) return false;
+        } else if (rowFilter === 'solicitacoes') {
+          if (!pendingReq) return false;
         }
         if (!q) return true;
         return (
           String(row.pedido).includes(q) ||
           row.cliente.toLowerCase().includes(q) ||
           row.separador.toLowerCase().includes(q) ||
+          (pendingReq ? pendingReq.separador.toLowerCase().includes(q) : false) ||
           String(row.obs ?? '').toLowerCase().includes(q)
         );
       });
-  }, [orderData.rows, rowFilter, searchTerm]);
+  }, [orderData.rows, rowFilter, searchTerm, pendingRequestByPedido]);
 
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
@@ -1208,7 +1367,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   return (
     <div
-      className={`min-h-screen w-full transition-colors ${
+      className={`min-h-screen w-full overflow-x-hidden transition-colors ${
         isPublicRoute
           ? 'bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100'
           : ''
@@ -1253,11 +1412,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         </header>
       )}
 
-      <div className="w-full max-w-[1180px] mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-4">
+      <div className="w-full max-w-[1180px] mx-auto px-2.5 sm:px-6 py-3 sm:py-6 space-y-3 sm:space-y-4">
         {/* Top Control Panel */}
         <section
           className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl ${
-            isAdmin ? 'p-3 sm:p-4 space-y-3' : 'px-4 py-3 sm:px-5 sm:py-3.5 space-y-3'
+            isAdmin ? 'p-3 sm:p-4 space-y-3' : 'px-3 py-2.5 sm:px-5 sm:py-3.5 space-y-2.5 sm:space-y-3'
           }`}
         >
           {isAdmin && (
@@ -1308,6 +1467,23 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  {pendingRequests.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveSubTab('lista');
+                        setRowFilter('solicitacoes');
+                      }}
+                      title="Ver solicitações de separação pendentes"
+                      className="h-7 px-2.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap hover:bg-amber-200/80 dark:hover:bg-amber-900/60 transition cursor-pointer"
+                    >
+                      <Clock className="w-3 h-3 shrink-0" />
+                      <span className="tabular-nums">
+                        {pendingRequests.length}
+                        <span className="hidden sm:inline"> pend.</span>
+                      </span>
+                    </button>
+                  )}
                   <span
                     title={
                       saveState === 'saving'
@@ -1543,17 +1719,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           {/* Search & Filter Row (when viewing Lista) */}
           {activeSubTab === 'lista' && (
             <div
-              className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+              className={`flex flex-col md:flex-row md:items-center justify-between gap-2.5 sm:gap-3 min-w-0 ${
                 isAdmin ? 'pt-3 border-t border-slate-100 dark:border-slate-800' : ''
               }`}
             >
-              <div className="relative flex-1 max-w-md">
+              <div className="relative w-full md:flex-1 md:max-w-md min-w-0">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={searchTerm}
                   onChange={e => setSearchTerm(e.target.value)}
-                  placeholder="Buscar por pedido, cliente, separador ou obs..."
+                  placeholder="Buscar pedido, cliente, separador..."
                   className="w-full h-9 pl-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition"
                 />
                 {searchTerm && (
@@ -1568,58 +1744,104 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3">
-                <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+              <div className="flex flex-col sm:flex-row sm:items-center md:justify-end gap-2 sm:gap-3 w-full md:w-auto min-w-0">
+                <div
+                  role="tablist"
+                  aria-label="Filtros da lista de pedidos"
+                  className="flex w-full sm:inline-flex sm:w-auto items-center justify-between sm:justify-start gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 min-w-0"
+                >
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={rowFilter === 'all'}
+                    title="Todas (60)"
+                    aria-label="Todas as 60 linhas"
                     onClick={() => setRowFilter('all')}
-                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                    className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
                       rowFilter === 'all'
                         ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-300'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
-                    Todas (60)
+                    <List className="w-4 h-4 sm:hidden shrink-0" />
+                    <span className="hidden sm:inline">Todas (60)</span>
                   </button>
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={rowFilter === 'filled'}
+                    title={`Preenchidos (${filledCount})`}
+                    aria-label={`Preenchidos (${filledCount})`}
                     onClick={() => setRowFilter('filled')}
-                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                    className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
                       rowFilter === 'filled'
                         ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-300'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
-                    Preenchidos ({filledCount})
+                    <ListChecks className="w-4 h-4 sm:hidden shrink-0" />
+                    <span className="sm:hidden text-[10px] font-['JetBrains_Mono',monospace] tabular-nums">
+                      {filledCount}
+                    </span>
+                    <span className="hidden sm:inline">Preenchidos ({filledCount})</span>
                   </button>
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={rowFilter === 'pending_sep'}
+                    title="Sem separador"
+                    aria-label="Filtrar pedidos sem separador"
                     onClick={() => setRowFilter('pending_sep')}
-                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap transition cursor-pointer ${
+                    className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
                       rowFilter === 'pending_sep'
                         ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-300'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
-                    Sem separador
+                    <UserMinus className="w-4 h-4 sm:hidden shrink-0" />
+                    <span className="hidden sm:inline">Sem separador</span>
                   </button>
+                  {(pendingRequests.length > 0 || rowFilter === 'solicitacoes') && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={rowFilter === 'solicitacoes'}
+                      onClick={() => setRowFilter('solicitacoes')}
+                      title={`Solicitações pendentes (${pendingRequests.length})`}
+                      aria-label={`Filtrar pedidos com solicitação pendente (${pendingRequests.length})`}
+                      className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                        rowFilter === 'solicitacoes'
+                          ? 'bg-amber-500 text-white shadow-sm'
+                          : 'text-amber-700 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                      }`}
+                    >
+                      <Clock className="w-4 h-4 sm:w-3 sm:h-3 shrink-0" />
+                      <span className="sm:hidden text-[10px] font-['JetBrains_Mono',monospace] tabular-nums">
+                        {pendingRequests.length}
+                      </span>
+                      <span className="hidden sm:inline">Solicitações ({pendingRequests.length})</span>
+                    </button>
+                  )}
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={rowFilter === 'dados'}
                     onClick={() => setRowFilter('dados')}
                     title="Exibir dados e estatísticas de separação"
-                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center gap-1 transition cursor-pointer ${
+                    aria-label="Exibir dados e estatísticas de separação"
+                    className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
                       rowFilter === 'dados'
                         ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
                         : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
-                    <BarChart3 className="w-3.5 h-3.5" />
-                    <span>Dados</span>
+                    <BarChart3 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                    <span className="hidden sm:inline">Dados</span>
                   </button>
                 </div>
 
                 {!isAdmin && updatedTimeLabel && (
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums whitespace-nowrap">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums whitespace-nowrap text-right sm:text-left self-end sm:self-auto shrink-0">
                     Atualizado às {updatedTimeLabel}
                   </span>
                 )}
@@ -1647,8 +1869,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         {activeSubTab === 'lista' && (
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
             {/* Sheet Banner mirroring image header (+ 15 DE ONTEM | CONTROLE DE PEDIDOS | 18/12/2026) */}
-            <div className="px-4 sm:px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-2.5">
-              <div className={`min-w-0 ${!isAdmin && !orderData.notaAnterior ? 'hidden sm:block' : ''}`}>
+            <div className="px-3 sm:px-6 py-3 sm:py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-1.5 sm:gap-2.5">
+              <div className={`min-w-0 ${!isAdmin && !orderData.notaAnterior ? 'hidden sm:block' : 'text-center sm:text-left'}`}>
                 {isAdmin ? (
                   <input
                     type="text"
@@ -1668,7 +1890,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     className="w-full sm:max-w-[240px] h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold uppercase text-slate-800 dark:text-slate-100 placeholder:text-slate-400 placeholder:font-normal outline-none focus:border-blue-500 transition"
                   />
                 ) : (
-                  <span className="text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300">
+                  <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300 break-words">
                     {orderData.notaAnterior || ''}
                   </span>
                 )}
@@ -1680,11 +1902,97 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 </span>
               </div>
 
-              <div className="sm:text-right flex items-center sm:justify-end gap-2 text-xs font-bold text-slate-700 dark:text-slate-200 font-['JetBrains_Mono',monospace] tabular-nums">
+              <div className="flex items-center justify-center sm:justify-end gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-bold text-slate-700 dark:text-slate-200 font-['JetBrains_Mono',monospace] tabular-nums">
                 <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
                 <span>{orderData.dateLabel}</span>
               </div>
             </div>
+
+            {/* ADM Pending Separation Requests Banner */}
+            {isAdmin && pendingRequests.length > 0 && rowFilter !== 'dados' && (
+              <div className="px-4 sm:px-6 py-3 border-b border-amber-200 dark:border-amber-800/80 bg-amber-50/85 dark:bg-amber-950/35 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                    <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>
+                      {pendingRequests.length === 1
+                        ? '1 solicitação de separação aguardando confirmação'
+                        : `${pendingRequests.length} solicitações de separação aguardando confirmação`}
+                    </span>
+                  </div>
+                  {pendingRequests.length >= 2 && (
+                    <button
+                      type="button"
+                      disabled={resolvingPedido !== null}
+                      onClick={() => handleAdminResolveRequest('accept', undefined, true)}
+                      className="h-7 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition"
+                    >
+                      {resolvingPedido === 'all' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Check className="w-3 h-3 stroke-[2.5]" />
+                      )}
+                      <span>Aceitar todas</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {pendingRequests.map(reqItem => {
+                    const isBusy = resolvingPedido === reqItem.pedido || resolvingPedido === 'all';
+                    const sepColor = getSeparatorColor(reqItem.separador);
+                    return (
+                      <div
+                        key={reqItem.id}
+                        className="inline-flex items-center gap-2 pl-2.5 pr-1.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-amber-200/90 dark:border-amber-800 text-[11px] max-w-full"
+                      >
+                        <span className="font-['JetBrains_Mono',monospace] font-extrabold text-slate-900 dark:text-white shrink-0">
+                          #{reqItem.pedido}
+                        </span>
+                        <span className="font-bold uppercase text-slate-700 dark:text-slate-200 truncate max-w-[160px]">
+                          {formatClienteDisplay(reqItem.cliente, 20)}
+                        </span>
+                        <span className="text-slate-400 shrink-0">→</span>
+                        <span
+                          className={`font-extrabold uppercase truncate max-w-[110px] ${
+                            sepColor?.text || 'text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          {reqItem.separador}
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0 ml-0.5">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleAdminResolveRequest('accept', reqItem.pedido)}
+                            title={`Aceitar ${reqItem.separador} no pedido ${reqItem.pedido}`}
+                            aria-label={`Aceitar solicitação do pedido ${reqItem.pedido}`}
+                            className="h-6 px-2 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[10px] font-bold inline-flex items-center gap-0.5 cursor-pointer transition"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Check className="w-3 h-3 stroke-[3]" />
+                            )}
+                            <span>Aceitar</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleAdminResolveRequest('reject', reqItem.pedido)}
+                            title={`Recusar solicitação do pedido ${reqItem.pedido}`}
+                            aria-label={`Recusar solicitação do pedido ${reqItem.pedido}`}
+                            className="h-6 w-6 rounded-md border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-50 inline-flex items-center justify-center cursor-pointer transition"
+                          >
+                            <X className="w-3 h-3 stroke-[2.5]" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
 
 
@@ -1699,65 +2007,65 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 ))}
               </div>
             ) : rowFilter === 'dados' ? (
-              <div className="p-4 sm:p-6 space-y-6">
+              <div className="p-3 sm:p-6 space-y-4 sm:space-y-6">
                 {/* Summary Metrics */}
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-4 space-y-1">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3 sm:p-4 space-y-1 min-w-0">
+                    <span className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 leading-tight block">
                       Total de pedidos
                     </span>
-                    <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white font-['JetBrains_Mono',monospace] tabular-nums">
+                    <div className="text-xl sm:text-3xl font-extrabold text-slate-900 dark:text-white font-['JetBrains_Mono',monospace] tabular-nums">
                       {orderStats.totalTracked}
                     </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    <div className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 tabular-nums leading-tight">
                       {orderStats.priorityTotal > 0
                         ? `${orderStats.priorityTotal} com prioridade`
                         : `${filledCount} linha(s) preenchida(s)`}
                     </div>
                   </div>
 
-                  <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/70 bg-emerald-50/50 dark:bg-emerald-950/25 p-4 space-y-1">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                  <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/70 bg-emerald-50/50 dark:bg-emerald-950/25 p-3 sm:p-4 space-y-1 min-w-0">
+                    <span className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 leading-tight block">
                       Separados
                     </span>
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-2xl sm:text-3xl font-extrabold text-emerald-700 dark:text-emerald-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                    <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                      <span className="text-xl sm:text-3xl font-extrabold text-emerald-700 dark:text-emerald-400 font-['JetBrains_Mono',monospace] tabular-nums">
                         {orderStats.separatedPct}
                       </span>
-                      <span className="text-sm font-bold text-emerald-600/80 dark:text-emerald-300/80 font-['JetBrains_Mono',monospace] tabular-nums">
+                      <span className="text-xs sm:text-sm font-bold text-emerald-600/80 dark:text-emerald-300/80 font-['JetBrains_Mono',monospace] tabular-nums">
                         ({orderStats.separatedCount})
                       </span>
                     </div>
-                    <div className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
+                    <div className="text-[10px] sm:text-[11px] text-emerald-700/80 dark:text-emerald-300/80 leading-tight">
                       pedidos com separador
                     </div>
                   </div>
 
-                  <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/25 p-4 space-y-1">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                  <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/25 p-3 sm:p-4 space-y-1 min-w-0">
+                    <span className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400 leading-tight block">
                       Sem separador
                     </span>
-                    <div className="flex items-baseline gap-2">
-                      <span className="text-2xl sm:text-3xl font-extrabold text-amber-700 dark:text-amber-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                    <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                      <span className="text-xl sm:text-3xl font-extrabold text-amber-700 dark:text-amber-400 font-['JetBrains_Mono',monospace] tabular-nums">
                         {orderStats.withoutSepPct}
                       </span>
-                      <span className="text-sm font-bold text-amber-600/80 dark:text-amber-300/80 font-['JetBrains_Mono',monospace] tabular-nums">
+                      <span className="text-xs sm:text-sm font-bold text-amber-600/80 dark:text-amber-300/80 font-['JetBrains_Mono',monospace] tabular-nums">
                         ({orderStats.withoutSepCount})
                       </span>
                     </div>
-                    <div className="text-[11px] text-amber-700/80 dark:text-amber-300/80">
+                    <div className="text-[10px] sm:text-[11px] text-amber-700/80 dark:text-amber-300/80 leading-tight">
                       aguardando separador
                     </div>
                   </div>
 
-                  <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/25 p-4 space-y-1">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400">
+                  <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/25 p-3 sm:p-4 space-y-1 min-w-0">
+                    <span className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400 leading-tight block">
                       Separadores ativos
                     </span>
-                    <div className="text-2xl sm:text-3xl font-extrabold text-blue-700 dark:text-blue-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                    <div className="text-xl sm:text-3xl font-extrabold text-blue-700 dark:text-blue-400 font-['JetBrains_Mono',monospace] tabular-nums">
                       {orderStats.bySeparator.length}
                     </div>
-                    <div className="text-[11px] text-blue-700/80 dark:text-blue-300/80">
+                    <div className="text-[10px] sm:text-[11px] text-blue-700/80 dark:text-blue-300/80 leading-tight">
                       {orderStats.bySeparator.length === 1
                         ? 'separador com pedidos'
                         : 'separadores com pedidos'}
@@ -1819,12 +2127,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
                 {/* Orders by Separator Breakdown */}
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-2">
                     <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
                       Pedidos separados por separador
                     </h2>
                     <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Clique em um nome para filtrar na planilha
+                      Toque em um nome para filtrar na lista
                     </span>
                   </div>
 
@@ -1853,10 +2161,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               setSearchTerm(item.name);
                               setRowFilter('filled');
                             }}
-                            className="w-full px-4 py-3 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition text-left space-y-2 cursor-pointer"
+                            className="w-full px-3 sm:px-4 py-3 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition text-left space-y-2 cursor-pointer"
                           >
-                            <div className="flex items-center justify-between gap-3">
-                              <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-3">
+                              <div className="flex items-center gap-2 min-w-0">
                                 <span
                                   className={`w-2.5 h-2.5 rounded-full shrink-0 ${sepColor?.dot || 'bg-blue-600'}`}
                                   aria-hidden="true"
@@ -1869,18 +2177,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   {item.name}
                                 </span>
                                 {item.priorityCount > 0 && (
-                                  <span className="text-[10px] font-bold text-red-600 dark:text-red-400 whitespace-nowrap tabular-nums">
+                                  <span className="text-[10px] font-bold text-red-600 dark:text-red-400 whitespace-nowrap tabular-nums shrink-0">
                                     · {item.priorityCount} prio.
                                   </span>
                                 )}
                               </div>
 
-                              <div className="flex items-baseline gap-2 shrink-0 font-['JetBrains_Mono',monospace] tabular-nums">
+                              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 shrink-0 font-['JetBrains_Mono',monospace] tabular-nums pl-4 sm:pl-0">
                                 <span className="text-sm font-extrabold text-slate-900 dark:text-white">
                                   {item.count}
                                 </span>
-                                <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                                  {item.count === 1 ? 'pedido' : 'pedidos'} ({pctSepLabel} dos sep. · {pctTotalLabel} total)
+                                <span className="text-[10px] sm:text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                                  {item.count === 1 ? 'pedido' : 'pedidos'} ({pctSepLabel} sep. · {pctTotalLabel} total)
                                 </span>
                               </div>
                             </div>
@@ -1917,7 +2225,162 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 </button>
               </div>
             ) : (
-              <div className="w-full overflow-x-auto">
+              <>
+                {/* Compact Mobile List for Public View (zero horizontal scrolling) */}
+                {!isAdmin && (
+                  <div className="md:hidden divide-y divide-slate-200/90 dark:divide-slate-800">
+                    {filteredRows.map(({ row, index }) => {
+                      const isZebra = index % 2 === 0;
+                      const isPriority = Boolean(row.prioridade);
+                      const hasCliente = Boolean(row.cliente.trim());
+                      const hasVerifiedSeparator = Boolean(hasCliente && row.separador.trim());
+                      const pendingReq = !hasVerifiedSeparator ? pendingRequestByPedido.get(row.pedido) || null : null;
+                      const canPublicRequest = Boolean(hasCliente && !row.separador.trim());
+                      const obsText = String(row.obs ?? '').trim();
+                      const sepColor = getSeparatorColor(row.separador);
+                      const reqColor = pendingReq ? getSeparatorColor(pendingReq.separador) : null;
+                      const isRequestingRow = requestingPedido === row.pedido;
+
+                      return (
+                        <div
+                          key={`mobile-${row.pedido}`}
+                          className={`flex items-start gap-2.5 px-2.5 py-2 transition-colors ${
+                            isPriority
+                              ? 'bg-red-50/85 dark:bg-red-950/35 border-l-4 border-l-red-600'
+                              : pendingReq
+                              ? 'bg-amber-50/60 dark:bg-amber-950/20 border-l-4 border-l-amber-400'
+                              : isZebra
+                              ? 'bg-slate-50/90 dark:bg-slate-800/40'
+                              : 'bg-white dark:bg-slate-900'
+                          }`}
+                        >
+                          <div
+                            className={`w-7 pt-0.5 text-center font-['JetBrains_Mono',monospace] tabular-nums font-bold text-xs shrink-0 select-none ${
+                              isPriority
+                                ? 'text-red-600 dark:text-red-400'
+                                : pendingReq
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {row.pedido}
+                          </div>
+
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`text-xs uppercase leading-snug break-words ${
+                                  !hasCliente
+                                    ? 'text-slate-300 dark:text-slate-700 font-medium'
+                                    : isPriority
+                                    ? 'font-extrabold text-red-600 dark:text-red-400'
+                                    : 'font-bold text-slate-900 dark:text-slate-100'
+                                }`}
+                              >
+                                {hasCliente ? row.cliente : '—'}
+                              </span>
+                              {hasVerifiedSeparator ? (
+                                <span
+                                  title={`Separador: ${row.separador}`}
+                                  aria-label="Separador verificado"
+                                  className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
+                                >
+                                  <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                </span>
+                              ) : pendingReq ? (
+                                <span
+                                  title={`Pendente: ${pendingReq.separador} (aguardando ADM)`}
+                                  aria-label="Solicitação de separação pendente"
+                                  className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-white shrink-0"
+                                >
+                                  <Clock className="w-2.5 h-2.5 stroke-[2.5]" />
+                                </span>
+                              ) : null}
+                            </div>
+
+                            {(obsText || isPriority) && (
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] leading-tight">
+                                {isPriority && (
+                                  <span className="font-black uppercase tracking-wider text-red-600 dark:text-red-400 shrink-0">
+                                    PRIO.
+                                  </span>
+                                )}
+                                {obsText && (
+                                  <span className="font-medium uppercase text-slate-600 dark:text-slate-300 break-words">
+                                    {obsText}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="shrink-0 max-w-[132px]">
+                            {canPublicRequest ? (
+                              <button
+                                type="button"
+                                data-sep-toggle={index}
+                                disabled={isRequestingRow}
+                                onClick={e => {
+                                  if (openSepPicker?.index === index) {
+                                    setOpenSepPicker(null);
+                                  } else {
+                                    openSeparatorDropdown(index, e.currentTarget);
+                                  }
+                                }}
+                                aria-label={
+                                  pendingReq
+                                    ? `Solicitação pendente para pedido ${row.pedido}: ${pendingReq.separador}`
+                                    : `Solicitar separação para pedido ${row.pedido}`
+                                }
+                                className={`h-8 max-w-full px-2 rounded-lg border text-[11px] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-70 ${
+                                  pendingReq
+                                    ? 'border-amber-300 dark:border-amber-700 bg-amber-100/80 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 font-extrabold uppercase'
+                                    : openSepPicker?.index === index
+                                    ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
+                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold hover:border-blue-300'
+                                }`}
+                              >
+                                {pendingReq ? (
+                                  <>
+                                    <Clock className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                    <span className={`truncate ${reqColor?.text || ''}`}>
+                                      {pendingReq.separador}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span className="truncate">
+                                    {isRequestingRow ? 'Enviando...' : 'Solicitar'}
+                                  </span>
+                                )}
+                                {isRequestingRow ? (
+                                  <Loader2 className="w-3 h-3 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+                                ) : (
+                                  <ChevronDown
+                                    className={`w-3 h-3 shrink-0 transition-transform ${
+                                      pendingReq ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'
+                                    } ${openSepPicker?.index === index ? 'rotate-180' : ''}`}
+                                  />
+                                )}
+                              </button>
+                            ) : row.separador.trim() ? (
+                              <span
+                                className={`inline-block max-w-[120px] truncate text-[11px] uppercase pt-1 ${
+                                  sepColor
+                                    ? `${sepColor.text} font-extrabold`
+                                    : 'text-slate-800 dark:text-slate-200 font-bold'
+                                }`}
+                              >
+                                {row.separador}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className={isAdmin ? 'w-full overflow-x-auto' : 'hidden md:block w-full overflow-x-auto'}>
                 <table className="w-full min-w-[680px] table-fixed border-collapse text-left">
                   <colgroup>
                     <col className="w-[54px] sm:w-[70px]" />
@@ -1971,12 +2434,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         row.cliente.trim() || row.separador.trim() || String(row.obs ?? '').trim()
                       );
                       const hasVerifiedSeparator = Boolean(row.cliente.trim() && row.separador.trim());
+                      const pendingReq = !hasVerifiedSeparator ? pendingRequestByPedido.get(row.pedido) || null : null;
+                      const canPublicRequest = Boolean(!isAdmin && row.cliente.trim() && !row.separador.trim());
                       return (
                         <tr
                           key={row.pedido}
                           className={`border-b border-slate-200/90 dark:border-slate-800 last:border-b-0 transition-colors ${
                             isPriority
                               ? 'bg-red-50/85 dark:bg-red-950/35 hover:bg-red-50 dark:hover:bg-red-950/50'
+                              : pendingReq
+                              ? 'bg-amber-50/55 dark:bg-amber-950/20 hover:bg-amber-50/90 dark:hover:bg-amber-950/35'
                               : isZebra
                               ? 'bg-slate-100/80 dark:bg-slate-800/45 hover:bg-blue-50/60 dark:hover:bg-blue-950/25'
                               : 'bg-white dark:bg-slate-900 hover:bg-blue-50/60 dark:hover:bg-blue-950/25'
@@ -1986,6 +2453,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             className={`h-10 px-2 text-center border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums font-bold text-xs select-none ${
                               isPriority
                                 ? 'text-red-600 dark:text-red-400 border-l-4 border-l-red-600'
+                                : pendingReq
+                                ? 'text-amber-700 dark:text-amber-300 border-l-4 border-l-amber-400'
                                 : 'text-slate-700 dark:text-slate-200'
                             }`}
                           >
@@ -2021,16 +2490,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
                                   placeholder=""
                                   className={`w-full h-10 pl-3 ${
-                                    hasVerifiedSeparator ? 'pr-15' : hasRowContent ? 'pr-9' : 'pr-3'
+                                    hasVerifiedSeparator || pendingReq
+                                      ? 'pr-15'
+                                      : hasRowContent
+                                      ? 'pr-9'
+                                      : 'pr-3'
                                   } bg-transparent text-xs sm:text-[13px] ${
                                     isPriority
                                       ? 'font-extrabold text-red-600 dark:text-red-400'
                                       : 'font-bold text-slate-900 dark:text-slate-100'
                                   } uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
                                 />
-                                {(hasVerifiedSeparator || hasRowContent) && (
+                                {(hasVerifiedSeparator || pendingReq || hasRowContent) && (
                                   <div className="absolute right-1.5 flex items-center gap-1">
-                                    {hasVerifiedSeparator && (
+                                    {hasVerifiedSeparator ? (
                                       <span
                                         title={`Separador: ${row.separador}`}
                                         aria-label="Separador verificado"
@@ -2038,7 +2511,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       >
                                         <Check className="w-2.5 h-2.5 stroke-[3]" />
                                       </span>
-                                    )}
+                                    ) : pendingReq ? (
+                                      <span
+                                        title={`Solicitação pendente: ${pendingReq.separador} (aguardando aceitação)`}
+                                        aria-label="Solicitação de separação pendente"
+                                        className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-white shrink-0 shadow-xs pointer-events-none"
+                                      >
+                                        <Clock className="w-2.5 h-2.5 stroke-[2.5]" />
+                                      </span>
+                                    ) : null}
                                     {hasRowContent && (
                                       <button
                                         type="button"
@@ -2071,7 +2552,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 >
                                   {formatClienteDisplay(row.cliente)}
                                 </span>
-                                {hasVerifiedSeparator && (
+                                {hasVerifiedSeparator ? (
                                   <span
                                     title={`Separador: ${row.separador}`}
                                     aria-label="Separador verificado"
@@ -2079,7 +2560,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   >
                                     <Check className="w-2.5 h-2.5 stroke-[3]" />
                                   </span>
-                                )}
+                                ) : pendingReq ? (
+                                  <span
+                                    title={`Pedido de separação pendente: ${pendingReq.separador} (aguardando ADM)`}
+                                    aria-label="Solicitação de separação pendente"
+                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-white shrink-0 shadow-xs"
+                                  >
+                                    <Clock className="w-2.5 h-2.5 stroke-[2.5]" />
+                                  </span>
+                                ) : null}
                               </div>
                             )}
                           </td>
@@ -2090,65 +2579,191 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               const sepTextClass = sepColor
                                 ? `${sepColor.text} font-bold`
                                 : 'text-slate-800 dark:text-slate-200 font-semibold';
+                              const reqColor = pendingReq ? getSeparatorColor(pendingReq.separador) : null;
+                              const isResolvingRow =
+                                resolvingPedido === row.pedido || resolvingPedido === 'all';
+                              const isRequestingRow = requestingPedido === row.pedido;
 
                               return isAdmin ? (
                                 <div className="relative flex items-center h-10 w-full group/sep">
-                                  <input
-                                    ref={el => {
-                                      sepInputRefs.current[index] = el;
-                                    }}
-                                    type="text"
-                                    autoComplete="off"
-                                    aria-label={`Separador pedido ${row.pedido}`}
-                                    value={row.separador}
-                                    onClick={e => openSeparatorDropdown(index, e.currentTarget)}
-                                    onFocus={e => openSeparatorDropdown(index, e.currentTarget)}
-                                    onBlur={() => {
-                                      if (pendingOpsRef.current.length > 0) void flushPendingOps(false);
-                                    }}
-                                    onChange={e => {
-                                      handleRowFieldChange(index, 'separador', e.target.value);
-                                      setSepFilterActive(true);
-                                      if (!openSepPicker || openSepPicker.index !== index) {
-                                        openSeparatorDropdown(index, e.currentTarget);
-                                        setSepFilterActive(true);
-                                      }
-                                    }}
-                                    onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
-                                    placeholder=""
-                                    className={`w-full h-10 pl-3 pr-7 bg-transparent text-xs sm:text-[13px] uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition ${sepTextClass}`}
-                                  />
-                                  <button
-                                    type="button"
-                                    tabIndex={-1}
-                                    data-sep-toggle={index}
-                                    aria-label={`Exibir opções de separador pedido ${row.pedido}`}
-                                    title="Exibir separadores salvos"
-                                    onMouseDown={e => e.preventDefault()}
-                                    onClick={() => {
-                                      if (openSepPicker?.index === index) {
-                                        setOpenSepPicker(null);
-                                      } else {
-                                        const el = sepInputRefs.current[index];
-                                        if (el) {
-                                          el.focus();
-                                          openSeparatorDropdown(index, el);
-                                        }
-                                      }
-                                    }}
-                                    className={`absolute right-1 h-7 w-6 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
-                                      openSepPicker?.index === index
-                                        ? 'opacity-100 text-blue-600 dark:text-blue-400'
-                                        : 'opacity-45 group-hover/sep:opacity-100 focus:opacity-100'
-                                    }`}
-                                  >
-                                    <ChevronDown
-                                      className={`w-3.5 h-3.5 transition-transform ${
-                                        openSepPicker?.index === index ? 'rotate-180' : ''
-                                      }`}
-                                    />
-                                  </button>
+                                  {pendingReq && !row.separador.trim() ? (
+                                    <div className="flex items-center justify-between gap-1 h-10 w-full px-2 bg-amber-50/90 dark:bg-amber-950/40">
+                                      <button
+                                        ref={el => {
+                                          publicSepButtonRefs.current[index] = el;
+                                        }}
+                                        type="button"
+                                        data-sep-toggle={index}
+                                        onClick={e => {
+                                          if (openSepPicker?.index === index) {
+                                            setOpenSepPicker(null);
+                                          } else {
+                                            openSeparatorDropdown(index, e.currentTarget);
+                                          }
+                                        }}
+                                        title={`Solicitação pendente de ${pendingReq.separador} — clique para escolher outro ou use Aceitar/Recusar`}
+                                        className="flex items-center gap-1 min-w-0 flex-1 text-left cursor-pointer"
+                                      >
+                                        <Clock className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                        <span
+                                          className={`text-[11px] sm:text-xs font-extrabold uppercase truncate ${
+                                            reqColor?.text || 'text-amber-800 dark:text-amber-200'
+                                          }`}
+                                        >
+                                          {pendingReq.separador}
+                                        </span>
+                                      </button>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        <button
+                                          type="button"
+                                          disabled={isResolvingRow}
+                                          onClick={() => handleAdminResolveRequest('accept', row.pedido)}
+                                          title={`Aceitar ${pendingReq.separador}`}
+                                          aria-label={`Aceitar separação pedido ${row.pedido}`}
+                                          className="h-6 w-6 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white inline-flex items-center justify-center cursor-pointer transition"
+                                        >
+                                          {isResolvingRow ? (
+                                            <Loader2 className="w-3 h-3 animate-spin" />
+                                          ) : (
+                                            <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                          )}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isResolvingRow}
+                                          onClick={() => handleAdminResolveRequest('reject', row.pedido)}
+                                          title={`Recusar solicitação de ${pendingReq.separador}`}
+                                          aria-label={`Recusar separação pedido ${row.pedido}`}
+                                          className="h-6 w-6 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/60 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-50 inline-flex items-center justify-center cursor-pointer transition"
+                                        >
+                                          <X className="w-3 h-3 stroke-[2.5]" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <>
+                                      <input
+                                        ref={el => {
+                                          sepInputRefs.current[index] = el;
+                                        }}
+                                        type="text"
+                                        autoComplete="off"
+                                        aria-label={`Separador pedido ${row.pedido}`}
+                                        value={row.separador}
+                                        onClick={e => openSeparatorDropdown(index, e.currentTarget)}
+                                        onFocus={e => openSeparatorDropdown(index, e.currentTarget)}
+                                        onBlur={() => {
+                                          if (pendingOpsRef.current.length > 0) void flushPendingOps(false);
+                                        }}
+                                        onChange={e => {
+                                          handleRowFieldChange(index, 'separador', e.target.value);
+                                          setSepFilterActive(true);
+                                          if (!openSepPicker || openSepPicker.index !== index) {
+                                            openSeparatorDropdown(index, e.currentTarget);
+                                            setSepFilterActive(true);
+                                          }
+                                        }}
+                                        onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
+                                        placeholder=""
+                                        className={`w-full h-10 pl-3 pr-7 bg-transparent text-xs sm:text-[13px] uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition ${sepTextClass}`}
+                                      />
+                                      <button
+                                        type="button"
+                                        tabIndex={-1}
+                                        data-sep-toggle={index}
+                                        aria-label={`Exibir opções de separador pedido ${row.pedido}`}
+                                        title="Exibir separadores salvos"
+                                        onMouseDown={e => e.preventDefault()}
+                                        onClick={() => {
+                                          if (openSepPicker?.index === index) {
+                                            setOpenSepPicker(null);
+                                          } else {
+                                            const el = sepInputRefs.current[index];
+                                            if (el) {
+                                              el.focus();
+                                              openSeparatorDropdown(index, el);
+                                            }
+                                          }
+                                        }}
+                                        className={`absolute right-1 h-7 w-6 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
+                                          openSepPicker?.index === index
+                                            ? 'opacity-100 text-blue-600 dark:text-blue-400'
+                                            : 'opacity-45 group-hover/sep:opacity-100 focus:opacity-100'
+                                        }`}
+                                      >
+                                        <ChevronDown
+                                          className={`w-3.5 h-3.5 transition-transform ${
+                                            openSepPicker?.index === index ? 'rotate-180' : ''
+                                          }`}
+                                        />
+                                      </button>
+                                    </>
+                                  )}
                                 </div>
+                              ) : canPublicRequest ? (
+                                <button
+                                  ref={el => {
+                                    publicSepButtonRefs.current[index] = el;
+                                  }}
+                                  type="button"
+                                  data-sep-toggle={index}
+                                  disabled={isRequestingRow}
+                                  onClick={e => {
+                                    if (openSepPicker?.index === index) {
+                                      setOpenSepPicker(null);
+                                    } else {
+                                      openSeparatorDropdown(index, e.currentTarget);
+                                    }
+                                  }}
+                                  title={
+                                    pendingReq
+                                      ? `Solicitação pendente: ${pendingReq.separador} (aguardando ADM). Clique para alterar ou cancelar.`
+                                      : 'Clique para solicitar a marcação deste pedido como separado com seu nome'
+                                  }
+                                  aria-label={
+                                    pendingReq
+                                      ? `Solicitação pendente para pedido ${row.pedido}: ${pendingReq.separador}`
+                                      : `Solicitar separação para pedido ${row.pedido}`
+                                  }
+                                  className={`h-10 w-full px-2.5 flex items-center justify-between gap-1.5 text-left transition cursor-pointer disabled:opacity-70 ${
+                                    pendingReq
+                                      ? 'bg-amber-50/90 dark:bg-amber-950/35 hover:bg-amber-100/80 dark:hover:bg-amber-950/55'
+                                      : openSepPicker?.index === index
+                                      ? 'bg-blue-50/80 dark:bg-blue-950/40 ring-1 ring-inset ring-blue-500/60'
+                                      : 'hover:bg-blue-50/60 dark:hover:bg-blue-950/30'
+                                  }`}
+                                >
+                                  {pendingReq ? (
+                                    <span className="flex items-center gap-1.5 min-w-0 flex-1">
+                                      <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                      <span
+                                        className={`text-xs font-extrabold uppercase truncate ${
+                                          reqColor?.text || 'text-amber-800 dark:text-amber-200'
+                                        }`}
+                                      >
+                                        {pendingReq.separador}
+                                      </span>
+                                      <span className="hidden sm:inline text-[9px] font-bold uppercase tracking-wide text-amber-700 dark:text-amber-300 shrink-0">
+                                        · pend.
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 truncate">
+                                      {isRequestingRow ? 'Enviando...' : 'Solicitar...'}
+                                    </span>
+                                  )}
+                                  {isRequestingRow ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+                                  ) : (
+                                    <ChevronDown
+                                      className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                                        pendingReq
+                                          ? 'text-amber-600 dark:text-amber-400'
+                                          : 'text-slate-400'
+                                      } ${openSepPicker?.index === index ? 'rotate-180' : ''}`}
+                                    />
+                                  )}
+                                </button>
                               ) : (
                                 <div className={`h-10 px-3 flex items-center text-xs sm:text-[13px] uppercase truncate ${sepTextClass}`}>
                                   {row.separador}
@@ -2209,7 +2824,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     })}
                   </tbody>
                 </table>
-              </div>
+                </div>
+              </>
             )}
           </section>
         )}
@@ -2822,12 +3438,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           </div>
         </div>
       )}
-      {/* Floating Separator Options Dropdown (ADM) */}
-      {isAdmin && openSepPicker && (
+      {/* Floating Separator Options Dropdown (ADM assigns directly; non-admin requests separation) */}
+      {openSepPicker && (
         <div
           ref={sepDropdownRef}
           role="listbox"
-          aria-label="Separadores salvos"
+          aria-label={isAdmin ? 'Separadores salvos' : 'Solicitar separação'}
           style={{
             position: 'fixed',
             left: `${openSepPicker.left}px`,
@@ -2836,25 +3452,46 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
               ? { top: `${openSepPicker.top}px` }
               : { bottom: `${openSepPicker.bottom}px` })
           }}
-          className="z-50 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-72"
+          className="z-50 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-80"
         >
           <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex items-center justify-between gap-2">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Separadores salvos ({savedSeparators.length})
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
+              {isAdmin
+                ? `Separadores salvos (${savedSeparators.length})`
+                : `Solicitar · Pedido #${orderData.rows[openSepPicker.index]?.pedido}`}
             </span>
-            {activePickerValue && (
+            {isAdmin && activePickerValue && (
               <button
                 type="button"
                 onMouseDown={e => e.preventDefault()}
                 onClick={() => handleSelectSavedSeparator(openSepPicker.index, '')}
-                className="text-[10px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                className="text-[10px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer shrink-0"
               >
                 Limpar
               </button>
             )}
+            {!isAdmin && (
+              <button
+                type="button"
+                onClick={() => setOpenSepPicker(null)}
+                aria-label="Fechar opções"
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
-          {canQuickSaveTyped && (
+          {!isAdmin && activePickerPendingRequest && (
+            <div className="px-3 py-2 bg-amber-50/90 dark:bg-amber-950/40 border-b border-amber-200/80 dark:border-amber-800/70 flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+              <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="truncate">
+                Pendente: <strong>{activePickerPendingRequest.separador}</strong> (aguardando ADM)
+              </span>
+            </div>
+          )}
+
+          {isAdmin && canQuickSaveTyped && (
             <button
               type="button"
               disabled={separatorBusy}
@@ -2873,14 +3510,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
           <div className="overflow-y-auto py-1 flex-1">
             {pickerOptions.length === 0 ? (
-              <div className="px-3 py-3 text-xs text-slate-500 dark:text-slate-400 text-center">
+              <div className="px-3 py-4 text-xs text-slate-500 dark:text-slate-400 text-center">
                 {savedSeparators.length === 0
-                  ? 'Nenhum nome cadastrado ainda.'
+                  ? isAdmin
+                    ? 'Nenhum nome cadastrado ainda.'
+                    : 'Nenhum separador cadastrado pelo administrador ainda.'
                   : 'Nenhum nome salvo corresponde à busca.'}
               </div>
             ) : (
               pickerOptions.map(name => {
-                const isSelected = activePickerValue === name;
+                const isSelected = isAdmin
+                  ? activePickerValue === name
+                  : activePickerPendingRequest?.separador === name;
                 const sepColor = getSeparatorColor(name);
                 return (
                   <button
@@ -2888,11 +3529,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     type="button"
                     role="option"
                     aria-selected={isSelected}
+                    disabled={!isAdmin && requestingPedido !== null}
                     onMouseDown={e => e.preventDefault()}
-                    onClick={() => handleSelectSavedSeparator(openSepPicker.index, name)}
-                    className={`w-full px-3 py-2 text-left text-xs font-bold uppercase flex items-center justify-between gap-2 transition cursor-pointer ${
+                    onClick={() => {
+                      if (isAdmin) {
+                        handleSelectSavedSeparator(openSepPicker.index, name);
+                      } else {
+                        void handlePublicRequestSeparator(openSepPicker.index, name);
+                      }
+                    }}
+                    className={`w-full px-3 py-2.5 sm:py-2 text-left text-xs font-bold uppercase flex items-center justify-between gap-2 transition cursor-pointer disabled:opacity-60 ${
                       isSelected
-                        ? 'bg-blue-50 dark:bg-blue-950/60'
+                        ? isAdmin
+                          ? 'bg-blue-50 dark:bg-blue-950/60'
+                          : 'bg-amber-50 dark:bg-amber-950/50'
                         : 'hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
@@ -2905,24 +3555,49 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         {name}
                       </span>
                     </span>
-                    {isSelected && <Check className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />}
+                    {isSelected && (
+                      isAdmin ? (
+                        <Check className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+                      ) : (
+                        <Clock className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      )
+                    )}
                   </button>
                 );
               })
             )}
           </div>
 
-          <div className="border-t border-slate-100 dark:border-slate-800 p-1.5 bg-slate-50/70 dark:bg-slate-950/40">
-            <button
-              type="button"
-              onMouseDown={e => e.preventDefault()}
-              onClick={() => handleOpenSeparatorsModal(openSepPicker.index)}
-              className="w-full h-8 px-2.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-blue-700 hover:text-blue-700 dark:hover:text-blue-300 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              <span>Criar / Gerenciar nomes</span>
-            </button>
-          </div>
+          {isAdmin ? (
+            <div className="border-t border-slate-100 dark:border-slate-800 p-1.5 bg-slate-50/70 dark:bg-slate-950/40">
+              <button
+                type="button"
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => handleOpenSeparatorsModal(openSepPicker.index)}
+                className="w-full h-8 px-2.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-blue-700 hover:text-blue-700 dark:hover:text-blue-300 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>Criar / Gerenciar nomes</span>
+              </button>
+            </div>
+          ) : (
+            <div className="border-t border-slate-100 dark:border-slate-800 px-3 py-2 bg-slate-50/70 dark:bg-slate-950/40 space-y-1.5">
+              {activePickerPendingRequest && (
+                <button
+                  type="button"
+                  disabled={requestingPedido !== null}
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => void handlePublicCancelRequest(openSepPicker.index)}
+                  className="w-full h-7 px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 text-[11px] font-bold transition cursor-pointer disabled:opacity-60"
+                >
+                  Cancelar solicitação
+                </button>
+              )}
+              <p className="text-[10px] leading-snug text-slate-500 dark:text-slate-400 text-center">
+                A marcação fica pendente até o administrador aceitar.
+              </p>
+            </div>
+          )}
         </div>
       )}
 

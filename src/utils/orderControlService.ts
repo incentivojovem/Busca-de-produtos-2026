@@ -2,29 +2,41 @@ import {
   doc,
   getDoc,
   setDoc,
+  updateDoc,
   getDocs,
   deleteDoc,
   collection,
   query,
+  where,
   orderBy,
   limit,
-  onSnapshot
+  onSnapshot,
+  serverTimestamp
 } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 import { tryProxyFetch, shouldTryBackendProxy } from './apiClient';
-import { DailyOrderControlData, DailyOrderHistoryRecord, DailyOrderRow } from '../types';
+import {
+  DailyOrderControlData,
+  DailyOrderHistoryRecord,
+  DailyOrderRow,
+  OrderSeparatorRequest,
+  OrderSeparatorRequestStatus
+} from '../types';
 import { CACHE_TTL, memGet, memSet, memDelete, withInFlight } from './smartCache';
 
 const CURRENT_DOC_COLLECTION = 'orderControlDaily';
 const CURRENT_DOC_ID = 'current';
 const SEPARATORS_DOC_ID = 'separators';
 const HISTORY_COLLECTION = 'orderControlHistory';
+const REQUESTS_COLLECTION = 'orderControlRequests';
 const LOCAL_CACHE_KEY = 'sf_order_control_current_v1';
 const LOCAL_HISTORY_KEY = 'sf_order_control_history_v1';
 const LOCAL_SEPARATORS_KEY = 'sf_order_control_separators_v1';
+const LOCAL_REQUESTS_KEY = 'sf_order_control_requests_v1';
 const MEM_ORDER_CURRENT_KEY = 'order_control_current_v1';
 const MEM_ORDER_HISTORY_KEY = 'order_control_history_v1';
 const MEM_ORDER_SEPARATORS_KEY = 'order_control_separators_v1';
+const MEM_ORDER_REQUESTS_KEY = 'order_control_requests_v1';
 const BROADCAST_CHANNEL_NAME = 'sf_order_control_sync_v1';
 
 export type OrderControlPatchOp =
@@ -43,6 +55,7 @@ export type OrderControlPatch =
 function notifyOrderControlBroadcast(payload: {
   data?: DailyOrderControlData;
   separators?: string[];
+  requests?: OrderSeparatorRequest[];
   rolledOverFrom?: string | null;
 }): void {
   if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
@@ -268,6 +281,117 @@ function readLocalSeparators(): string[] {
   }
 }
 
+export function makeOrderRequestId(dateKey: string, pedido: number): string {
+  return `${dateKey}_${pedido}`;
+}
+
+function timestampToIso(val: unknown): string {
+  if (!val) return new Date().toISOString();
+  if (typeof val === 'string') return val;
+  if (typeof (val as { toDate?: () => Date })?.toDate === 'function') {
+    try {
+      return (val as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return new Date().toISOString();
+    }
+  }
+  if (val instanceof Date) return val.toISOString();
+  return new Date().toISOString();
+}
+
+export function sanitizeOrderRequestsList(
+  raw: unknown,
+  currentDateKey = getSaoPauloDateKey()
+): OrderSeparatorRequest[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, OrderSeparatorRequest>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Partial<OrderSeparatorRequest>;
+    const pedido = Number(obj.pedido);
+    if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) continue;
+    const dateKey =
+      typeof obj.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.dateKey)
+        ? obj.dateKey
+        : currentDateKey;
+    if (dateKey !== currentDateKey) continue;
+    const cliente = String(obj.cliente ?? '').slice(0, 140).toUpperCase().trim();
+    const separador = normalizeSeparatorName(obj.separador);
+    if (!cliente || !separador) continue;
+    const statusRaw = String(obj.status ?? 'pendente');
+    const status: OrderSeparatorRequestStatus =
+      statusRaw === 'aceito' || statusRaw === 'recusado' || statusRaw === 'cancelado'
+        ? statusRaw
+        : 'pendente';
+    const id = makeOrderRequestId(dateKey, pedido);
+    byId.set(id, {
+      id,
+      dateKey,
+      pedido,
+      cliente,
+      separador,
+      status,
+      requestedAt: timestampToIso(obj.requestedAt),
+      updatedAt: timestampToIso(obj.updatedAt),
+      ...(obj.resolvedAt ? { resolvedAt: timestampToIso(obj.resolvedAt) } : {}),
+      ...(obj.resolvedBy ? { resolvedBy: String(obj.resolvedBy).slice(0, 160) } : {})
+    });
+  }
+  return Array.from(byId.values()).sort((a, b) => a.pedido - b.pedido);
+}
+
+function saveLocalRequests(list: OrderSeparatorRequest[], dateKey = getSaoPauloDateKey()): void {
+  try {
+    localStorage.setItem(LOCAL_REQUESTS_KEY, JSON.stringify(sanitizeOrderRequestsList(list, dateKey)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readLocalRequests(dateKey = getSaoPauloDateKey()): OrderSeparatorRequest[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_REQUESTS_KEY);
+    if (!raw) return [];
+    return sanitizeOrderRequestsList(JSON.parse(raw), dateKey);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchFirestoreRequestsForDate(dateKey: string): Promise<OrderSeparatorRequest[]> {
+  try {
+    const q = query(
+      collection(db, REQUESTS_COLLECTION),
+      where('dateKey', '==', dateKey),
+      limit(60)
+    );
+    const snap = await getDocs(q);
+    return sanitizeOrderRequestsList(
+      snap.docs.map(d => ({ ...d.data(), id: d.id })),
+      dateKey
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function clearStaleFirestoreRequestsIfAdmin(data: DailyOrderControlData): Promise<void> {
+  if (!auth.currentUser) return;
+  try {
+    const reqs = await fetchFirestoreRequestsForDate(data.dateKey);
+    const pendingToRemove = reqs.filter(r => {
+      if (r.status !== 'pendente') return false;
+      const row = data.rows[r.pedido - 1];
+      return !row || !row.cliente.trim() || row.separador.trim() !== '';
+    });
+    for (const reqItem of pendingToRemove) {
+      await deleteDoc(doc(db, REQUESTS_COLLECTION, reqItem.id)).catch(() => undefined);
+    }
+  } catch {
+    // non-blocking
+  }
+}
+
 async function getIdTokenOrNull(): Promise<string | null> {
   try {
     if (!auth.currentUser) return null;
@@ -323,7 +447,12 @@ async function syncRolloverToFirestoreIfAdmin(
 export async function fetchCurrentOrderControl(options?: {
   isAdmin?: boolean;
   forceRefresh?: boolean;
-}): Promise<{ data: DailyOrderControlData; rolledOverFrom: string | null; separators?: string[] }> {
+}): Promise<{
+  data: DailyOrderControlData;
+  rolledOverFrom: string | null;
+  separators?: string[];
+  requests?: OrderSeparatorRequest[];
+}> {
   const todayKey = getSaoPauloDateKey();
   const forceRefresh = Boolean(options?.forceRefresh);
 
@@ -332,6 +461,7 @@ export async function fetchCurrentOrderControl(options?: {
       data: DailyOrderControlData;
       rolledOverFrom: string | null;
       separators?: string[];
+      requests?: OrderSeparatorRequest[];
     }>(MEM_ORDER_CURRENT_KEY);
     if (cached && cached.data?.dateKey === todayKey) {
       return cached;
@@ -370,13 +500,20 @@ export async function fetchCurrentOrderControl(options?: {
               memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
             }
 
-            // Keep Firestore mirror synced on rollover when ADM opens/logs in (only when day actually rolled over or forced)
+            let requests: OrderSeparatorRequest[] | undefined;
+            if (Array.isArray(json.requests)) {
+              requests = sanitizeOrderRequestsList(json.requests, normalized.dateKey);
+              saveLocalRequests(requests, normalized.dateKey);
+              memSet(MEM_ORDER_REQUESTS_KEY, requests, CACHE_TTL.ORDER_CONTROL_MS);
+            }
+
+            // Keep Firestore mirror synced on rollover when ADM opens/logs in
             if (rolledOverFrom) {
               const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
               if (!rolledOverFrom && fsRolled) rolledOverFrom = fsRolled;
             }
 
-            const result = { data: normalized, rolledOverFrom, separators };
+            const result = { data: normalized, rolledOverFrom, separators, requests };
             memSet(MEM_ORDER_CURRENT_KEY, result, CACHE_TTL.ORDER_CONTROL_MS);
             return result;
           }
@@ -385,61 +522,92 @@ export async function fetchCurrentOrderControl(options?: {
         // Fall through to Firestore / localStorage fallback
       }
 
-  // 2. Fallback: Firestore (if static deployment without Express backend)
-  try {
-    const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
-    if (fsRolled) rolledOverFrom = fsRolled;
+      // 2. Fallback: Firestore (if static deployment without Express backend)
+      try {
+        const fsRolled = await syncRolloverToFirestoreIfAdmin(Boolean(options?.isAdmin), todayKey);
+        if (fsRolled) rolledOverFrom = fsRolled;
 
-    const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
-    if (snap.exists()) {
-      const raw = snap.data() as Partial<DailyOrderControlData>;
-      const fsKey = String(raw?.dateKey || todayKey);
-      if (fsKey === todayKey) {
-        const data: DailyOrderControlData = {
-          dateKey: fsKey,
-          dateLabel: String(raw?.dateLabel || formatPtBrDateFromKey(fsKey)),
-          notaAnterior: String(raw?.notaAnterior ?? ''),
-          rows: normalizeDailyOrderRows(raw?.rows),
-          updatedAt: String(raw?.updatedAt || new Date().toISOString()),
-          ...(raw?.updatedBy ? { updatedBy: String(raw.updatedBy) } : {})
-        };
-        saveLocalCurrent(data);
-        return { data, rolledOverFrom };
-      } else {
-        // Day changed on read-only static host
-        const blank = createBlankDailyOrderData(todayKey);
-        saveLocalCurrent(blank);
-        return { data: blank, rolledOverFrom: fsKey };
+        const [snap, sepSnap, fsRequests] = await Promise.all([
+          getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID)),
+          getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID)).catch(() => null),
+          fetchFirestoreRequestsForDate(todayKey)
+        ]);
+
+        let separators: string[] | undefined;
+        if (sepSnap && sepSnap.exists()) {
+          const rawSep = sepSnap.data() as { names?: unknown };
+          separators = sanitizeSeparatorsList(rawSep?.names);
+          saveLocalSeparators(separators);
+          memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
+
+        if (fsRequests.length > 0) {
+          saveLocalRequests(fsRequests, todayKey);
+          memSet(MEM_ORDER_REQUESTS_KEY, fsRequests, CACHE_TTL.ORDER_CONTROL_MS);
+        }
+
+        if (snap.exists()) {
+          const raw = snap.data() as Partial<DailyOrderControlData>;
+          const fsKey = String(raw?.dateKey || todayKey);
+          if (fsKey === todayKey) {
+            const data: DailyOrderControlData = {
+              dateKey: fsKey,
+              dateLabel: String(raw?.dateLabel || formatPtBrDateFromKey(fsKey)),
+              notaAnterior: String(raw?.notaAnterior ?? ''),
+              rows: normalizeDailyOrderRows(raw?.rows),
+              updatedAt: String(raw?.updatedAt || new Date().toISOString()),
+              ...(raw?.updatedBy ? { updatedBy: String(raw.updatedBy) } : {})
+            };
+            saveLocalCurrent(data);
+            return { data, rolledOverFrom, separators, requests: fsRequests };
+          } else {
+            // Day changed on read-only static host
+            const blank = createBlankDailyOrderData(todayKey);
+            saveLocalCurrent(blank);
+            saveLocalRequests([], todayKey);
+            return { data: blank, rolledOverFrom: fsKey, separators, requests: [] };
+          }
+        }
+      } catch {
+        // Fall through to local cache
       }
-    }
-  } catch {
-    // Fall through to local cache
-  }
 
-  // 3. Fallback: localStorage with rollover check
-  const local = readLocalCurrent();
-  if (local) {
-    if (local.dateKey !== todayKey) {
-      if (hasDailyOrderContent(local)) {
-        const hist = readLocalHistory();
-        const entry: DailyOrderHistoryRecord = {
-          ...local,
-          id: local.dateKey,
-          archivedAt: new Date().toISOString(),
-          filledCount: countFilledDailyOrderRows(local.rows)
+      // 3. Fallback: localStorage with rollover check
+      const local = readLocalCurrent();
+      const localSeps = readLocalSeparators();
+      if (local) {
+        if (local.dateKey !== todayKey) {
+          if (hasDailyOrderContent(local)) {
+            const hist = readLocalHistory();
+            const entry: DailyOrderHistoryRecord = {
+              ...local,
+              id: local.dateKey,
+              archivedAt: new Date().toISOString(),
+              filledCount: countFilledDailyOrderRows(local.rows)
+            };
+            saveLocalHistory([entry, ...hist.filter(h => h.id !== entry.id)]);
+          }
+          const blank = createBlankDailyOrderData(todayKey);
+          saveLocalCurrent(blank);
+          saveLocalRequests([], todayKey);
+          return { data: blank, rolledOverFrom: local.dateKey, separators: localSeps, requests: [] };
+        }
+        return {
+          data: local,
+          rolledOverFrom: null,
+          separators: localSeps,
+          requests: readLocalRequests(todayKey)
         };
-        saveLocalHistory([entry, ...hist.filter(h => h.id !== entry.id)]);
       }
-      const blank = createBlankDailyOrderData(todayKey);
-      saveLocalCurrent(blank);
-      return { data: blank, rolledOverFrom: local.dateKey };
-    }
-    return { data: local, rolledOverFrom: null };
-  }
 
-  const fresh = createBlankDailyOrderData(todayKey);
-  saveLocalCurrent(fresh);
-  return { data: fresh, rolledOverFrom: null };
+      const fresh = createBlankDailyOrderData(todayKey);
+      saveLocalCurrent(fresh);
+      return {
+        data: fresh,
+        rolledOverFrom: null,
+        separators: localSeps,
+        requests: readLocalRequests(todayKey)
+      };
     }
   );
 }
@@ -567,9 +735,18 @@ export async function saveCurrentOrderControl(payload: {
   // Best-effort Firestore mirror (succeeds when updated firestore.rules are deployed)
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID), effectiveData);
+    await clearStaleFirestoreRequestsIfAdmin(effectiveData);
   } catch {
     // Non-blocking if firestore.rules hasn't been deployed yet on productsearch231
   }
+
+  const nextLocalRequests = readLocalRequests(effectiveData.dateKey).filter(r => {
+    if (r.status !== 'pendente') return true;
+    const row = effectiveData.rows[r.pedido - 1];
+    return Boolean(row && row.cliente.trim() && !row.separador.trim());
+  });
+  saveLocalRequests(nextLocalRequests, effectiveData.dateKey);
+  memSet(MEM_ORDER_REQUESTS_KEY, nextLocalRequests, CACHE_TTL.ORDER_CONTROL_MS);
 
   saveLocalCurrent(effectiveData);
   memSet(
@@ -577,11 +754,12 @@ export async function saveCurrentOrderControl(payload: {
     {
       data: effectiveData,
       rolledOverFrom: null,
-      separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+      separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
+      requests: nextLocalRequests
     },
     CACHE_TTL.ORDER_CONTROL_MS
   );
-  notifyOrderControlBroadcast({ data: effectiveData });
+  notifyOrderControlBroadcast({ data: effectiveData, requests: nextLocalRequests });
   return { data: effectiveData };
 }
 
@@ -693,9 +871,11 @@ export async function archiveAndClearCurrentOrderControl(): Promise<{
 
   const blank = createBlankDailyOrderData(getSaoPauloDateKey());
   saveLocalCurrent(blank);
+  saveLocalRequests([], blank.dateKey);
   memDelete(MEM_ORDER_CURRENT_KEY);
   memDelete(MEM_ORDER_HISTORY_KEY);
-  notifyOrderControlBroadcast({ data: blank });
+  memSet(MEM_ORDER_REQUESTS_KEY, [], CACHE_TTL.ORDER_CONTROL_MS);
+  notifyOrderControlBroadcast({ data: blank, requests: [] });
   const mergedHistory = await fetchOrderControlHistory({ forceRefresh: true }).catch(() => nextLocalHistory);
   return { data: blank, history: mergedHistory };
 }
@@ -1206,11 +1386,357 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
   return nextList;
 }
 
+export async function requestOrderSeparation(payload: {
+  dateKey: string;
+  pedido: number;
+  cliente: string;
+  separador: string;
+}): Promise<{ request: OrderSeparatorRequest; requests: OrderSeparatorRequest[] }> {
+  const todayKey = payload.dateKey || getSaoPauloDateKey();
+  const pedido = Number(payload.pedido);
+  const cleanSep = normalizeSeparatorName(payload.separador);
+  const cleanCliente = String(payload.cliente ?? '').trim().slice(0, 140).toUpperCase();
+
+  if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
+    throw new Error('Número do pedido inválido.');
+  }
+  if (!cleanCliente) {
+    throw new Error('Este pedido não possui cliente preenchido.');
+  }
+  if (!cleanSep) {
+    throw new Error('Selecione seu nome na lista de separadores.');
+  }
+
+  let serverReq: OrderSeparatorRequest | null = null;
+  let serverList: OrderSeparatorRequest[] | null = null;
+
+  try {
+    const res = await tryProxyFetch('/api/order-control/separator-request', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dateKey: todayKey,
+        pedido,
+        separador: cleanSep
+      })
+    });
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Não foi possível solicitar a marcação de separação.');
+      }
+      if (json?.request) {
+        serverReq = sanitizeOrderRequestsList([json.request], todayKey)[0] || null;
+      }
+      if (Array.isArray(json?.requests)) {
+        serverList = sanitizeOrderRequestsList(json.requests, todayKey);
+      }
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (
+      msg.includes('cadastrado pelo administrador') ||
+      msg.includes('já foi separado') ||
+      msg.includes('não possui cliente') ||
+      msg.includes('virou após 00h') ||
+      msg.includes('Número do pedido inválido') ||
+      msg.includes('Selecione')
+    ) {
+      throw err;
+    }
+  }
+
+  const reqId = makeOrderRequestId(todayKey, pedido);
+  let fsSynced = false;
+
+  // Firestore write strictly compliant with firestore.rules for /orderControlRequests/{requestId}
+  try {
+    const reqRef = doc(db, REQUESTS_COLLECTION, reqId);
+    const existingSnap = await getDoc(reqRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as { status?: string };
+      if (existingData?.status === 'aceito') {
+        if (!serverReq) {
+          throw new Error('Este pedido já foi aceito pelo administrador.');
+        }
+      } else {
+        await updateDoc(reqRef, {
+          separador: cleanSep,
+          status: 'pendente',
+          updatedAt: serverTimestamp()
+        });
+        fsSynced = true;
+      }
+    } else {
+      await setDoc(reqRef, {
+        id: reqId,
+        dateKey: todayKey,
+        pedido,
+        cliente: cleanCliente,
+        separador: cleanSep,
+        status: 'pendente',
+        requestedAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+      fsSynced = true;
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('já foi aceito')) {
+      throw err;
+    }
+    if (!serverReq) {
+      const code = String(err?.code || '');
+      if (code.includes('permission-denied')) {
+        throw new Error(
+          'Não foi possível registrar a solicitação. Verifique se o seu nome existe na lista de separadores criada pelo administrador.'
+        );
+      }
+      throw new Error(msg || 'Não foi possível enviar a solicitação de separação.');
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const effectiveReq: OrderSeparatorRequest = serverReq || {
+    id: reqId,
+    dateKey: todayKey,
+    pedido,
+    cliente: cleanCliente,
+    separador: cleanSep,
+    status: 'pendente',
+    requestedAt: nowIso,
+    updatedAt: nowIso
+  };
+
+  const nextList = serverList
+    ? serverList
+    : sanitizeOrderRequestsList(
+        [...readLocalRequests(todayKey).filter(r => r.id !== reqId), effectiveReq],
+        todayKey
+      );
+
+  if (serverReq || fsSynced) {
+    saveLocalRequests(nextList, todayKey);
+    memSet(MEM_ORDER_REQUESTS_KEY, nextList, CACHE_TTL.ORDER_CONTROL_MS);
+    notifyOrderControlBroadcast({ requests: nextList });
+  }
+
+  return { request: effectiveReq, requests: nextList };
+}
+
+export async function cancelOrderSeparationRequest(payload: {
+  dateKey: string;
+  pedido: number;
+}): Promise<{ requests: OrderSeparatorRequest[] }> {
+  const todayKey = payload.dateKey || getSaoPauloDateKey();
+  const pedido = Number(payload.pedido);
+  if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
+    throw new Error('Número do pedido inválido.');
+  }
+
+  let serverList: OrderSeparatorRequest[] | null = null;
+  try {
+    const res = await tryProxyFetch('/api/order-control/separator-request/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pedido })
+    });
+    if (res?.ok) {
+      const json = await res.json().catch(() => ({}));
+      if (Array.isArray(json?.requests)) {
+        serverList = sanitizeOrderRequestsList(json.requests, todayKey);
+      }
+    }
+  } catch {
+    // fallback to Firestore
+  }
+
+  const reqId = makeOrderRequestId(todayKey, pedido);
+  try {
+    const reqRef = doc(db, REQUESTS_COLLECTION, reqId);
+    const snap = await getDoc(reqRef);
+    if (snap.exists() && snap.data()?.status === 'pendente') {
+      await updateDoc(reqRef, {
+        status: 'cancelado',
+        updatedAt: serverTimestamp()
+      });
+    }
+  } catch {
+    // non-blocking if rules aren't deployed or offline
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextList = serverList
+    ? serverList
+    : readLocalRequests(todayKey).map(r =>
+        r.id === reqId && r.status === 'pendente'
+          ? { ...r, status: 'cancelado' as const, updatedAt: nowIso }
+          : r
+      );
+
+  saveLocalRequests(nextList, todayKey);
+  memSet(MEM_ORDER_REQUESTS_KEY, nextList, CACHE_TTL.ORDER_CONTROL_MS);
+  notifyOrderControlBroadcast({ requests: nextList });
+  return { requests: nextList };
+}
+
+export async function resolveOrderSeparationRequest(payload: {
+  action: 'accept' | 'reject';
+  pedido?: number;
+  acceptAll?: boolean;
+  currentData: DailyOrderControlData;
+  requests: OrderSeparatorRequest[];
+}): Promise<{ data: DailyOrderControlData; requests: OrderSeparatorRequest[]; resolvedCount: number }> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para aceitar ou recusar solicitações.');
+  }
+
+  const todayKey = payload.currentData.dateKey || getSaoPauloDateKey();
+  let serverData: DailyOrderControlData | null = null;
+  let serverList: OrderSeparatorRequest[] | null = null;
+  let resolvedCount = 0;
+
+  try {
+    const res = await tryProxyFetch('/api/order-control/separator-request/resolve', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        action: payload.action,
+        ...(payload.acceptAll ? { acceptAll: true } : { pedido: payload.pedido })
+      })
+    });
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Não foi possível processar a solicitação.');
+      }
+      if (json?.data) {
+        serverData = {
+          dateKey: String(json.data.dateKey || todayKey),
+          dateLabel: String(json.data.dateLabel || formatPtBrDateFromKey(todayKey)),
+          notaAnterior: String(json.data.notaAnterior ?? ''),
+          rows: normalizeDailyOrderRows(json.data.rows),
+          updatedAt: String(json.data.updatedAt || new Date().toISOString()),
+          ...(json.data.updatedBy ? { updatedBy: String(json.data.updatedBy) } : {})
+        };
+      }
+      if (Array.isArray(json?.requests)) {
+        serverList = sanitizeOrderRequestsList(json.requests, todayKey);
+      }
+      resolvedCount = Number(json?.resolvedCount || 0);
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (
+      msg.includes('administradores') ||
+      msg.includes('Sessão') ||
+      msg.includes('Ação inválida') ||
+      msg.includes('Nenhuma solicitação')
+    ) {
+      throw err;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const updaterEmail = auth.currentUser?.email ? String(auth.currentUser.email) : '';
+  const targets = payload.acceptAll
+    ? payload.requests.filter(r => r.status === 'pendente')
+    : payload.requests.filter(r => r.status === 'pendente' && r.pedido === payload.pedido);
+
+  const nextRows = payload.currentData.rows.map(r => ({ ...r }));
+  let changedData = false;
+  const updatedById = new Map<string, OrderSeparatorRequest>();
+
+  for (const t of targets) {
+    const rowIdx = t.pedido - 1;
+    if (payload.action === 'accept' && nextRows[rowIdx] && nextRows[rowIdx].cliente.trim()) {
+      nextRows[rowIdx] = {
+        ...nextRows[rowIdx],
+        separador: normalizeSeparatorName(t.separador)
+      };
+      changedData = true;
+      updatedById.set(t.id, {
+        ...t,
+        status: 'aceito',
+        updatedAt: nowIso,
+        resolvedAt: nowIso,
+        resolvedBy: updaterEmail || 'ADM'
+      });
+    } else {
+      updatedById.set(t.id, {
+        ...t,
+        status: 'recusado',
+        updatedAt: nowIso,
+        resolvedAt: nowIso,
+        resolvedBy: updaterEmail || 'ADM'
+      });
+    }
+  }
+
+  const effectiveData: DailyOrderControlData = serverData || {
+    ...payload.currentData,
+    rows: changedData ? nextRows : payload.currentData.rows,
+    updatedAt: changedData ? nowIso : payload.currentData.updatedAt,
+    ...(changedData && updaterEmail ? { updatedBy: updaterEmail } : {})
+  };
+
+  const effectiveList: OrderSeparatorRequest[] =
+    serverList ||
+    payload.requests.map(r => (updatedById.has(r.id) ? updatedById.get(r.id)! : r));
+
+  // Best-effort Firestore mirror (keeps orderControlDaily/current and orderControlRequests synced)
+  try {
+    if (changedData || serverData) {
+      await setDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID), effectiveData);
+    }
+    for (const t of targets) {
+      const reqRef = doc(db, REQUESTS_COLLECTION, t.id);
+      const snap = await getDoc(reqRef);
+      if (snap.exists()) {
+        await updateDoc(reqRef, {
+          status: payload.action === 'accept' ? 'aceito' : 'recusado',
+          resolvedAt: serverTimestamp(),
+          resolvedBy: 'ADM',
+          updatedAt: serverTimestamp()
+        });
+      }
+    }
+  } catch {
+    // non-blocking if rules aren't deployed yet
+  }
+
+  saveLocalCurrent(effectiveData);
+  saveLocalRequests(effectiveList, effectiveData.dateKey);
+  memSet(MEM_ORDER_REQUESTS_KEY, effectiveList, CACHE_TTL.ORDER_CONTROL_MS);
+  memSet(
+    MEM_ORDER_CURRENT_KEY,
+    {
+      data: effectiveData,
+      rolledOverFrom: null,
+      separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
+      requests: effectiveList
+    },
+    CACHE_TTL.ORDER_CONTROL_MS
+  );
+  notifyOrderControlBroadcast({ data: effectiveData, requests: effectiveList });
+
+  return {
+    data: effectiveData,
+    requests: effectiveList,
+    resolvedCount: resolvedCount || targets.length
+  };
+}
+
 export function subscribeToOrderControlUpdates(options: {
   isAdmin: boolean;
   onUpdate: (payload: {
     data?: DailyOrderControlData;
     separators?: string[];
+    requests?: OrderSeparatorRequest[];
     rolledOverFrom?: string | null;
     source: 'sse' | 'firestore' | 'broadcast';
   }) => void;
@@ -1242,6 +1768,9 @@ export function subscribeToOrderControlUpdates(options: {
         const nextSeps = Array.isArray(evt.data.separators)
           ? sanitizeSeparatorsList(evt.data.separators)
           : undefined;
+        const nextReqs = Array.isArray(evt.data.requests)
+          ? sanitizeOrderRequestsList(evt.data.requests, nextData?.dateKey || getSaoPauloDateKey())
+          : undefined;
         if (nextData) {
           saveLocalCurrent(nextData);
           memSet(
@@ -1249,7 +1778,8 @@ export function subscribeToOrderControlUpdates(options: {
             {
               data: nextData,
               rolledOverFrom: evt.data.rolledOverFrom || null,
-              separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+              separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
+              requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined
             },
             CACHE_TTL.ORDER_CONTROL_MS
           );
@@ -1258,10 +1788,15 @@ export function subscribeToOrderControlUpdates(options: {
           saveLocalSeparators(nextSeps);
           memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
         }
-        if (nextData || nextSeps) {
+        if (nextReqs) {
+          saveLocalRequests(nextReqs, nextData?.dateKey || getSaoPauloDateKey());
+          memSet(MEM_ORDER_REQUESTS_KEY, nextReqs, CACHE_TTL.ORDER_CONTROL_MS);
+        }
+        if (nextData || nextSeps || nextReqs) {
           options.onUpdate({
             data: nextData,
             separators: nextSeps,
+            requests: nextReqs,
             rolledOverFrom: evt.data.rolledOverFrom || null,
             source: 'broadcast'
           });
@@ -1291,6 +1826,9 @@ export function subscribeToOrderControlUpdates(options: {
           const nextSeps = Array.isArray(parsed?.separators)
             ? sanitizeSeparatorsList(parsed.separators)
             : undefined;
+          const nextReqs = Array.isArray(parsed?.requests)
+            ? sanitizeOrderRequestsList(parsed.requests, nextData?.dateKey || getSaoPauloDateKey())
+            : undefined;
           if (nextData) {
             saveLocalCurrent(nextData);
             memSet(
@@ -1298,7 +1836,8 @@ export function subscribeToOrderControlUpdates(options: {
               {
                 data: nextData,
                 rolledOverFrom: parsed?.rolledOverFrom || null,
-                separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+                separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
+                requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined
               },
               CACHE_TTL.ORDER_CONTROL_MS
             );
@@ -1307,10 +1846,15 @@ export function subscribeToOrderControlUpdates(options: {
             saveLocalSeparators(nextSeps);
             memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
           }
-          if (nextData || nextSeps) {
+          if (nextReqs) {
+            saveLocalRequests(nextReqs, nextData?.dateKey || getSaoPauloDateKey());
+            memSet(MEM_ORDER_REQUESTS_KEY, nextReqs, CACHE_TTL.ORDER_CONTROL_MS);
+          }
+          if (nextData || nextSeps || nextReqs) {
             options.onUpdate({
               data: nextData,
               separators: nextSeps,
+              requests: nextReqs,
               rolledOverFrom: parsed?.rolledOverFrom || null,
               source: 'sse'
             });
@@ -1338,7 +1882,12 @@ export function subscribeToOrderControlUpdates(options: {
         const raw = snap.data();
         const nextData = normalizeIncomingData(raw);
         if (!nextData || nextData.dateKey !== todayKey) return;
-        const cached = memGet<{ data: DailyOrderControlData; rolledOverFrom: string | null; separators?: string[] }>(MEM_ORDER_CURRENT_KEY);
+        const cached = memGet<{
+          data: DailyOrderControlData;
+          rolledOverFrom: string | null;
+          separators?: string[];
+          requests?: OrderSeparatorRequest[];
+        }>(MEM_ORDER_CURRENT_KEY);
         if (!cached?.data?.updatedAt || nextData.updatedAt >= cached.data.updatedAt) {
           saveLocalCurrent(nextData);
           memSet(
@@ -1346,7 +1895,8 @@ export function subscribeToOrderControlUpdates(options: {
             {
               data: nextData,
               rolledOverFrom: null,
-              separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
+              separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
+              requests: memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined
             },
             CACHE_TTL.ORDER_CONTROL_MS
           );
@@ -1366,31 +1916,55 @@ export function subscribeToOrderControlUpdates(options: {
     // ignore listener setup failure
   }
 
-  if (options.isAdmin) {
-    try {
-      const unsubSeps = onSnapshot(
-        doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
-        snap => {
-          if (disposed || !snap.exists()) return;
-          const raw = snap.data() as { names?: unknown };
-          const nextSeps = sanitizeSeparatorsList(raw?.names);
-          if (nextSeps.length > 0) {
-            saveLocalSeparators(nextSeps);
-            memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
-            options.onUpdate({
-              separators: nextSeps,
-              source: 'firestore'
-            });
-          }
-        },
-        () => {
-          // Silent fallback
-        }
-      );
-      cleanups.push(unsubSeps);
-    } catch {
-      // ignore listener setup failure
-    }
+  // Listen to saved separator names for BOTH admin and public users so dropdown stays fresh
+  try {
+    const unsubSeps = onSnapshot(
+      doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
+      snap => {
+        if (disposed || !snap.exists()) return;
+        const raw = snap.data() as { names?: unknown };
+        const nextSeps = sanitizeSeparatorsList(raw?.names);
+        saveLocalSeparators(nextSeps);
+        memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+        options.onUpdate({
+          separators: nextSeps,
+          source: 'firestore'
+        });
+      },
+      () => {
+        // Silent fallback
+      }
+    );
+    cleanups.push(unsubSeps);
+  } catch {
+    // ignore listener setup failure
+  }
+
+  // Listen to today's pending separation requests in real time for both public & ADM views
+  try {
+    const todayKey = getSaoPauloDateKey();
+    const unsubReqs = onSnapshot(
+      query(collection(db, REQUESTS_COLLECTION), where('dateKey', '==', todayKey), limit(60)),
+      snap => {
+        if (disposed) return;
+        const nextReqs = sanitizeOrderRequestsList(
+          snap.docs.map(d => ({ ...d.data(), id: d.id })),
+          todayKey
+        );
+        saveLocalRequests(nextReqs, todayKey);
+        memSet(MEM_ORDER_REQUESTS_KEY, nextReqs, CACHE_TTL.ORDER_CONTROL_MS);
+        options.onUpdate({
+          requests: nextReqs,
+          source: 'firestore'
+        });
+      },
+      () => {
+        // Silent fallback if rules haven't been deployed yet
+      }
+    );
+    cleanups.push(unsubReqs);
+  } catch {
+    // ignore listener setup failure
   }
 
   return () => {

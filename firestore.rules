@@ -227,6 +227,138 @@ service cloud.firestore {
       allow read, write: if isAdminUser();
     }
 
+    function isValidOrderRequestId(requestId) {
+      return requestId is string &&
+        requestId.size() >= 12 &&
+        requestId.size() <= 13 &&
+        requestId.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}_([1-9]|[1-5][0-9]|60)$');
+    }
+
+    function isAllowedOrderSeparatorName(name) {
+      let sepPath = /databases/$(database)/documents/orderControlDaily/separators;
+      return name is string &&
+        name.size() >= 1 &&
+        name.size() <= 80 &&
+        exists(sepPath) &&
+        get(sepPath).data.get('names', []) is list &&
+        name in get(sepPath).data.get('names', []);
+    }
+
+    function isValidOrderRequestFields(requestId, data) {
+      return data.id is string &&
+        data.id == requestId &&
+        data.dateKey is string &&
+        data.dateKey.size() == 10 &&
+        data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.pedido is int &&
+        data.pedido >= 1 &&
+        data.pedido <= 60 &&
+        data.id == (data.dateKey + '_' + string(data.pedido)) &&
+        data.cliente is string &&
+        data.cliente.size() >= 1 &&
+        data.cliente.size() <= 140 &&
+        data.separador is string &&
+        data.separador.size() >= 1 &&
+        data.separador.size() <= 80 &&
+        data.status in ['pendente', 'aceito', 'recusado', 'cancelado'] &&
+        data.requestedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrderRequestCreate(requestId, data) {
+      return data.keys().hasAll([
+          'id',
+          'dateKey',
+          'pedido',
+          'cliente',
+          'separador',
+          'status',
+          'requestedAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'dateKey',
+          'pedido',
+          'cliente',
+          'separador',
+          'status',
+          'requestedAt',
+          'updatedAt'
+        ]) &&
+        isValidOrderRequestFields(requestId, data) &&
+        data.status == 'pendente' &&
+        data.requestedAt == request.time &&
+        data.updatedAt == request.time &&
+        isAllowedOrderSeparatorName(data.separador);
+    }
+
+    function isValidOrderRequestAdminUpdate(requestId, incoming, existing) {
+      return incoming.keys().hasOnly([
+          'id',
+          'dateKey',
+          'pedido',
+          'cliente',
+          'separador',
+          'status',
+          'requestedAt',
+          'updatedAt',
+          'resolvedAt',
+          'resolvedBy'
+        ]) &&
+        incoming.diff(existing).affectedKeys().hasOnly([
+          'cliente',
+          'separador',
+          'status',
+          'updatedAt',
+          'resolvedAt',
+          'resolvedBy'
+        ]) &&
+        isValidOrderRequestFields(requestId, incoming) &&
+        incoming.id == existing.id &&
+        incoming.dateKey == existing.dateKey &&
+        incoming.pedido == existing.pedido &&
+        incoming.requestedAt == existing.requestedAt &&
+        incoming.updatedAt == request.time &&
+        (!('resolvedAt' in incoming) || incoming.resolvedAt == request.time) &&
+        (!('resolvedBy' in incoming) || (incoming.resolvedBy is string && incoming.resolvedBy.size() <= 40));
+    }
+
+    function isValidOrderRequestPublicUpdate(requestId, incoming, existing) {
+      return incoming.id == existing.id &&
+        incoming.dateKey == existing.dateKey &&
+        incoming.pedido == existing.pedido &&
+        incoming.cliente == existing.cliente &&
+        incoming.requestedAt == existing.requestedAt &&
+        incoming.updatedAt == request.time &&
+        isValidOrderRequestFields(requestId, incoming) &&
+        (
+          (
+            existing.status in ['pendente', 'recusado', 'cancelado'] &&
+            incoming.diff(existing).affectedKeys().hasOnly(['separador', 'status', 'updatedAt']) &&
+            incoming.status == 'pendente' &&
+            isAllowedOrderSeparatorName(incoming.separador)
+          ) ||
+          (
+            existing.status == 'pendente' &&
+            incoming.diff(existing).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            incoming.status == 'cancelado'
+          )
+        );
+    }
+
+    match /orderControlRequests/{requestId} {
+      allow get: if isValidOrderRequestId(requestId);
+      allow list: if request.query.limit <= 60 && resource.data.dateKey is string;
+      allow create: if isValidOrderRequestId(requestId) &&
+        isValidOrderRequestCreate(requestId, request.resource.data);
+      allow update: if isValidOrderRequestId(requestId) && resource != null && (
+        (isAdminUser() && isValidOrderRequestAdminUpdate(requestId, request.resource.data, resource.data)) ||
+        isValidOrderRequestPublicUpdate(requestId, request.resource.data, resource.data)
+      );
+      allow delete: if isAdminUser() && isValidOrderRequestId(requestId);
+    }
+
     match /deliveryRoutes/{routeId} {
       allow read: if isAuthorizedUser();
       allow create: if isAdminUser() &&

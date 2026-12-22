@@ -152,6 +152,21 @@ export interface DailyOrderHistoryRecord extends DailyOrderControlData {
   filledCount: number;
 }
 
+export type OrderSeparatorRequestStatus = 'pendente' | 'aceito' | 'recusado' | 'cancelado';
+
+export interface OrderSeparatorRequest {
+  id: string;
+  dateKey: string;
+  pedido: number;
+  cliente: string;
+  separador: string;
+  status: OrderSeparatorRequestStatus;
+  requestedAt: string;
+  updatedAt: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+}
+
 export interface DeliveryDeparturePoint {
   label: string;
   address: string;
