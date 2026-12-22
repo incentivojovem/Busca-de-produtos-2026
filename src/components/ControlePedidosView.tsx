@@ -2269,6 +2269,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span
+                                title={
+                                  hasCliente && row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH
+                                    ? row.cliente
+                                    : undefined
+                                }
                                 className={`text-xs uppercase leading-snug break-words ${
                                   !hasCliente
                                     ? 'text-slate-300 dark:text-slate-700 font-medium'
@@ -2277,7 +2282,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     : 'font-bold text-slate-900 dark:text-slate-100'
                                 }`}
                               >
-                                {hasCliente ? row.cliente : '—'}
+                                {hasCliente ? formatClienteDisplay(row.cliente) : '—'}
                               </span>
                               {hasVerifiedSeparator ? (
                                 <span
