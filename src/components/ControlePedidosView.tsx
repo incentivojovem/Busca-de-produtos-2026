@@ -168,6 +168,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
+  const [historyStatsId, setHistoryStatsId] = useState<string | null>(null);
   const [confirmDeleteHistoryId, setConfirmDeleteHistoryId] = useState<string | null>(null);
   const [editingHistoryId, setEditingHistoryId] = useState<string | null>(null);
   const [historyEditDraft, setHistoryEditDraft] = useState<{
@@ -1146,6 +1147,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const handleStartEditHistory = (item: DailyOrderHistoryRecord) => {
     if (!isAdmin) return;
     setConfirmDeleteHistoryId(null);
+    setHistoryStatsId(prev => (prev === item.id ? null : prev));
     setExpandedHistoryId(item.id);
     setEditingHistoryId(item.id);
     setHistoryEditDraft({
@@ -1478,53 +1480,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     [displayedOrderData.rows]
   );
 
-  const orderStats = useMemo(() => {
-    const map = new Map<string, { count: number; priorityCount: number }>();
-    let separatedCount = 0;
-    let withoutSepCount = 0;
-    let priorityTotal = 0;
-
-    for (const row of displayedOrderData.rows) {
-      const hasCliente = row.cliente.trim() !== '';
-      const sepName = normalizeSeparatorName(row.separador);
-      const isPrio = Boolean(row.prioridade);
-
-      if (sepName) {
-        separatedCount += 1;
-        if (isPrio) priorityTotal += 1;
-        const curr = map.get(sepName) || { count: 0, priorityCount: 0 };
-        curr.count += 1;
-        if (isPrio) curr.priorityCount += 1;
-        map.set(sepName, curr);
-      } else if (hasCliente) {
-        withoutSepCount += 1;
-        if (isPrio) priorityTotal += 1;
-      }
-    }
-
-    const totalTracked = separatedCount + withoutSepCount;
-    const bySeparator = Array.from(map.entries())
-      .map(([name, info]) => ({
-        name,
-        count: info.count,
-        priorityCount: info.priorityCount,
-        pctOfSeparated: separatedCount > 0 ? (info.count / separatedCount) * 100 : 0,
-        pctOfTotal: totalTracked > 0 ? (info.count / totalTracked) * 100 : 0
-      }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'pt-BR'));
-
-    return {
-      separatedCount,
-      withoutSepCount,
-      totalTracked,
-      priorityTotal,
-      separatedPctNum: totalTracked > 0 ? (separatedCount / totalTracked) * 100 : 0,
-      withoutSepPctNum: totalTracked > 0 ? (withoutSepCount / totalTracked) * 100 : 0,
-      separatedPct: formatPct(separatedCount, totalTracked),
-      withoutSepPct: formatPct(withoutSepCount, totalTracked),
-      bySeparator
-    };
-  }, [displayedOrderData.rows]);
+  const orderStats = useMemo(
+    () => computeOrderRowsStats(displayedOrderData.rows),
+    [displayedOrderData.rows]
+  );
 
   const filteredStatsBySeparator = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -3704,10 +3663,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 {filteredHistory.map(item => {
                   const isExpanded = expandedHistoryId === item.id;
                   const isEditingThis = editingHistoryId === item.id && historyEditDraft !== null;
+                  const isShowingStats = isExpanded && historyStatsId === item.id && !isEditingThis;
                   const isItemOpen = (isEditingThis ? historyEditDraft.status : item.status) === 'aberto';
                   const itemPendingRequests = archivedPendingByHistoryId.get(item.id) || [];
                   const isStatusBusy = updatingHistoryStatusId === item.id;
                   const historySourceRows = isEditingThis ? historyEditDraft.rows : item.rows;
+                  const itemStats = isShowingStats ? computeOrderRowsStats(historySourceRows) : null;
                   const historyDuplicateSeqs = computeDuplicateClientSequences(historySourceRows);
                   const displayRowsWithIdx = isEditingThis
                     ? historyEditDraft.rows
@@ -3807,6 +3768,31 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             </button>
                           )}
 
+                          {!isEditingThis && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isExpanded && historyStatsId === item.id) {
+                                  setHistoryStatsId(null);
+                                } else {
+                                  setExpandedHistoryId(item.id);
+                                  setHistoryStatsId(item.id);
+                                }
+                              }}
+                              aria-pressed={isShowingStats}
+                              title={`Visualizar dados e estatísticas de ${item.dateLabel}`}
+                              aria-label={`Visualizar dados da planilha de ${item.dateLabel}`}
+                              className={`h-8 px-2.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1 transition cursor-pointer ${
+                                isShowingStats
+                                  ? 'border-blue-500 bg-blue-600 text-white hover:bg-blue-700'
+                                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200'
+                              }`}
+                            >
+                              <BarChart3 className="w-3.5 h-3.5" />
+                              <span>Dados</span>
+                            </button>
+                          )}
+
                           {isEditingThis ? (
                             <button
                               type="button"
@@ -3832,10 +3818,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           <button
                             type="button"
                             onClick={() => printSheet(printTarget)}
-                            className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                            title="Imprimir planilha"
+                            aria-label={`Imprimir planilha de ${isEditingThis ? historyEditDraft.dateLabel : item.dateLabel}`}
+                            className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition cursor-pointer"
                           >
                             <Printer className="w-3.5 h-3.5" />
-                            <span>Imprimir</span>
                           </button>
 
                           {!isEditingThis && (
@@ -3873,8 +3860,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             onClick={() => {
                               if (isExpanded) {
                                 if (isEditingThis) handleCancelEditHistory();
+                                if (historyStatsId === item.id) setHistoryStatsId(null);
                                 setExpandedHistoryId(null);
                               } else {
+                                setHistoryStatsId(null);
                                 setExpandedHistoryId(item.id);
                               }
                             }}
@@ -3892,6 +3881,163 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
                       {isExpanded && (
                         <div className="px-4 pb-4 pt-2 bg-slate-50/70 dark:bg-slate-950/40 space-y-2.5">
+                          {isShowingStats && itemStats && (
+                            <div className="p-3 sm:p-4 rounded-xl border border-blue-200/80 dark:border-blue-900/70 bg-white dark:bg-slate-900 space-y-4">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <BarChart3 className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                                    Dados da planilha · {item.dateLabel}
+                                  </h3>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setHistoryStatsId(null)}
+                                  className="h-7 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                                >
+                                  Ver lista
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+                                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3 space-y-0.5 min-w-0">
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block">
+                                    Total de pedidos
+                                  </span>
+                                  <div className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white font-['JetBrains_Mono',monospace] tabular-nums">
+                                    {itemStats.totalTracked}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                    {itemStats.priorityTotal > 0
+                                      ? `${itemStats.priorityTotal} com prioridade`
+                                      : `${draftFilledCount} linha(s) preenchida(s)`}
+                                  </div>
+                                </div>
+
+                                <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/70 bg-emerald-50/50 dark:bg-emerald-950/25 p-3 space-y-0.5 min-w-0">
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 block">
+                                    Separados
+                                  </span>
+                                  <div className="flex flex-wrap items-baseline gap-x-1.5">
+                                    <span className="text-xl sm:text-2xl font-extrabold text-emerald-700 dark:text-emerald-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                                      {itemStats.separatedPct}
+                                    </span>
+                                    <span className="text-xs font-bold text-emerald-600/80 dark:text-emerald-300/80 font-['JetBrains_Mono',monospace] tabular-nums">
+                                      ({itemStats.separatedCount})
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-emerald-700/80 dark:text-emerald-300/80">
+                                    com separador
+                                  </div>
+                                </div>
+
+                                <div className="rounded-xl border border-amber-200/80 dark:border-amber-900/70 bg-amber-50/50 dark:bg-amber-950/25 p-3 space-y-0.5 min-w-0">
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400 block">
+                                    Sem separador
+                                  </span>
+                                  <div className="flex flex-wrap items-baseline gap-x-1.5">
+                                    <span className="text-xl sm:text-2xl font-extrabold text-amber-700 dark:text-amber-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                                      {itemStats.withoutSepPct}
+                                    </span>
+                                    <span className="text-xs font-bold text-amber-600/80 dark:text-amber-300/80 font-['JetBrains_Mono',monospace] tabular-nums">
+                                      ({itemStats.withoutSepCount})
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-amber-700/80 dark:text-amber-300/80">
+                                    aguardando separador
+                                  </div>
+                                </div>
+
+                                <div className="rounded-xl border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/25 p-3 space-y-0.5 min-w-0">
+                                  <span className="text-[10px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400 block">
+                                    Separadores ativos
+                                  </span>
+                                  <div className="text-xl sm:text-2xl font-extrabold text-blue-700 dark:text-blue-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                                    {itemStats.bySeparator.length}
+                                  </div>
+                                  <div className="text-[10px] text-blue-700/80 dark:text-blue-300/80">
+                                    {itemStats.bySeparator.length === 1
+                                      ? 'separador com pedidos'
+                                      : 'separadores com pedidos'}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="space-y-2">
+                                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums">
+                                  <span className="font-sans font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                                    Distribuição
+                                  </span>
+                                  <span>
+                                    {itemStats.separatedCount} de {itemStats.totalTracked} pedido(s)
+                                  </span>
+                                </div>
+                                <div className="h-3 w-full rounded-full overflow-hidden bg-slate-200 dark:bg-slate-800 flex">
+                                  {itemStats.totalTracked > 0 && (
+                                    <>
+                                      <div
+                                        className="h-full bg-emerald-500 transition-all duration-300"
+                                        style={{ width: `${itemStats.separatedPctNum}%` }}
+                                      />
+                                      <div
+                                        className="h-full bg-amber-400 transition-all duration-300"
+                                        style={{ width: `${itemStats.withoutSepPctNum}%` }}
+                                      />
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              {itemStats.bySeparator.length === 0 ? (
+                                <p className="text-xs text-slate-500 dark:text-slate-400 text-center py-4 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+                                  Nenhum pedido separado nesta planilha ainda.
+                                </p>
+                              ) : (
+                                <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                                  {itemStats.bySeparator.map(sepItem => {
+                                    const sepColor = getSeparatorColor(sepItem.name);
+                                    return (
+                                      <div key={sepItem.name} className="px-3 py-2.5 bg-white dark:bg-slate-900 space-y-1.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="flex items-center gap-2 min-w-0">
+                                            <span
+                                              className={`w-2.5 h-2.5 rounded-full shrink-0 ${sepColor?.dot || 'bg-blue-600'}`}
+                                              aria-hidden="true"
+                                            />
+                                            <span
+                                              className={`text-xs font-bold uppercase truncate ${
+                                                sepColor?.text || 'text-slate-900 dark:text-slate-100'
+                                              }`}
+                                            >
+                                              {sepItem.name}
+                                            </span>
+                                            {sepItem.priorityCount > 0 && (
+                                              <span className="text-[10px] font-bold text-red-600 dark:text-red-400 tabular-nums shrink-0">
+                                                · {sepItem.priorityCount} prio.
+                                              </span>
+                                            )}
+                                          </div>
+                                          <span className="text-[11px] font-['JetBrains_Mono',monospace] tabular-nums text-slate-600 dark:text-slate-300">
+                                            <strong className="text-slate-900 dark:text-white">{sepItem.count}</strong>{' '}
+                                            {sepItem.count === 1 ? 'pedido' : 'pedidos'} (
+                                            {formatPct(sepItem.count, itemStats.separatedCount)} sep. ·{' '}
+                                            {formatPct(sepItem.count, itemStats.totalTracked)} total)
+                                          </span>
+                                        </div>
+                                        <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                                          <div
+                                            className={`h-full rounded-full ${sepColor?.dot || 'bg-blue-600'}`}
+                                            style={{ width: `${Math.max(sepItem.pctOfSeparated, 2)}%` }}
+                                          />
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
                           {itemPendingRequests.length > 0 && (
                             <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/35 space-y-2">
                               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -5128,6 +5274,54 @@ function splitClienteCodeAndName(raw: string): {
     separator: '',
     name: value,
     hasCode: false
+  };
+}
+
+function computeOrderRowsStats(rows: DailyOrderRow[]) {
+  const map = new Map<string, { count: number; priorityCount: number }>();
+  let separatedCount = 0;
+  let withoutSepCount = 0;
+  let priorityTotal = 0;
+
+  for (const row of rows) {
+    const hasCliente = row.cliente.trim() !== '';
+    const sepName = normalizeSeparatorName(row.separador);
+    const isPrio = Boolean(row.prioridade);
+
+    if (sepName) {
+      separatedCount += 1;
+      if (isPrio) priorityTotal += 1;
+      const curr = map.get(sepName) || { count: 0, priorityCount: 0 };
+      curr.count += 1;
+      if (isPrio) curr.priorityCount += 1;
+      map.set(sepName, curr);
+    } else if (hasCliente) {
+      withoutSepCount += 1;
+      if (isPrio) priorityTotal += 1;
+    }
+  }
+
+  const totalTracked = separatedCount + withoutSepCount;
+  const bySeparator = Array.from(map.entries())
+    .map(([name, info]) => ({
+      name,
+      count: info.count,
+      priorityCount: info.priorityCount,
+      pctOfSeparated: separatedCount > 0 ? (info.count / separatedCount) * 100 : 0,
+      pctOfTotal: totalTracked > 0 ? (info.count / totalTracked) * 100 : 0
+    }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'pt-BR'));
+
+  return {
+    separatedCount,
+    withoutSepCount,
+    totalTracked,
+    priorityTotal,
+    separatedPctNum: totalTracked > 0 ? (separatedCount / totalTracked) * 100 : 0,
+    withoutSepPctNum: totalTracked > 0 ? (withoutSepCount / totalTracked) * 100 : 0,
+    separatedPct: formatPct(separatedCount, totalTracked),
+    withoutSepPct: formatPct(withoutSepCount, totalTracked),
+    bySeparator
   };
 }
 
