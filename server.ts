@@ -1298,6 +1298,8 @@ interface ServerOrderRow {
   prioridade?: boolean;
 }
 
+type ServerOrderSheetStatus = 'aberto' | 'concluido';
+
 interface ServerOrderDay {
   dateKey: string;
   dateLabel: string;
@@ -1305,12 +1307,14 @@ interface ServerOrderDay {
   rows: ServerOrderRow[];
   updatedAt: string;
   updatedBy?: string;
+  status?: ServerOrderSheetStatus;
 }
 
 interface ServerOrderHistoryEntry extends ServerOrderDay {
   id: string;
   archivedAt: string;
   filledCount: number;
+  status?: ServerOrderSheetStatus;
 }
 
 type ServerOrderRequestStatus = 'pendente' | 'aceito' | 'recusado' | 'cancelado';
@@ -1318,6 +1322,7 @@ type ServerOrderRequestStatus = 'pendente' | 'aceito' | 'recusado' | 'cancelado'
 interface ServerOrderSeparatorRequest {
   id: string;
   dateKey: string;
+  historyId?: string;
   pedido: number;
   cliente: string;
   separador: string;
@@ -1333,6 +1338,7 @@ const ORDER_SHORTAGE_NOTE_MAX_LENGTH = 200;
 interface ServerOrderShortageNote {
   id: string;
   dateKey: string;
+  historyId?: string;
   pedido: number;
   cliente: string;
   note: string;
@@ -1427,9 +1433,46 @@ function makeOrderRequestId(dateKey: string, pedido: number): string {
   return `${dateKey}_${pedido}`;
 }
 
-function sanitizeOrderRequests(raw: unknown, currentDateKey: string): ServerOrderSeparatorRequest[] {
+function sanitizeSheetStatus(raw: unknown): ServerOrderSheetStatus | undefined {
+  if (raw === 'aberto' || raw === 'concluido') return raw;
+  return undefined;
+}
+
+function getSortedHistory(history: ServerOrderHistoryEntry[]): ServerOrderHistoryEntry[] {
+  return [...history].sort((a, b) =>
+    String(b.archivedAt || b.dateKey).localeCompare(String(a.archivedAt || a.dateKey))
+  );
+}
+
+function getExposedHistoryMeta(store: OrderControlStore): {
+  latestArchived: ServerOrderHistoryEntry | null;
+  activeOpenHistory: ServerOrderHistoryEntry | null;
+  exposedArchived: ServerOrderHistoryEntry | null;
+} {
+  const sorted = getSortedHistory(store.history || []);
+  const latestArchived = sorted.length > 0 ? sorted[0] : null;
+  const activeOpenHistory = sorted.find(h => h.status === 'aberto') || null;
+  const exposedArchived = activeOpenHistory || latestArchived;
+  return { latestArchived, activeOpenHistory, exposedArchived };
+}
+
+function getAllowedOrderDateKeys(store: OrderControlStore): Set<string> {
+  const keys = new Set<string>([store.current.dateKey]);
+  const { latestArchived, activeOpenHistory } = getExposedHistoryMeta(store);
+  if (latestArchived?.dateKey) keys.add(latestArchived.dateKey);
+  if (activeOpenHistory?.dateKey) keys.add(activeOpenHistory.dateKey);
+  return keys;
+}
+
+function sanitizeOrderRequests(
+  raw: unknown,
+  allowedDateKeys: string | Set<string>,
+  fallbackDateKey?: string
+): ServerOrderSeparatorRequest[] {
   if (!Array.isArray(raw)) return [];
-  const byId = new Map<string, ServerOrderSeparatorRequest>();
+  const allowedSet = typeof allowedDateKeys === 'string' ? new Set([allowedDateKeys]) : allowedDateKeys;
+  const defaultKey = fallbackDateKey || (typeof allowedDateKeys === 'string' ? allowedDateKeys : getSaoPauloDateKey());
+  const byKey = new Map<string, ServerOrderSeparatorRequest>();
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Partial<ServerOrderSeparatorRequest>;
@@ -1437,8 +1480,8 @@ function sanitizeOrderRequests(raw: unknown, currentDateKey: string): ServerOrde
     if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) continue;
     const dateKey = typeof obj.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.dateKey)
       ? obj.dateKey
-      : currentDateKey;
-    if (dateKey !== currentDateKey) continue;
+      : defaultKey;
+    if (!allowedSet.has(dateKey)) continue;
     const cliente = String(obj.cliente ?? '').slice(0, 140).toUpperCase().trim();
     const separador = normalizeSeparatorName(obj.separador);
     if (!cliente || !separador) continue;
@@ -1447,11 +1490,14 @@ function sanitizeOrderRequests(raw: unknown, currentDateKey: string): ServerOrde
       statusRaw === 'aceito' || statusRaw === 'recusado' || statusRaw === 'cancelado'
         ? statusRaw
         : 'pendente';
+    const historyId = typeof obj.historyId === 'string' && obj.historyId.trim() ? obj.historyId.trim() : undefined;
     const id = makeOrderRequestId(dateKey, pedido);
+    const dedupeKey = historyId ? `h:${historyId}:${pedido}` : id;
     const nowIso = new Date().toISOString();
-    byId.set(id, {
+    byKey.set(dedupeKey, {
       id,
       dateKey,
+      ...(historyId ? { historyId } : {}),
       pedido,
       cliente,
       separador,
@@ -1462,20 +1508,34 @@ function sanitizeOrderRequests(raw: unknown, currentDateKey: string): ServerOrde
       ...(obj.resolvedBy ? { resolvedBy: String(obj.resolvedBy).slice(0, 160) } : {})
     });
   }
-  return Array.from(byId.values()).sort((a, b) => a.pedido - b.pedido);
+  return Array.from(byKey.values()).sort((a, b) => a.pedido - b.pedido);
 }
 
-function removePendingRequestsForPedidos(store: OrderControlStore, pedidos: number[]): void {
+function removePendingRequestsForPedidos(
+  store: OrderControlStore,
+  pedidos: number[],
+  dateKey?: string,
+  historyId?: string
+): void {
   if (!Array.isArray(store.requests) || pedidos.length === 0) return;
   const set = new Set(pedidos);
-  store.requests = store.requests.filter(
-    r => !(r.status === 'pendente' && set.has(r.pedido))
-  );
+  store.requests = store.requests.filter(r => {
+    if (r.status !== 'pendente' || !set.has(r.pedido)) return true;
+    if (historyId) return r.historyId !== historyId;
+    if (dateKey) return Boolean(r.historyId) || r.dateKey !== dateKey;
+    return false;
+  });
 }
 
-function sanitizeOrderShortageNotes(raw: unknown, currentDateKey: string): ServerOrderShortageNote[] {
+function sanitizeOrderShortageNotes(
+  raw: unknown,
+  allowedDateKeys: string | Set<string>,
+  fallbackDateKey?: string
+): ServerOrderShortageNote[] {
   if (!Array.isArray(raw)) return [];
-  const byId = new Map<string, ServerOrderShortageNote>();
+  const allowedSet = typeof allowedDateKeys === 'string' ? new Set([allowedDateKeys]) : allowedDateKeys;
+  const defaultKey = fallbackDateKey || (typeof allowedDateKeys === 'string' ? allowedDateKeys : getSaoPauloDateKey());
+  const byKey = new Map<string, ServerOrderShortageNote>();
   for (const item of raw) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Partial<ServerOrderShortageNote>;
@@ -1483,16 +1543,19 @@ function sanitizeOrderShortageNotes(raw: unknown, currentDateKey: string): Serve
     if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) continue;
     const dateKey = typeof obj.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.dateKey)
       ? obj.dateKey
-      : currentDateKey;
-    if (dateKey !== currentDateKey) continue;
+      : defaultKey;
+    if (!allowedSet.has(dateKey)) continue;
     const cliente = String(obj.cliente ?? '').slice(0, 140).toUpperCase().trim();
     const note = String(obj.note ?? '').trim().slice(0, ORDER_SHORTAGE_NOTE_MAX_LENGTH);
     if (!cliente || !note) continue;
+    const historyId = typeof obj.historyId === 'string' && obj.historyId.trim() ? obj.historyId.trim() : undefined;
     const id = makeOrderRequestId(dateKey, pedido);
+    const dedupeKey = historyId ? `h:${historyId}:${pedido}` : id;
     const nowIso = new Date().toISOString();
-    byId.set(id, {
+    byKey.set(dedupeKey, {
       id,
       dateKey,
+      ...(historyId ? { historyId } : {}),
       pedido,
       cliente,
       note,
@@ -1500,13 +1563,56 @@ function sanitizeOrderShortageNotes(raw: unknown, currentDateKey: string): Serve
       updatedAt: String(obj.updatedAt || nowIso)
     });
   }
-  return Array.from(byId.values()).sort((a, b) => a.pedido - b.pedido);
+  return Array.from(byKey.values()).sort((a, b) => a.pedido - b.pedido);
 }
 
-function removeShortageNotesForPedidos(store: OrderControlStore, pedidos: number[]): void {
+function removeShortageNotesForPedidos(
+  store: OrderControlStore,
+  pedidos: number[],
+  dateKey?: string,
+  historyId?: string
+): void {
   if (!Array.isArray(store.shortageNotes) || pedidos.length === 0) return;
   const set = new Set(pedidos);
-  store.shortageNotes = store.shortageNotes.filter(n => !set.has(n.pedido));
+  store.shortageNotes = store.shortageNotes.filter(n => {
+    if (!set.has(n.pedido)) return true;
+    if (historyId) return n.historyId !== historyId;
+    if (dateKey) return Boolean(n.historyId) || n.dateKey !== dateKey;
+    return false;
+  });
+}
+
+function splitCurrentAndArchivedItems<T extends { dateKey: string; historyId?: string }>(
+  items: T[],
+  currentDateKey: string,
+  exposedArchived: ServerOrderHistoryEntry | null
+): { currentItems: T[]; archivedItems: T[] } {
+  const currentItems = items.filter(item => !item.historyId && item.dateKey === currentDateKey);
+  const archivedItems = exposedArchived
+    ? items.filter(
+        item =>
+          (item.historyId && item.historyId === exposedArchived.id) ||
+          (!item.historyId && item.dateKey === exposedArchived.dateKey && exposedArchived.dateKey !== currentDateKey)
+      )
+    : [];
+  return { currentItems, archivedItems };
+}
+
+function buildOrderControlPayload(store: OrderControlStore, rolledOverFrom: string | null = null) {
+  const { latestArchived, activeOpenHistory, exposedArchived } = getExposedHistoryMeta(store);
+  const reqSplit = splitCurrentAndArchivedItems(store.requests, store.current.dateKey, exposedArchived);
+  const noteSplit = splitCurrentAndArchivedItems(store.shortageNotes, store.current.dateKey, exposedArchived);
+  return {
+    data: store.current,
+    separators: store.separators,
+    requests: reqSplit.currentItems,
+    shortageNotes: noteSplit.currentItems,
+    latestArchived,
+    activeOpenHistory,
+    archivedRequests: reqSplit.archivedItems,
+    archivedShortageNotes: noteSplit.archivedItems,
+    rolledOverFrom
+  };
 }
 
 function hasOrderDayContent(day: ServerOrderDay): boolean {
@@ -1553,18 +1659,21 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
     const currentDateKey = typeof parsed?.current?.dateKey === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.current.dateKey)
       ? parsed.current.dateKey
       : todayKey;
+    const currentStatus = sanitizeSheetStatus(parsed?.current?.status);
     const current: ServerOrderDay = {
       dateKey: currentDateKey,
       dateLabel: formatPtBrDateFromKey(currentDateKey),
       notaAnterior: String(parsed?.current?.notaAnterior ?? '').slice(0, 120),
       rows: sanitizeOrderRows(parsed?.current?.rows),
       updatedAt: String(parsed?.current?.updatedAt || new Date().toISOString()),
-      updatedBy: parsed?.current?.updatedBy ? String(parsed.current.updatedBy) : undefined
+      updatedBy: parsed?.current?.updatedBy ? String(parsed.current.updatedBy) : undefined,
+      ...(currentStatus ? { status: currentStatus } : {})
     };
     const history: ServerOrderHistoryEntry[] = Array.isArray(parsed?.history)
       ? parsed.history.map((h: any) => {
           const dk = typeof h?.dateKey === 'string' ? h.dateKey : todayKey;
           const rows = sanitizeOrderRows(h?.rows);
+          const status: ServerOrderSheetStatus = h?.status === 'aberto' ? 'aberto' : 'concluido';
           return {
             id: String(h?.id || dk),
             dateKey: dk,
@@ -1574,13 +1683,16 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
             updatedAt: String(h?.updatedAt || h?.archivedAt || new Date().toISOString()),
             updatedBy: h?.updatedBy ? String(h.updatedBy) : undefined,
             archivedAt: String(h?.archivedAt || new Date().toISOString()),
-            filledCount: typeof h?.filledCount === 'number' ? h.filledCount : countFilledOrderRows(rows)
+            filledCount: typeof h?.filledCount === 'number' ? h.filledCount : countFilledOrderRows(rows),
+            status
           };
         })
       : [];
     const separators = sanitizeSeparatorsList(parsed?.separators);
-    const requests = sanitizeOrderRequests(parsed?.requests, currentDateKey);
-    const shortageNotes = sanitizeOrderShortageNotes(parsed?.shortageNotes, currentDateKey);
+    const tempStore: OrderControlStore = { current, history, separators, requests: [], shortageNotes: [] };
+    const allowedKeys = getAllowedOrderDateKeys(tempStore);
+    const requests = sanitizeOrderRequests(parsed?.requests, allowedKeys, currentDateKey);
+    const shortageNotes = sanitizeOrderShortageNotes(parsed?.shortageNotes, allowedKeys, currentDateKey);
     const store: OrderControlStore = { current, history, separators, requests, shortageNotes };
     orderStoreMemCache = { store, loadedAt: Date.now() };
     return store;
@@ -1609,13 +1721,7 @@ const orderControlSseClients = new Set<OrderControlSseClient>();
 
 function broadcastOrderControlUpdate(store: OrderControlStore, rolledOverFrom: string | null = null): void {
   if (orderControlSseClients.size === 0) return;
-  const payload = JSON.stringify({
-    data: store.current,
-    separators: store.separators,
-    requests: store.requests,
-    shortageNotes: store.shortageNotes,
-    rolledOverFrom
-  });
+  const payload = JSON.stringify(buildOrderControlPayload(store, rolledOverFrom));
   const chunk = `event: update\ndata: ${payload}\n\n`;
   for (const client of orderControlSseClients) {
     try {
@@ -1642,19 +1748,29 @@ async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolled
 
   if (store.current.dateKey !== todayKey) {
     rolledOverFrom = store.current.dateKey;
+    const oldDateKey = store.current.dateKey;
+    let archivedEntryId: string | null = null;
     if (hasOrderDayContent(store.current)) {
       const filledCount = countFilledOrderRows(store.current.rows);
+      const keepOpen = store.current.status === 'aberto';
+      if (keepOpen) {
+        store.history = store.history.map(h =>
+          h.status === 'aberto' ? { ...h, status: 'concluido' as const } : h
+        );
+      }
       const archiveEntry: ServerOrderHistoryEntry = {
-        id: store.current.dateKey,
-        dateKey: store.current.dateKey,
-        dateLabel: store.current.dateLabel || formatPtBrDateFromKey(store.current.dateKey),
+        id: oldDateKey,
+        dateKey: oldDateKey,
+        dateLabel: store.current.dateLabel || formatPtBrDateFromKey(oldDateKey),
         notaAnterior: store.current.notaAnterior,
         rows: store.current.rows,
         updatedAt: store.current.updatedAt,
         updatedBy: store.current.updatedBy,
         archivedAt: new Date().toISOString(),
-        filledCount
+        filledCount,
+        status: keepOpen ? 'aberto' : 'concluido'
       };
+      archivedEntryId = archiveEntry.id;
       const existingIdx = store.history.findIndex(h => h.id === archiveEntry.id);
       if (existingIdx >= 0) {
         store.history[existingIdx] = archiveEntry;
@@ -1665,6 +1781,16 @@ async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolled
       store.history = store.history.slice(0, 180);
     }
 
+    // Tag requests and shortage notes from the rolled-over day with its historyId so separators can continue seamlessly
+    if (archivedEntryId) {
+      store.requests = store.requests.map(r =>
+        !r.historyId && r.dateKey === oldDateKey ? { ...r, historyId: archivedEntryId! } : r
+      );
+      store.shortageNotes = store.shortageNotes.map(n =>
+        !n.historyId && n.dateKey === oldDateKey ? { ...n, historyId: archivedEntryId! } : n
+      );
+    }
+
     store.current = {
       dateKey: todayKey,
       dateLabel: formatPtBrDateFromKey(todayKey),
@@ -1673,8 +1799,9 @@ async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolled
       updatedAt: new Date().toISOString(),
       updatedBy: 'auto-rollover-00h'
     };
-    store.requests = [];
-    store.shortageNotes = [];
+    const allowedKeys = getAllowedOrderDateKeys(store);
+    store.requests = store.requests.filter(r => allowedKeys.has(r.dateKey));
+    store.shortageNotes = store.shortageNotes.filter(n => allowedKeys.has(n.dateKey));
     await writeOrderStore(store, rolledOverFrom);
   }
 
@@ -1866,11 +1993,7 @@ app.get('/api/order-control', async (_req: Request, res: Response) => {
     const result = await runWithOrderControlLock(() => ensureOrderRollover());
     return res.json({
       success: true,
-      data: result.store.current,
-      separators: result.store.separators,
-      requests: result.store.requests,
-      shortageNotes: result.store.shortageNotes,
-      rolledOverFrom: result.rolledOverFrom
+      ...buildOrderControlPayload(result.store, result.rolledOverFrom)
     });
   } catch (err: any) {
     return res.status(500).json({ error: 'Falha ao carregar Controle de Pedidos.' });
@@ -1890,13 +2013,7 @@ app.get('/api/order-control/stream', async (req: Request, res: Response) => {
 
   try {
     const result = await runWithOrderControlLock(() => ensureOrderRollover());
-    const payload = JSON.stringify({
-      data: result.store.current,
-      separators: result.store.separators,
-      requests: result.store.requests,
-      shortageNotes: result.store.shortageNotes,
-      rolledOverFrom: result.rolledOverFrom
-    });
+    const payload = JSON.stringify(buildOrderControlPayload(result.store, result.rolledOverFrom));
     res.write(`event: update\ndata: ${payload}\n\n`);
   } catch {
     // Keep stream open if snapshot read transiently fails
@@ -2014,11 +2131,12 @@ app.get('/api/order-control/separator-requests', async (_req: Request, res: Resp
   }
 });
 
-// Public endpoint: non-admin separator requests to mark an order with an existing ADM-created separator name
+// Public endpoint: non-admin separator requests to mark an order (today or exposed archived sheet)
 app.post('/api/order-control/separator-request', async (req: Request, res: Response) => {
   const pedido = Number(req.body?.pedido);
   const rawSep = normalizeSeparatorName(req.body?.separador);
   const clientDateKey = typeof req.body?.dateKey === 'string' ? req.body.dateKey.trim() : '';
+  const targetHistoryId = typeof req.body?.historyId === 'string' ? req.body.historyId.trim() : '';
 
   if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
     return res.status(400).json({ error: 'Número do pedido inválido (deve ser entre 1 e 60).' });
@@ -2030,11 +2148,6 @@ app.post('/api/order-control/separator-request', async (req: Request, res: Respo
   try {
     const outcome = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
-      const todayKey = store.current.dateKey;
-
-      if (clientDateKey && clientDateKey !== todayKey) {
-        return { errorStatus: 409 as const, error: 'O dia virou após 00h. Atualize a página antes de solicitar.' };
-      }
 
       if (!store.separators.includes(rawSep)) {
         return {
@@ -2043,7 +2156,28 @@ app.post('/api/order-control/separator-request', async (req: Request, res: Respo
         };
       }
 
-      const row = store.current.rows[pedido - 1];
+      let targetRows = store.current.rows;
+      let targetDateKey = store.current.dateKey;
+      let resolvedHistoryId: string | undefined;
+
+      if (targetHistoryId) {
+        const { latestArchived, activeOpenHistory } = getExposedHistoryMeta(store);
+        const targetHist = store.history.find(
+          h =>
+            h.id === targetHistoryId &&
+            (h.id === activeOpenHistory?.id || h.id === latestArchived?.id)
+        );
+        if (!targetHist) {
+          return { errorStatus: 404 as const, error: 'Planilha arquivada não disponível para marcação.' };
+        }
+        targetRows = targetHist.rows;
+        targetDateKey = targetHist.dateKey;
+        resolvedHistoryId = targetHist.id;
+      } else if (clientDateKey && clientDateKey !== store.current.dateKey) {
+        return { errorStatus: 409 as const, error: 'O dia virou após 00h. Atualize a página antes de solicitar.' };
+      }
+
+      const row = targetRows[pedido - 1];
       if (!row || !row.cliente.trim()) {
         return { errorStatus: 400 as const, error: 'Este pedido não possui cliente preenchido.' };
       }
@@ -2051,12 +2185,18 @@ app.post('/api/order-control/separator-request', async (req: Request, res: Respo
         return { errorStatus: 409 as const, error: `Este pedido já foi separado por ${row.separador}.` };
       }
 
-      const id = makeOrderRequestId(todayKey, pedido);
+      const id = makeOrderRequestId(targetDateKey, pedido);
       const nowIso = new Date().toISOString();
-      const existing = store.requests.find(r => r.id === id);
+      const matchesExisting = (r: ServerOrderSeparatorRequest) =>
+        resolvedHistoryId
+          ? r.historyId === resolvedHistoryId && r.pedido === pedido
+          : !r.historyId && r.id === id;
+
+      const existing = store.requests.find(matchesExisting);
       const nextReq: ServerOrderSeparatorRequest = {
         id,
-        dateKey: todayKey,
+        dateKey: targetDateKey,
+        ...(resolvedHistoryId ? { historyId: resolvedHistoryId } : {}),
         pedido,
         cliente: row.cliente.trim().slice(0, 140).toUpperCase(),
         separador: rawSep,
@@ -2066,12 +2206,17 @@ app.post('/api/order-control/separator-request', async (req: Request, res: Respo
       };
 
       store.requests = [
-        ...store.requests.filter(r => r.id !== id),
+        ...store.requests.filter(r => !matchesExisting(r)),
         nextReq
       ].sort((a, b) => a.pedido - b.pedido);
 
       await writeOrderStore(store);
-      return { ok: true as const, request: nextReq, requests: store.requests };
+      const payload = buildOrderControlPayload(store);
+      return {
+        ok: true as const,
+        request: nextReq,
+        requests: resolvedHistoryId ? payload.archivedRequests : payload.requests
+      };
     });
 
     if ('errorStatus' in outcome && typeof outcome.errorStatus === 'number') {
@@ -2088,9 +2233,10 @@ app.post('/api/order-control/separator-request', async (req: Request, res: Respo
   }
 });
 
-// Public endpoint: cancel a pending separation request for a row
+// Public endpoint: cancel a pending separation request for a row (today or archived sheet)
 app.post('/api/order-control/separator-request/cancel', async (req: Request, res: Response) => {
   const pedido = Number(req.body?.pedido);
+  const targetHistoryId = typeof req.body?.historyId === 'string' ? req.body.historyId.trim() : '';
   if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
     return res.status(400).json({ error: 'Número do pedido inválido.' });
   }
@@ -2099,9 +2245,15 @@ app.post('/api/order-control/separator-request/cancel', async (req: Request, res
     const outcome = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
       const id = makeOrderRequestId(store.current.dateKey, pedido);
-      const existing = store.requests.find(r => r.id === id);
+      const matchesTarget = (r: ServerOrderSeparatorRequest) =>
+        targetHistoryId
+          ? r.historyId === targetHistoryId && r.pedido === pedido
+          : !r.historyId && r.id === id;
+
+      const existing = store.requests.find(matchesTarget);
       if (!existing || existing.status !== 'pendente') {
-        return { requests: store.requests };
+        const payload = buildOrderControlPayload(store);
+        return { requests: targetHistoryId ? payload.archivedRequests : payload.requests };
       }
       const nowIso = new Date().toISOString();
       const updated: ServerOrderSeparatorRequest = {
@@ -2110,11 +2262,15 @@ app.post('/api/order-control/separator-request/cancel', async (req: Request, res
         updatedAt: nowIso
       };
       store.requests = [
-        ...store.requests.filter(r => r.id !== id),
+        ...store.requests.filter(r => !matchesTarget(r)),
         updated
       ].sort((a, b) => a.pedido - b.pedido);
       await writeOrderStore(store);
-      return { request: updated, requests: store.requests };
+      const payload = buildOrderControlPayload(store);
+      return {
+        request: updated,
+        requests: targetHistoryId ? payload.archivedRequests : payload.requests
+      };
     });
 
     return res.json({
@@ -2127,7 +2283,7 @@ app.post('/api/order-control/separator-request/cancel', async (req: Request, res
   }
 });
 
-// ADM-only endpoint: accept or reject a pending separation request (or accept all pending)
+// ADM-only endpoint: accept or reject a pending separation request (today or archived sheet)
 app.post('/api/order-control/separator-request/resolve', async (req: Request, res: Response) => {
   const authCheck = await verifyAdminRequest(req);
   if (!authCheck.ok) {
@@ -2137,6 +2293,7 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
   const action = String(req.body?.action ?? '').trim().toLowerCase();
   const acceptAll = Boolean(req.body?.acceptAll);
   const pedido = Number(req.body?.pedido);
+  const targetHistoryId = typeof req.body?.historyId === 'string' ? req.body.historyId.trim() : '';
 
   if (action !== 'accept' && action !== 'reject') {
     return res.status(400).json({ error: 'Ação inválida. Use "accept" ou "reject".' });
@@ -2149,13 +2306,99 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
     const outcome = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
       const nowIso = new Date().toISOString();
+
+      if (targetHistoryId) {
+        const histIdx = store.history.findIndex(h => h.id === targetHistoryId);
+        if (histIdx === -1) {
+          return {
+            errorStatus: 404 as const,
+            error: 'Planilha arquivada não encontrada.'
+          };
+        }
+        const histEntry = store.history[histIdx];
+        const nextRows = histEntry.rows.map(r => ({ ...r }));
+        const targets = acceptAll
+          ? store.requests.filter(r => r.status === 'pendente' && r.historyId === targetHistoryId)
+          : store.requests.filter(
+              r => r.status === 'pendente' && r.historyId === targetHistoryId && r.pedido === pedido
+            );
+
+        if (targets.length === 0) {
+          return {
+            errorStatus: 404 as const,
+            error: 'Nenhuma solicitação pendente encontrada para esta planilha.'
+          };
+        }
+
+        let changedData = false;
+        let resolvedCount = 0;
+        const targetKeySet = new Set(targets.map(t => `${t.historyId || ''}:${t.pedido}`));
+        const updatedMap = new Map<string, ServerOrderSeparatorRequest>();
+
+        for (const reqItem of targets) {
+          const rowIdx = reqItem.pedido - 1;
+          const row = nextRows[rowIdx];
+          const k = `${reqItem.historyId || ''}:${reqItem.pedido}`;
+          if (action === 'accept' && row && row.cliente.trim()) {
+            nextRows[rowIdx] = {
+              ...row,
+              separador: normalizeSeparatorName(reqItem.separador)
+            };
+            changedData = true;
+            updatedMap.set(k, {
+              ...reqItem,
+              status: 'aceito',
+              updatedAt: nowIso,
+              resolvedAt: nowIso,
+              resolvedBy: authCheck.email
+            });
+          } else {
+            updatedMap.set(k, {
+              ...reqItem,
+              status: 'recusado',
+              updatedAt: nowIso,
+              resolvedAt: nowIso,
+              resolvedBy: authCheck.email
+            });
+          }
+          resolvedCount += 1;
+        }
+
+        store.requests = store.requests.map(r => {
+          const k = `${r.historyId || ''}:${r.pedido}`;
+          return targetKeySet.has(k) ? updatedMap.get(k)! : r;
+        });
+
+        if (changedData) {
+          store.history[histIdx] = {
+            ...histEntry,
+            rows: nextRows,
+            filledCount: countFilledOrderRows(nextRows),
+            updatedAt: nowIso,
+            updatedBy: authCheck.email
+          };
+        }
+
+        await writeOrderStore(store);
+        const payload = buildOrderControlPayload(store);
+        return {
+          ok: true as const,
+          resolvedCount,
+          data: store.current,
+          historyItem: store.history[histIdx],
+          requests: payload.archivedRequests
+        };
+      }
+
       const nextRows = store.current.rows.map(r => ({ ...r }));
       let changedData = false;
       let resolvedCount = 0;
 
       const targets = acceptAll
-        ? store.requests.filter(r => r.status === 'pendente')
-        : store.requests.filter(r => r.status === 'pendente' && r.pedido === pedido);
+        ? store.requests.filter(r => r.status === 'pendente' && !r.historyId && r.dateKey === store.current.dateKey)
+        : store.requests.filter(
+            r => r.status === 'pendente' && !r.historyId && r.dateKey === store.current.dateKey && r.pedido === pedido
+          );
 
       if (targets.length === 0) {
         return {
@@ -2197,7 +2440,7 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
       }
 
       store.requests = store.requests.map(r =>
-        targetIds.has(r.id) ? updatedMap.get(r.id)! : r
+        !r.historyId && targetIds.has(r.id) ? updatedMap.get(r.id)! : r
       );
 
       if (changedData) {
@@ -2210,11 +2453,12 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
       }
 
       await writeOrderStore(store);
+      const payload = buildOrderControlPayload(store);
       return {
         ok: true as const,
         resolvedCount,
         data: store.current,
-        requests: store.requests
+        requests: payload.requests
       };
     });
 
@@ -2226,6 +2470,7 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
       success: true,
       resolvedCount: outcome.resolvedCount,
       data: outcome.data,
+      ...(outcome.historyItem ? { historyItem: outcome.historyItem } : {}),
       requests: outcome.requests
     });
   } catch {
@@ -2233,10 +2478,11 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
   }
 });
 
-// Public endpoint: save/update item shortage observation for a filled order (max 200 chars)
+// Public endpoint: save/update item shortage observation for a filled order (today or archived sheet, max 200 chars)
 app.post('/api/order-control/shortage-note', async (req: Request, res: Response) => {
   const pedido = Number(req.body?.pedido);
   const clientDateKey = typeof req.body?.dateKey === 'string' ? req.body.dateKey.trim() : '';
+  const targetHistoryId = typeof req.body?.historyId === 'string' ? req.body.historyId.trim() : '';
   const rawNote = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
 
   if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
@@ -2254,23 +2500,45 @@ app.post('/api/order-control/shortage-note', async (req: Request, res: Response)
   try {
     const outcome = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
-      const todayKey = store.current.dateKey;
 
-      if (clientDateKey && clientDateKey !== todayKey) {
+      let targetRows = store.current.rows;
+      let targetDateKey = store.current.dateKey;
+      let resolvedHistoryId: string | undefined;
+
+      if (targetHistoryId) {
+        const { latestArchived, activeOpenHistory } = getExposedHistoryMeta(store);
+        const targetHist = store.history.find(
+          h =>
+            h.id === targetHistoryId &&
+            (h.id === activeOpenHistory?.id || h.id === latestArchived?.id)
+        );
+        if (!targetHist) {
+          return { errorStatus: 404 as const, error: 'Planilha arquivada não disponível para observações.' };
+        }
+        targetRows = targetHist.rows;
+        targetDateKey = targetHist.dateKey;
+        resolvedHistoryId = targetHist.id;
+      } else if (clientDateKey && clientDateKey !== store.current.dateKey) {
         return { errorStatus: 409 as const, error: 'O dia virou após 00h. Atualize a página antes de enviar.' };
       }
 
-      const row = store.current.rows[pedido - 1];
+      const row = targetRows[pedido - 1];
       if (!row || !row.cliente.trim()) {
         return { errorStatus: 400 as const, error: 'Este pedido não possui cliente preenchido.' };
       }
 
-      const id = makeOrderRequestId(todayKey, pedido);
+      const id = makeOrderRequestId(targetDateKey, pedido);
+      const matchesExisting = (n: ServerOrderShortageNote) =>
+        resolvedHistoryId
+          ? n.historyId === resolvedHistoryId && n.pedido === pedido
+          : !n.historyId && n.id === id;
+
       const nowIso = new Date().toISOString();
-      const existing = store.shortageNotes.find(n => n.id === id);
+      const existing = store.shortageNotes.find(matchesExisting);
       const nextNote: ServerOrderShortageNote = {
         id,
-        dateKey: todayKey,
+        dateKey: targetDateKey,
+        ...(resolvedHistoryId ? { historyId: resolvedHistoryId } : {}),
         pedido,
         cliente: row.cliente.trim().slice(0, 140).toUpperCase(),
         note: rawNote.slice(0, ORDER_SHORTAGE_NOTE_MAX_LENGTH),
@@ -2279,12 +2547,17 @@ app.post('/api/order-control/shortage-note', async (req: Request, res: Response)
       };
 
       store.shortageNotes = [
-        ...store.shortageNotes.filter(n => n.id !== id),
+        ...store.shortageNotes.filter(n => !matchesExisting(n)),
         nextNote
       ].sort((a, b) => a.pedido - b.pedido);
 
       await writeOrderStore(store);
-      return { ok: true as const, shortageNote: nextNote, shortageNotes: store.shortageNotes };
+      const payload = buildOrderControlPayload(store);
+      return {
+        ok: true as const,
+        shortageNote: nextNote,
+        shortageNotes: resolvedHistoryId ? payload.archivedShortageNotes : payload.shortageNotes
+      };
     });
 
     if ('errorStatus' in outcome && typeof outcome.errorStatus === 'number') {
@@ -2309,6 +2582,11 @@ app.delete('/api/order-control/shortage-note/:pedido', async (req: Request, res:
   }
 
   const pedido = Number(req.params.pedido);
+  const targetHistoryId = typeof req.query?.historyId === 'string'
+    ? req.query.historyId.trim()
+    : typeof req.body?.historyId === 'string'
+    ? req.body.historyId.trim()
+    : '';
   if (!Number.isInteger(pedido) || pedido < 1 || pedido > 60) {
     return res.status(400).json({ error: 'Número do pedido inválido.' });
   }
@@ -2316,9 +2594,14 @@ app.delete('/api/order-control/shortage-note/:pedido', async (req: Request, res:
   try {
     const shortageNotes = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
-      removeShortageNotesForPedidos(store, [pedido]);
+      if (targetHistoryId) {
+        removeShortageNotesForPedidos(store, [pedido], undefined, targetHistoryId);
+      } else {
+        removeShortageNotesForPedidos(store, [pedido], store.current.dateKey);
+      }
       await writeOrderStore(store);
-      return store.shortageNotes;
+      const payload = buildOrderControlPayload(store);
+      return targetHistoryId ? payload.archivedShortageNotes : payload.shortageNotes;
     });
     return res.json({ success: true, shortageNotes });
   } catch {
@@ -2341,7 +2624,7 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
 
       if (clientDateKey && typeof clientDateKey === 'string' && clientDateKey !== todayKey) {
         return {
-          conflictRollover: true,
+          conflictRollover: true as const,
           data: store.current,
           rolledOverFrom: clientDateKey
         };
@@ -2350,6 +2633,7 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
       if (patch && typeof patch === 'object' && typeof patch.type === 'string') {
         const nextRows = store.current.rows.map(r => ({ ...r }));
         let nextNota = store.current.notaAnterior;
+        let nextStatus = store.current.status;
 
         if (patch.type === 'row' && Number.isInteger(patch.index) && patch.index >= 0 && patch.index < nextRows.length && patch.fields && typeof patch.fields === 'object') {
           const target = { ...nextRows[patch.index] };
@@ -2376,6 +2660,8 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
           };
         } else if (patch.type === 'nota') {
           nextNota = String(patch.notaAnterior ?? '').slice(0, 120).toUpperCase();
+        } else if (patch.type === 'status') {
+          nextStatus = sanitizeSheetStatus(patch.status);
         } else if (patch.type === 'batch' && Array.isArray(patch.ops)) {
           for (const op of patch.ops) {
             if (!op || typeof op !== 'object') continue;
@@ -2404,6 +2690,8 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
               };
             } else if (op.type === 'nota') {
               nextNota = String(op.notaAnterior ?? '').slice(0, 120).toUpperCase();
+            } else if (op.type === 'status') {
+              nextStatus = sanitizeSheetStatus(op.status);
             }
           }
         }
@@ -2414,20 +2702,23 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
           notaAnterior: nextNota,
           rows: nextRows,
           updatedAt: new Date().toISOString(),
-          updatedBy: authCheck.email
+          updatedBy: authCheck.email,
+          ...(nextStatus ? { status: nextStatus } : {})
         };
       } else {
+        const nextStatus = sanitizeSheetStatus(req.body?.status) ?? store.current.status;
         store.current = {
           dateKey: todayKey,
           dateLabel: formatPtBrDateFromKey(todayKey),
           notaAnterior: String(notaAnterior ?? '').slice(0, 120).toUpperCase(),
           rows: sanitizeOrderRows(rows),
           updatedAt: new Date().toISOString(),
-          updatedBy: authCheck.email
+          updatedBy: authCheck.email,
+          ...(nextStatus ? { status: nextStatus } : {})
         };
       }
 
-      // Clear stale pending requests and shortage notes for cleared rows
+      // Clear stale pending requests and shortage notes for cleared rows (current day only)
       const pedidosToClearReq: number[] = [];
       const pedidosToClearNote: number[] = [];
       for (let i = 0; i < store.current.rows.length; i++) {
@@ -2440,19 +2731,17 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
         }
       }
       if (pedidosToClearReq.length > 0) {
-        removePendingRequestsForPedidos(store, pedidosToClearReq);
+        removePendingRequestsForPedidos(store, pedidosToClearReq, todayKey);
       }
       if (pedidosToClearNote.length > 0) {
-        removeShortageNotesForPedidos(store, pedidosToClearNote);
+        removeShortageNotesForPedidos(store, pedidosToClearNote, todayKey);
       }
 
       await writeOrderStore(store);
+      const payload = buildOrderControlPayload(store, rolledOverFrom);
       return {
-        conflictRollover: false,
-        data: store.current,
-        requests: store.requests,
-        shortageNotes: store.shortageNotes,
-        rolledOverFrom
+        conflictRollover: false as const,
+        ...payload
       };
     });
 
@@ -2470,6 +2759,10 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
       data: result.data,
       requests: result.requests,
       shortageNotes: result.shortageNotes,
+      latestArchived: result.latestArchived,
+      activeOpenHistory: result.activeOpenHistory,
+      archivedRequests: result.archivedRequests,
+      archivedShortageNotes: result.archivedShortageNotes,
       rolledOverFrom: result.rolledOverFrom
     });
   } catch (err: any) {
@@ -2485,6 +2778,7 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
   }
 
   try {
+    const requestedStatus = sanitizeSheetStatus(req.body?.status);
     const result = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
       const todayKey = getSaoPauloDateKey();
@@ -2500,6 +2794,13 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
         const entryId = store.history.some(h => h.id === store.current.dateKey)
           ? `${store.current.dateKey}_${Date.now()}`
           : store.current.dateKey;
+        const entryStatus: ServerOrderSheetStatus =
+          requestedStatus ?? (store.current.status === 'aberto' ? 'aberto' : 'concluido');
+        if (entryStatus === 'aberto') {
+          store.history = store.history.map(h =>
+            h.status === 'aberto' ? { ...h, status: 'concluido' as const } : h
+          );
+        }
         const archiveEntry: ServerOrderHistoryEntry = {
           id: entryId,
           dateKey: store.current.dateKey,
@@ -2509,10 +2810,18 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
           updatedAt: store.current.updatedAt,
           updatedBy: store.current.updatedBy || authCheck.email,
           archivedAt: new Date().toISOString(),
-          filledCount
+          filledCount,
+          status: entryStatus
         };
         store.history.unshift(archiveEntry);
         store.history = store.history.slice(0, 180);
+
+        store.requests = store.requests.map(r =>
+          !r.historyId && r.dateKey === store.current.dateKey ? { ...r, historyId: entryId } : r
+        );
+        store.shortageNotes = store.shortageNotes.map(n =>
+          !n.historyId && n.dateKey === store.current.dateKey ? { ...n, historyId: entryId } : n
+        );
       }
 
       store.current = {
@@ -2523,19 +2832,25 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
         updatedAt: new Date().toISOString(),
         updatedBy: authCheck.email
       };
-      store.requests = [];
-      store.shortageNotes = [];
+
+      const allowedKeys = getAllowedOrderDateKeys(store);
+      store.requests = store.requests.filter(r => allowedKeys.has(r.dateKey));
+      store.shortageNotes = store.shortageNotes.filter(n => allowedKeys.has(n.dateKey));
 
       await writeOrderStore(store);
-      return store;
+      return { store, payload: buildOrderControlPayload(store) };
     });
 
     return res.json({
       success: true,
-      data: result.current,
-      history: result.history,
-      requests: result.requests,
-      shortageNotes: result.shortageNotes
+      data: result.store.current,
+      history: result.store.history,
+      requests: result.payload.requests,
+      shortageNotes: result.payload.shortageNotes,
+      latestArchived: result.payload.latestArchived,
+      activeOpenHistory: result.payload.activeOpenHistory,
+      archivedRequests: result.payload.archivedRequests,
+      archivedShortageNotes: result.payload.archivedShortageNotes
     });
   } catch (err: any) {
     return res.status(500).json({ error: 'Falha ao arquivar lista atual.' });
@@ -2637,7 +2952,7 @@ app.get('/api/order-control/history', async (req: Request, res: Response) => {
   }
 });
 
-// ADM-only update history item
+// ADM-only update history item (rows, notaAnterior, dateKey/dateLabel, status)
 app.put('/api/order-control/history/:id', async (req: Request, res: Response) => {
   const authCheck = await verifyAdminRequest(req);
   if (!authCheck.ok) {
@@ -2662,27 +2977,156 @@ app.put('/api/order-control/history/:id', async (req: Request, res: Response) =>
       const nextNota = String(req.body?.notaAnterior ?? existing.notaAnterior ?? '')
         .slice(0, 120)
         .toUpperCase();
-      const updatedItem = {
+      const rawDateKey = typeof req.body?.dateKey === 'string' ? req.body.dateKey.trim() : '';
+      const nextDateKey = /^\d{4}-\d{2}-\d{2}$/.test(rawDateKey) ? rawDateKey : existing.dateKey;
+      const rawDateLabel = typeof req.body?.dateLabel === 'string' ? req.body.dateLabel.trim().slice(0, 40) : '';
+      const nextDateLabel = rawDateLabel
+        ? rawDateLabel
+        : nextDateKey !== existing.dateKey
+        ? formatPtBrDateFromKey(nextDateKey)
+        : existing.dateLabel;
+      const nextStatus: ServerOrderSheetStatus =
+        sanitizeSheetStatus(req.body?.status) ?? (existing.status === 'aberto' ? 'aberto' : 'concluido');
+
+      if (nextStatus === 'aberto') {
+        store.history = store.history.map((h, i) =>
+          i !== idx && h.status === 'aberto' ? { ...h, status: 'concluido' as const } : h
+        );
+      }
+
+      const updatedItem: ServerOrderHistoryEntry = {
         ...existing,
+        dateKey: nextDateKey,
+        dateLabel: nextDateLabel,
         notaAnterior: nextNota,
         rows: nextRows,
+        status: nextStatus,
         filledCount: countFilledOrderRows(nextRows),
         updatedAt: new Date().toISOString(),
         updatedBy: authCheck.email
       };
 
       store.history[idx] = updatedItem;
+      if (nextDateKey !== existing.dateKey) {
+        store.requests = store.requests.map(r =>
+          r.historyId === targetId
+            ? { ...r, dateKey: nextDateKey, id: makeOrderRequestId(nextDateKey, r.pedido) }
+            : r
+        );
+        store.shortageNotes = store.shortageNotes.map(n =>
+          n.historyId === targetId
+            ? { ...n, dateKey: nextDateKey, id: makeOrderRequestId(nextDateKey, n.pedido) }
+            : n
+        );
+      }
+
+      // Clear stale pending requests and shortage notes for cleared rows of this archived sheet
+      const pedidosToClearReq: number[] = [];
+      const pedidosToClearNote: number[] = [];
+      for (let i = 0; i < nextRows.length; i++) {
+        const r = nextRows[i];
+        if (!r.cliente.trim()) pedidosToClearNote.push(r.pedido);
+        if (!r.cliente.trim() || r.separador.trim()) pedidosToClearReq.push(r.pedido);
+      }
+      if (pedidosToClearReq.length > 0) {
+        removePendingRequestsForPedidos(store, pedidosToClearReq, undefined, targetId);
+      }
+      if (pedidosToClearNote.length > 0) {
+        removeShortageNotesForPedidos(store, pedidosToClearNote, undefined, targetId);
+      }
+
       await writeOrderStore(store);
-      return { item: updatedItem, history: store.history };
+      const payload = buildOrderControlPayload(store);
+      return {
+        item: updatedItem,
+        history: store.history,
+        latestArchived: payload.latestArchived,
+        activeOpenHistory: payload.activeOpenHistory,
+        archivedRequests: payload.archivedRequests,
+        archivedShortageNotes: payload.archivedShortageNotes
+      };
     });
 
     if (!result) {
       return res.status(404).json({ error: 'Registro não encontrado no histórico.' });
     }
 
-    return res.json({ success: true, item: result.item, history: result.history });
+    return res.json({
+      success: true,
+      item: result.item,
+      history: result.history,
+      latestArchived: result.latestArchived,
+      activeOpenHistory: result.activeOpenHistory,
+      archivedRequests: result.archivedRequests,
+      archivedShortageNotes: result.archivedShortageNotes
+    });
   } catch (err: any) {
     return res.status(500).json({ error: 'Falha ao atualizar registro do histórico.' });
+  }
+});
+
+// ADM-only quick toggle for archived sheet open/completed status
+app.post('/api/order-control/history/:id/status', async (req: Request, res: Response) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.ok) {
+    return res.status(authCheck.status).json({ error: authCheck.error });
+  }
+
+  const targetId = String(req.params.id || '').trim();
+  const nextStatus = sanitizeSheetStatus(req.body?.status);
+  if (!targetId) {
+    return res.status(400).json({ error: 'ID do histórico é obrigatório.' });
+  }
+  if (!nextStatus) {
+    return res.status(400).json({ error: 'Status inválido. Use "aberto" ou "concluido".' });
+  }
+
+  try {
+    const result = await runWithOrderControlLock(async () => {
+      const { store } = await ensureOrderRollover();
+      const idx = store.history.findIndex(h => h.id === targetId);
+      if (idx === -1) return null;
+
+      if (nextStatus === 'aberto') {
+        store.history = store.history.map((h, i) =>
+          i !== idx && h.status === 'aberto' ? { ...h, status: 'concluido' as const } : h
+        );
+      }
+
+      const updatedItem: ServerOrderHistoryEntry = {
+        ...store.history[idx],
+        status: nextStatus,
+        updatedAt: new Date().toISOString(),
+        updatedBy: authCheck.email
+      };
+      store.history[idx] = updatedItem;
+      await writeOrderStore(store);
+      const payload = buildOrderControlPayload(store);
+      return {
+        item: updatedItem,
+        history: store.history,
+        latestArchived: payload.latestArchived,
+        activeOpenHistory: payload.activeOpenHistory,
+        archivedRequests: payload.archivedRequests,
+        archivedShortageNotes: payload.archivedShortageNotes
+      };
+    });
+
+    if (!result) {
+      return res.status(404).json({ error: 'Registro não encontrado no histórico.' });
+    }
+
+    return res.json({
+      success: true,
+      item: result.item,
+      history: result.history,
+      latestArchived: result.latestArchived,
+      activeOpenHistory: result.activeOpenHistory,
+      archivedRequests: result.archivedRequests,
+      archivedShortageNotes: result.archivedShortageNotes
+    });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao alterar status da planilha arquivada.' });
   }
 });
 

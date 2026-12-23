@@ -29,7 +29,8 @@ import {
   List,
   ListChecks,
   UserMinus,
-  MessageSquareWarning
+  MessageSquareWarning,
+  CheckCircle2
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import {
@@ -37,6 +38,7 @@ import {
   DailyOrderHistoryRecord,
   DailyOrderRow,
   OrderSeparatorRequest,
+  OrderSheetStatus,
   OrderShortageNote,
   ORDER_SHORTAGE_NOTE_MAX_LENGTH
 } from '../types';
@@ -47,8 +49,10 @@ import {
   archiveAndClearCurrentOrderControl,
   fetchOrderControlHistory,
   updateOrderControlHistoryItem,
+  setOrderControlHistoryStatus,
   deleteOrderControlHistoryItem,
   getSaoPauloDateKey,
+  formatPtBrDateFromKey,
   createBlankDailyOrderData,
   countFilledDailyOrderRows,
   hasDailyOrderContent,
@@ -159,7 +163,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [archiving, setArchiving] = useState(false);
 
-  // History state (ADM only)
+  // History state (ADM only) & exposed archived sheet state (public + ADM)
   const [historyList, setHistoryList] = useState<DailyOrderHistoryRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historySearch, setHistorySearch] = useState('');
@@ -167,6 +171,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [confirmDeleteHistoryId, setConfirmDeleteHistoryId] = useState<string | null>(null);
   const [editingHistoryId, setEditingHistoryId] = useState<string | null>(null);
   const [historyEditDraft, setHistoryEditDraft] = useState<{
+    dateKey: string;
+    dateLabel: string;
+    status: OrderSheetStatus;
     notaAnterior: string;
     rows: DailyOrderRow[];
   } | null>(null);
@@ -174,12 +181,25 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [historyExtraVisibleRows, setHistoryExtraVisibleRows] = useState<number[]>([]);
   const [historyEditSaving, setHistoryEditSaving] = useState(false);
   const [focusedHistoryClientIdx, setFocusedHistoryClientIdx] = useState<number | null>(null);
+  const [latestArchived, setLatestArchived] = useState<DailyOrderHistoryRecord | null>(null);
+  const [activeOpenHistory, setActiveOpenHistory] = useState<DailyOrderHistoryRecord | null>(null);
+  const [archivedRequests, setArchivedRequests] = useState<OrderSeparatorRequest[]>([]);
+  const [archivedShortageNotes, setArchivedShortageNotes] = useState<OrderShortageNote[]>([]);
+  const [publicViewArchived, setPublicViewArchived] = useState(false);
+  const [updatingHistoryStatusId, setUpdatingHistoryStatusId] = useState<string | null>(null);
+  const [togglingCurrentStatus, setTogglingCurrentStatus] = useState(false);
+  const [resolvingArchivedKey, setResolvingArchivedKey] = useState<string | null>(null);
 
   // Saved separators (ADM manages list; shown on click in SEPARADOR column for ADM & public requests)
   const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
   const [separatorRequests, setSeparatorRequests] = useState<OrderSeparatorRequest[]>([]);
   const [shortageNotes, setShortageNotes] = useState<OrderShortageNote[]>([]);
-  const [shortageModalRow, setShortageModalRow] = useState<{ pedido: number; cliente: string } | null>(null);
+  const [shortageModalRow, setShortageModalRow] = useState<{
+    pedido: number;
+    cliente: string;
+    historyId?: string;
+    dateKey?: string;
+  } | null>(null);
   const [shortageNoteDraft, setShortageNoteDraft] = useState('');
   const [shortageNoteSaving, setShortageNoteSaving] = useState(false);
   const [shortageNoteDeleting, setShortageNoteDeleting] = useState(false);
@@ -203,13 +223,30 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [sepFilterActive, setSepFilterActive] = useState(false);
   const [focusedClientRowIndex, setFocusedClientRowIndex] = useState<number | null>(null);
 
+  const activePublicArchived = useMemo(
+    () => (isAdmin ? null : activeOpenHistory || (publicViewArchived ? latestArchived : null)),
+    [isAdmin, activeOpenHistory, publicViewArchived, latestArchived]
+  );
+  const isViewingArchivedPublic = !isAdmin && Boolean(activePublicArchived);
+  const displayedOrderData: DailyOrderControlData = isViewingArchivedPublic && activePublicArchived
+    ? activePublicArchived
+    : orderData;
+  const displayedHistoryId = isViewingArchivedPublic && activePublicArchived
+    ? activePublicArchived.id
+    : undefined;
+  const displayedRequests = isViewingArchivedPublic ? archivedRequests : separatorRequests;
+  const displayedShortageNotes = isViewingArchivedPublic ? archivedShortageNotes : shortageNotes;
+
   const dirtyRef = useRef(false);
   const savingRef = useRef(false);
   const pendingOpsRef = useRef<OrderControlPatchOp[]>([]);
   const sseConnectedRef = useRef(false);
   const latestDataRef = useRef<DailyOrderControlData>(orderData);
+  const displayedDataRef = useRef<DailyOrderControlData>(displayedOrderData);
+  const displayedHistoryIdRef = useRef<string | undefined>(displayedHistoryId);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clientInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const historyClientInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const sepInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const publicSepButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const obsInputRefs = useRef<Array<HTMLInputElement | null>>([]);
@@ -218,6 +255,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   useEffect(() => {
     latestDataRef.current = orderData;
   }, [orderData]);
+
+  useEffect(() => {
+    displayedDataRef.current = displayedOrderData;
+    displayedHistoryIdRef.current = displayedHistoryId;
+  }, [displayedOrderData, displayedHistoryId]);
+
+  useEffect(() => {
+    if (!latestArchived && publicViewArchived) {
+      setPublicViewArchived(false);
+    }
+  }, [latestArchived, publicViewArchived]);
 
   const publicUrl = useMemo(() => getControlePedidosPublicUrl(), []);
 
@@ -244,6 +292,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         }
         if (Array.isArray(res.shortageNotes)) {
           setShortageNotes(res.shortageNotes);
+        }
+        if ('latestArchived' in res) {
+          setLatestArchived(res.latestArchived ?? null);
+        }
+        if ('activeOpenHistory' in res) {
+          setActiveOpenHistory(res.activeOpenHistory ?? null);
+        }
+        if (Array.isArray(res.archivedRequests)) {
+          setArchivedRequests(res.archivedRequests);
+        }
+        if (Array.isArray(res.archivedShortageNotes)) {
+          setArchivedShortageNotes(res.archivedShortageNotes);
         }
         if (res.rolledOverFrom) {
           const [y, m, d] = res.rolledOverFrom.split('-');
@@ -320,7 +380,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       onSseStatusChange: connected => {
         sseConnectedRef.current = connected;
       },
-      onUpdate: ({ data, separators, requests, shortageNotes: nextNotes, rolledOverFrom }) => {
+      onUpdate: ({
+        data,
+        separators,
+        requests,
+        shortageNotes: nextNotes,
+        latestArchived: nextLatestArchived,
+        activeOpenHistory: nextActiveOpen,
+        archivedRequests: nextArchivedReqs,
+        archivedShortageNotes: nextArchivedNotes,
+        rolledOverFrom
+      }) => {
         if (data) {
           mergeIncoming(data, rolledOverFrom);
         }
@@ -336,6 +406,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           setShortageNotes(nextNotes);
         } else if (rolledOverFrom) {
           setShortageNotes([]);
+        }
+        if (nextLatestArchived !== undefined) {
+          setLatestArchived(nextLatestArchived);
+        }
+        if (nextActiveOpen !== undefined) {
+          setActiveOpenHistory(nextActiveOpen);
+        }
+        if (Array.isArray(nextArchivedReqs)) {
+          setArchivedRequests(nextArchivedReqs);
+        }
+        if (Array.isArray(nextArchivedNotes)) {
+          setArchivedShortageNotes(nextArchivedNotes);
         }
       }
     });
@@ -448,6 +530,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           dateKey: dataToSave.dateKey,
           notaAnterior: dataToSave.notaAnterior,
           rows: dataToSave.rows,
+          ...(dataToSave.status ? { status: dataToSave.status } : {}),
           patch
         });
 
@@ -493,6 +576,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     const queue = pendingOpsRef.current;
     if (op.type === 'nota') {
       pendingOpsRef.current = [...queue.filter(q => q.type !== 'nota'), op];
+      return;
+    }
+    if (op.type === 'status') {
+      pendingOpsRef.current = [...queue.filter(q => q.type !== 'status'), op];
       return;
     }
     if (op.type === 'clear_row') {
@@ -632,7 +719,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const openSeparatorDropdown = useCallback((index: number, el: HTMLElement | null) => {
     if (!el) return;
     if (!isAdmin) {
-      const targetRow = latestDataRef.current.rows[index];
+      const targetRow = displayedDataRef.current.rows[index];
       if (!targetRow || !targetRow.cliente.trim() || targetRow.separador.trim()) return;
     }
     const rect = el.getBoundingClientRect();
@@ -692,7 +779,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const handlePublicRequestSeparator = useCallback(
     async (index: number, sepName: string) => {
       if (isAdmin) return;
-      const targetRow = latestDataRef.current.rows[index];
+      const targetSheet = displayedDataRef.current;
+      const targetHistoryId = displayedHistoryIdRef.current;
+      const targetRow = targetSheet.rows[index];
       if (!targetRow || !targetRow.cliente.trim()) {
         onToast?.('Este pedido não possui cliente preenchido.');
         return;
@@ -710,12 +799,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       setRequestingPedido(targetRow.pedido);
       try {
         const res = await requestOrderSeparation({
-          dateKey: latestDataRef.current.dateKey,
+          dateKey: targetSheet.dateKey,
+          ...(targetHistoryId ? { historyId: targetHistoryId } : {}),
           pedido: targetRow.pedido,
           cliente: targetRow.cliente,
           separador: cleanSep
         });
-        setSeparatorRequests(res.requests);
+        if (targetHistoryId) {
+          setArchivedRequests(res.requests);
+        } else {
+          setSeparatorRequests(res.requests);
+        }
         setOpenSepPicker(null);
         onToast?.(`Solicitação enviada: Pedido ${targetRow.pedido} → ${cleanSep}. Aguardando aprovação do ADM.`);
       } catch (err: any) {
@@ -730,15 +824,22 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const handlePublicCancelRequest = useCallback(
     async (index: number) => {
       if (isAdmin) return;
-      const targetRow = latestDataRef.current.rows[index];
+      const targetSheet = displayedDataRef.current;
+      const targetHistoryId = displayedHistoryIdRef.current;
+      const targetRow = targetSheet.rows[index];
       if (!targetRow) return;
       setRequestingPedido(targetRow.pedido);
       try {
         const res = await cancelOrderSeparationRequest({
-          dateKey: latestDataRef.current.dateKey,
+          dateKey: targetSheet.dateKey,
+          ...(targetHistoryId ? { historyId: targetHistoryId } : {}),
           pedido: targetRow.pedido
         });
-        setSeparatorRequests(res.requests);
+        if (targetHistoryId) {
+          setArchivedRequests(res.requests);
+        } else {
+          setSeparatorRequests(res.requests);
+        }
         setOpenSepPicker(null);
         onToast?.(`Solicitação do Pedido ${targetRow.pedido} cancelada.`);
       } catch (err: any) {
@@ -916,6 +1017,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       dirtyRef.current = false;
       setOrderData(res.data);
       setHistoryList(res.history);
+      if ('latestArchived' in res) setLatestArchived(res.latestArchived ?? null);
+      if ('activeOpenHistory' in res) setActiveOpenHistory(res.activeOpenHistory ?? null);
+      if (Array.isArray(res.archivedRequests)) setArchivedRequests(res.archivedRequests);
+      if (Array.isArray(res.archivedShortageNotes)) setArchivedShortageNotes(res.archivedShortageNotes);
       setSeparatorRequests([]);
       setShortageNotes([]);
       setSaveState('saved');
@@ -928,12 +1033,125 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     }
   };
 
+  const handleToggleCurrentSheetStatus = async () => {
+    if (!isAdmin || togglingCurrentStatus) return;
+    const nextStatus: OrderSheetStatus =
+      orderData.status === 'aberto' ? 'concluido' : 'aberto';
+    setTogglingCurrentStatus(true);
+    try {
+      const updated: DailyOrderControlData = {
+        ...latestDataRef.current,
+        status: nextStatus
+      };
+      setOrderData(updated);
+      enqueuePatchOp({ type: 'status', status: nextStatus });
+      const ops = pendingOpsRef.current;
+      pendingOpsRef.current = [];
+      const patch: OrderControlPatch = ops.length === 1 ? ops[0] : { type: 'batch', ops };
+      await persistNow(updated, false, patch);
+      onToast?.(
+        nextStatus === 'aberto'
+          ? 'Planilha de hoje marcada como Em aberto (seguirá disponível após 00h).'
+          : 'Planilha de hoje marcada como Concluída.'
+      );
+    } catch (err: any) {
+      onToast?.(err?.message || 'Não foi possível alterar o status da planilha.');
+    } finally {
+      setTogglingCurrentStatus(false);
+    }
+  };
+
+  const handleToggleHistoryStatus = async (
+    item: DailyOrderHistoryRecord,
+    forcedStatus?: OrderSheetStatus
+  ) => {
+    if (!isAdmin || updatingHistoryStatusId) return;
+    const nextStatus: OrderSheetStatus =
+      forcedStatus || (item.status === 'aberto' ? 'concluido' : 'aberto');
+    setUpdatingHistoryStatusId(item.id);
+    try {
+      const res = await setOrderControlHistoryStatus({
+        id: item.id,
+        status: nextStatus,
+        fallbackRecord: item
+      });
+      setHistoryList(prev => {
+        if (res.history.length > 0) return res.history;
+        return prev.map(h => (h.id === res.item.id ? res.item : nextStatus === 'aberto' && h.status === 'aberto' ? { ...h, status: 'concluido' } : h));
+      });
+      setLatestArchived(res.latestArchived);
+      setActiveOpenHistory(res.activeOpenHistory);
+      if (editingHistoryId === item.id) {
+        setHistoryEditDraft(prev => (prev ? { ...prev, status: nextStatus } : prev));
+      }
+      onToast?.(
+        nextStatus === 'aberto'
+          ? `Planilha de ${item.dateLabel} marcada como Em aberto. Ela permanecerá visível para os separadores.`
+          : `Planilha de ${item.dateLabel} marcada como Concluída. A lista de hoje está liberada para o público.`
+      );
+    } catch (err: any) {
+      onToast?.(err?.message || 'Não foi possível alterar o status da planilha arquivada.');
+    } finally {
+      setUpdatingHistoryStatusId(null);
+    }
+  };
+
+  const handleAdminResolveArchivedRequest = useCallback(
+    async (
+      item: DailyOrderHistoryRecord,
+      action: 'accept' | 'reject',
+      pedido?: number,
+      acceptAll = false
+    ) => {
+      if (!isAdmin) return;
+      const key = `${item.id}:${acceptAll ? 'all' : pedido ?? ''}`;
+      setResolvingArchivedKey(key);
+      try {
+        const res = await resolveOrderSeparationRequest({
+          action,
+          pedido,
+          historyId: item.id,
+          acceptAll,
+          currentData: item,
+          requests: archivedRequests
+        });
+        setArchivedRequests(res.requests);
+        if (res.historyItem) {
+          const updatedItem = res.historyItem;
+          setHistoryList(prev => prev.map(h => (h.id === updatedItem.id ? updatedItem : h)));
+          setLatestArchived(prev => (prev?.id === updatedItem.id ? updatedItem : prev));
+          setActiveOpenHistory(prev => (prev?.id === updatedItem.id ? updatedItem : prev));
+          if (editingHistoryId === updatedItem.id) {
+            setHistoryEditDraft(prev =>
+              prev ? { ...prev, rows: updatedItem.rows.map(r => ({ ...r })) } : prev
+            );
+          }
+        }
+        if (acceptAll) {
+          onToast?.(`${res.resolvedCount} solicitação(ões) da planilha arquivada aceita(s).`);
+        } else if (action === 'accept') {
+          onToast?.(`Pedido ${pedido} (${item.dateLabel}) confirmado como separado.`);
+        } else {
+          onToast?.(`Solicitação do Pedido ${pedido} (${item.dateLabel}) recusada.`);
+        }
+      } catch (err: any) {
+        onToast?.(err?.message || 'Não foi possível processar a solicitação.');
+      } finally {
+        setResolvingArchivedKey(null);
+      }
+    },
+    [isAdmin, archivedRequests, editingHistoryId, onToast]
+  );
+
   const handleStartEditHistory = (item: DailyOrderHistoryRecord) => {
     if (!isAdmin) return;
     setConfirmDeleteHistoryId(null);
     setExpandedHistoryId(item.id);
     setEditingHistoryId(item.id);
     setHistoryEditDraft({
+      dateKey: item.dateKey || getSaoPauloDateKey(),
+      dateLabel: item.dateLabel || formatPtBrDateFromKey(item.dateKey || getSaoPauloDateKey()),
+      status: item.status === 'aberto' ? 'aberto' : 'concluido',
       notaAnterior: item.notaAnterior || '',
       rows: item.rows.map(r => ({
         pedido: r.pedido,
@@ -1032,11 +1250,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     try {
       const res = await updateOrderControlHistoryItem({
         id: item.id,
+        dateKey: historyEditDraft.dateKey,
+        dateLabel: historyEditDraft.dateLabel,
+        status: historyEditDraft.status,
         notaAnterior: historyEditDraft.notaAnterior,
         rows: historyEditDraft.rows,
         fallbackRecord: item
       });
       setHistoryList(res.history);
+      if ('latestArchived' in res && res.latestArchived !== undefined) {
+        setLatestArchived(res.latestArchived);
+      }
+      if ('activeOpenHistory' in res && res.activeOpenHistory !== undefined) {
+        setActiveOpenHistory(res.activeOpenHistory);
+      }
       setExpandedHistoryId(res.item.id);
       handleCancelEditHistory();
       onToast?.('Lista arquivada atualizada com sucesso.');
@@ -1055,6 +1282,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       setConfirmDeleteHistoryId(null);
       if (editingHistoryId === id) {
         handleCancelEditHistory();
+      }
+      if (activeOpenHistory?.id === id || latestArchived?.id === id) {
+        void loadCurrent(true, true);
       }
       onToast?.('Registro removido do histórico.');
     } catch (err: any) {
@@ -1103,8 +1333,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   );
 
   const clientDuplicateSeqs = useMemo(
-    () => computeDuplicateClientSequences(orderData.rows),
-    [orderData.rows]
+    () => computeDuplicateClientSequences(displayedOrderData.rows),
+    [displayedOrderData.rows]
   );
 
   const printSheet = (target: DailyOrderControlData) => {
@@ -1239,10 +1469,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     }
   };
 
-  const filledCount = useMemo(() => countFilledDailyOrderRows(orderData.rows), [orderData.rows]);
+  const filledCount = useMemo(
+    () => countFilledDailyOrderRows(displayedOrderData.rows),
+    [displayedOrderData.rows]
+  );
   const withSeparatorCount = useMemo(
-    () => orderData.rows.filter(r => r.separador.trim() !== '').length,
-    [orderData.rows]
+    () => displayedOrderData.rows.filter(r => r.separador.trim() !== '').length,
+    [displayedOrderData.rows]
   );
 
   const orderStats = useMemo(() => {
@@ -1251,7 +1484,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     let withoutSepCount = 0;
     let priorityTotal = 0;
 
-    for (const row of orderData.rows) {
+    for (const row of displayedOrderData.rows) {
       const hasCliente = row.cliente.trim() !== '';
       const sepName = normalizeSeparatorName(row.separador);
       const isPrio = Boolean(row.prioridade);
@@ -1291,7 +1524,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       withoutSepPct: formatPct(withoutSepCount, totalTracked),
       bySeparator
     };
-  }, [orderData.rows]);
+  }, [displayedOrderData.rows]);
 
   const filteredStatsBySeparator = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -1300,14 +1533,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   }, [orderStats.bySeparator, searchTerm]);
 
   const pendingRequests = useMemo(() => {
-    return separatorRequests
+    return displayedRequests
       .filter(reqItem => {
         if (reqItem.status !== 'pendente') return false;
-        const row = orderData.rows[reqItem.pedido - 1];
+        const row = displayedOrderData.rows[reqItem.pedido - 1];
         return Boolean(row && row.cliente.trim() && !row.separador.trim());
       })
       .sort((a, b) => a.pedido - b.pedido);
-  }, [separatorRequests, orderData.rows]);
+  }, [displayedRequests, displayedOrderData.rows]);
 
   const pendingRequestByPedido = useMemo(() => {
     const map = new Map<number, OrderSeparatorRequest>();
@@ -1317,35 +1550,94 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     return map;
   }, [pendingRequests]);
 
+  const archivedPendingByHistoryId = useMemo(() => {
+    const map = new Map<string, OrderSeparatorRequest[]>();
+    const historyLookup = new Map<string, DailyOrderHistoryRecord>();
+    for (const h of historyList) historyLookup.set(h.id, h);
+    if (latestArchived) historyLookup.set(latestArchived.id, latestArchived);
+    if (activeOpenHistory) historyLookup.set(activeOpenHistory.id, activeOpenHistory);
+
+    for (const reqItem of archivedRequests) {
+      if (reqItem.status !== 'pendente') continue;
+      const targetId =
+        reqItem.historyId || activeOpenHistory?.id || latestArchived?.id || '';
+      if (!targetId) continue;
+      const h = historyLookup.get(targetId);
+      if (h) {
+        const row = h.rows[reqItem.pedido - 1];
+        if (!row || !row.cliente.trim() || row.separador.trim()) continue;
+      }
+      const list = map.get(targetId) || [];
+      list.push(reqItem);
+      map.set(targetId, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.pedido - b.pedido);
+    }
+    return map;
+  }, [archivedRequests, historyList, latestArchived, activeOpenHistory]);
+
+  const archivedPendingTotal = useMemo(() => {
+    let total = 0;
+    for (const list of archivedPendingByHistoryId.values()) total += list.length;
+    return total;
+  }, [archivedPendingByHistoryId]);
+
+  const archivedShortageNoteByHistoryPedido = useMemo(() => {
+    const map = new Map<string, OrderShortageNote>();
+    for (const note of archivedShortageNotes) {
+      if (!note.note.trim()) continue;
+      const targetId =
+        note.historyId || activeOpenHistory?.id || latestArchived?.id || '';
+      if (!targetId) continue;
+      map.set(`${targetId}:${note.pedido}`, note);
+    }
+    return map;
+  }, [archivedShortageNotes, activeOpenHistory, latestArchived]);
+
   const shortageNoteByPedido = useMemo(() => {
     const map = new Map<number, OrderShortageNote>();
-    for (const note of shortageNotes) {
-      const row = orderData.rows[note.pedido - 1];
+    for (const note of displayedShortageNotes) {
+      const row = displayedOrderData.rows[note.pedido - 1];
       if (row && row.cliente.trim() && note.note.trim()) {
         map.set(note.pedido, note);
       }
     }
     return map;
-  }, [shortageNotes, orderData.rows]);
+  }, [displayedShortageNotes, displayedOrderData.rows]);
 
   const activeShortageNote = useMemo(() => {
     if (!shortageModalRow) return null;
+    if (shortageModalRow.historyId) {
+      return (
+        archivedShortageNoteByHistoryPedido.get(
+          `${shortageModalRow.historyId}:${shortageModalRow.pedido}`
+        ) || null
+      );
+    }
     return shortageNoteByPedido.get(shortageModalRow.pedido) || null;
-  }, [shortageModalRow, shortageNoteByPedido]);
+  }, [shortageModalRow, shortageNoteByPedido, archivedShortageNoteByHistoryPedido]);
 
   const handleOpenShortageModal = useCallback(
-    (pedido: number, cliente: string) => {
+    (pedido: number, cliente: string, opts?: { historyId?: string; dateKey?: string }) => {
       const cleanCliente = String(cliente ?? '').trim();
       if (!cleanCliente) return;
-      const existing = shortageNoteByPedido.get(pedido);
-      setShortageModalRow({ pedido, cliente: cleanCliente });
+      const existing = opts?.historyId
+        ? archivedShortageNoteByHistoryPedido.get(`${opts.historyId}:${pedido}`)
+        : shortageNoteByPedido.get(pedido);
+      setShortageModalRow({
+        pedido,
+        cliente: cleanCliente,
+        ...(opts?.historyId ? { historyId: opts.historyId } : {}),
+        ...(opts?.dateKey ? { dateKey: opts.dateKey } : {})
+      });
       setShortageNoteDraft(
         existing ? existing.note.slice(0, ORDER_SHORTAGE_NOTE_MAX_LENGTH) : ''
       );
       setShortageNoteError(null);
       setConfirmDeleteNote(false);
     },
-    [shortageNoteByPedido]
+    [shortageNoteByPedido, archivedShortageNoteByHistoryPedido]
   );
 
   const handleCloseShortageModal = useCallback(() => {
@@ -1363,16 +1655,23 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       setShortageNoteError('Digite a observação de falta de itens antes de confirmar.');
       return;
     }
+    const targetSheet = displayedDataRef.current;
+    const targetHistoryId = displayedHistoryIdRef.current;
     setShortageNoteSaving(true);
     setShortageNoteError(null);
     try {
       const res = await saveOrderShortageNote({
-        dateKey: latestDataRef.current.dateKey,
+        dateKey: targetSheet.dateKey,
+        ...(targetHistoryId ? { historyId: targetHistoryId } : {}),
         pedido: shortageModalRow.pedido,
         cliente: shortageModalRow.cliente,
         note: trimmed
       });
-      setShortageNotes(res.shortageNotes);
+      if (targetHistoryId) {
+        setArchivedShortageNotes(res.shortageNotes);
+      } else {
+        setShortageNotes(res.shortageNotes);
+      }
       setShortageModalRow(null);
       onToast?.(`Observação do Pedido #${shortageModalRow.pedido} enviada!`);
     } catch (err: any) {
@@ -1388,10 +1687,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     setShortageNoteError(null);
     try {
       const res = await deleteOrderShortageNote({
-        dateKey: latestDataRef.current.dateKey,
+        dateKey: shortageModalRow.dateKey || latestDataRef.current.dateKey,
+        ...(shortageModalRow.historyId ? { historyId: shortageModalRow.historyId } : {}),
         pedido: shortageModalRow.pedido
       });
-      setShortageNotes(res.shortageNotes);
+      if (shortageModalRow.historyId) {
+        setArchivedShortageNotes(res.shortageNotes);
+      } else {
+        setShortageNotes(res.shortageNotes);
+      }
       setConfirmDeleteNote(false);
       setShortageModalRow(null);
       onToast?.(`Observação do Pedido #${shortageModalRow.pedido} removida.`);
@@ -1415,15 +1719,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   const activePickerValue = useMemo(() => {
     if (!openSepPicker) return '';
-    return normalizeSeparatorName(orderData.rows[openSepPicker.index]?.separador ?? '');
-  }, [openSepPicker, orderData.rows]);
+    return normalizeSeparatorName(displayedOrderData.rows[openSepPicker.index]?.separador ?? '');
+  }, [openSepPicker, displayedOrderData.rows]);
 
   const activePickerPendingRequest = useMemo(() => {
     if (!openSepPicker) return null;
-    const pedido = orderData.rows[openSepPicker.index]?.pedido;
+    const pedido = displayedOrderData.rows[openSepPicker.index]?.pedido;
     if (!pedido) return null;
     return pendingRequestByPedido.get(pedido) || null;
-  }, [openSepPicker, orderData.rows, pendingRequestByPedido]);
+  }, [openSepPicker, displayedOrderData.rows, pendingRequestByPedido]);
 
   const pickerOptions = useMemo(() => {
     if (!openSepPicker) return [];
@@ -1439,7 +1743,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   const filteredRows = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return orderData.rows
+    return displayedOrderData.rows
       .map((row, index) => ({ row, index }))
       .filter(({ row }) => {
         const pendingReq = pendingRequestByPedido.get(row.pedido);
@@ -1461,7 +1765,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           String(row.obs ?? '').toLowerCase().includes(q)
         );
       });
-  }, [orderData.rows, rowFilter, searchTerm, pendingRequestByPedido]);
+  }, [displayedOrderData.rows, rowFilter, searchTerm, pendingRequestByPedido]);
 
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
@@ -1479,16 +1783,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   }, [historyList, historySearch]);
 
   const updatedTimeLabel = useMemo(() => {
-    if (!orderData.updatedAt) return '';
+    if (!displayedOrderData.updatedAt) return '';
     try {
-      return new Date(orderData.updatedAt).toLocaleTimeString('pt-BR', {
+      return new Date(displayedOrderData.updatedAt).toLocaleTimeString('pt-BR', {
         hour: '2-digit',
         minute: '2-digit'
       });
     } catch {
       return '';
     }
-  }, [orderData.updatedAt]);
+  }, [displayedOrderData.updatedAt]);
 
   const isDark = theme === 'dark';
 
@@ -1594,19 +1898,39 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  {pendingRequests.length > 0 && (
+                  {activeOpenHistory && (
                     <button
                       type="button"
                       onClick={() => {
-                        setActiveSubTab('lista');
-                        setRowFilter('solicitacoes');
+                        handleSwitchSubTab('historico');
+                        setExpandedHistoryId(activeOpenHistory.id);
+                      }}
+                      title={`Planilha de ${activeOpenHistory.dateLabel} está Em aberto para os separadores`}
+                      className="h-7 px-2.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap hover:bg-amber-200/80 dark:hover:bg-amber-900/60 transition cursor-pointer"
+                    >
+                      <History className="w-3 h-3 shrink-0" />
+                      <span className="hidden sm:inline">{activeOpenHistory.dateLabel} aberta</span>
+                    </button>
+                  )}
+                  {(pendingRequests.length > 0 || archivedPendingTotal > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (pendingRequests.length > 0) {
+                          setActiveSubTab('lista');
+                          setRowFilter('solicitacoes');
+                        } else {
+                          handleSwitchSubTab('historico');
+                          const firstId = Array.from(archivedPendingByHistoryId.keys())[0];
+                          if (firstId) setExpandedHistoryId(firstId);
+                        }
                       }}
                       title="Ver solicitações de separação pendentes"
                       className="h-7 px-2.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap hover:bg-amber-200/80 dark:hover:bg-amber-900/60 transition cursor-pointer"
                     >
                       <Clock className="w-3 h-3 shrink-0" />
                       <span className="tabular-nums">
-                        {pendingRequests.length}
+                        {pendingRequests.length + archivedPendingTotal}
                         <span className="hidden sm:inline"> pend.</span>
                       </span>
                     </button>
@@ -1746,6 +2070,31 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={togglingCurrentStatus}
+                          onClick={() => void handleToggleCurrentSheetStatus()}
+                          title={
+                            orderData.status === 'aberto'
+                              ? 'Planilha de hoje marcada como Em aberto (seguirá visível após 00h). Clique para marcar como Concluída.'
+                              : 'Marcar planilha de hoje como Em aberto (seguirá disponível para os separadores mesmo após 00h).'
+                          }
+                          className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer disabled:opacity-60 ${
+                            orderData.status === 'aberto'
+                              ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                              : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/45'
+                          }`}
+                        >
+                          {togglingCurrentStatus ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : orderData.status === 'aberto' ? (
+                            <Clock className="w-3.5 h-3.5" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>{orderData.status === 'aberto' ? 'Em aberto' : 'Concluída'}</span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => setShowQrModal(true)}
@@ -1967,10 +2316,63 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   </button>
                 </div>
 
-                {!isAdmin && updatedTimeLabel && (
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums whitespace-nowrap text-right sm:text-left self-end sm:self-auto shrink-0">
-                    Atualizado às {updatedTimeLabel}
-                  </span>
+                {!isAdmin && (activeOpenHistory || latestArchived || updatedTimeLabel) && (
+                  <div className="flex items-center justify-end gap-2 w-full sm:w-auto shrink-0">
+                    {activeOpenHistory ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onToast?.(
+                            `Planilha de ${activeOpenHistory.dateLabel} ainda está em aberto pelo ADM. A nova planilha só será liberada quando esta for concluída.`
+                          )
+                        }
+                        title={`Planilha arquivada de ${activeOpenHistory.dateLabel} está Em aberto para continuar a separação`}
+                        aria-label={`Planilha de ${activeOpenHistory.dateLabel} em aberto`}
+                        className="h-8 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer shrink-0"
+                      >
+                        <History className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-['JetBrains_Mono',monospace] tabular-nums">
+                          {activeOpenHistory.dateLabel}
+                        </span>
+                        <span className="hidden sm:inline">· Em aberto</span>
+                      </button>
+                    ) : latestArchived ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenSepPicker(null);
+                          setPublicViewArchived(prev => !prev);
+                        }}
+                        aria-pressed={publicViewArchived}
+                        title={
+                          publicViewArchived
+                            ? `Voltar para a planilha de hoje (${orderData.dateLabel})`
+                            : `Visualizar última planilha arquivada (${latestArchived.dateLabel}) para continuar separação`
+                        }
+                        aria-label={
+                          publicViewArchived
+                            ? `Voltar para planilha atual de ${orderData.dateLabel}`
+                            : `Ver última planilha arquivada de ${latestArchived.dateLabel}`
+                        }
+                        className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer shrink-0 ${
+                          publicViewArchived
+                            ? 'border-blue-500 bg-blue-600 text-white hover:bg-blue-700 shadow-xs'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-blue-700'
+                        }`}
+                      >
+                        <History className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-['JetBrains_Mono',monospace] tabular-nums">
+                          {publicViewArchived ? `Hoje (${orderData.dateLabel})` : latestArchived.dateLabel}
+                        </span>
+                      </button>
+                    ) : null}
+
+                    {updatedTimeLabel && (
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums whitespace-nowrap shrink-0">
+                        Atualizado às {updatedTimeLabel}
+                      </span>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -1997,7 +2399,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
             {/* Sheet Banner mirroring image header (+ 15 DE ONTEM | CONTROLE DE PEDIDOS | 18/12/2026) */}
             <div className="px-3 sm:px-6 py-3 sm:py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-1.5 sm:gap-2.5">
-              <div className={`min-w-0 ${!isAdmin && !orderData.notaAnterior ? 'hidden sm:block' : 'text-center sm:text-left'}`}>
+              <div className={`min-w-0 ${!isAdmin && !displayedOrderData.notaAnterior ? 'hidden sm:block' : 'text-center sm:text-left'}`}>
                 {isAdmin ? (
                   <input
                     type="text"
@@ -2018,7 +2420,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   />
                 ) : (
                   <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300 break-words">
-                    {orderData.notaAnterior || ''}
+                    {displayedOrderData.notaAnterior || ''}
                   </span>
                 )}
               </div>
@@ -2029,11 +2431,73 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center justify-center sm:justify-end gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-bold text-slate-700 dark:text-slate-200 font-['JetBrains_Mono',monospace] tabular-nums">
+              <div className="flex flex-wrap items-center justify-center sm:justify-end gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-bold text-slate-700 dark:text-slate-200 font-['JetBrains_Mono',monospace] tabular-nums">
+                {isViewingArchivedPublic && (
+                  <span
+                    className={`text-[10px] font-sans font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border ${
+                      activePublicArchived?.status === 'aberto'
+                        ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700'
+                        : 'bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                    }`}
+                  >
+                    {activePublicArchived?.status === 'aberto' ? 'Em aberto' : 'Arquivada'}
+                  </span>
+                )}
+                {isAdmin && orderData.status === 'aberto' && (
+                  <span className="text-[10px] font-sans font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700">
+                    Em aberto
+                  </span>
+                )}
                 <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-                <span>{orderData.dateLabel}</span>
+                <span>{displayedOrderData.dateLabel}</span>
               </div>
             </div>
+
+            {/* ADM Notice when an archived sheet is still Em aberto for the public */}
+            {isAdmin && activeOpenHistory && (
+              <div className="px-4 sm:px-6 py-2.5 border-b border-amber-200 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 min-w-0">
+                  <History className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>
+                    Planilha arquivada de{' '}
+                    <strong className="font-['JetBrains_Mono',monospace]">
+                      {activeOpenHistory.dateLabel}
+                    </strong>{' '}
+                    está <strong>Em aberto</strong> — a lista de hoje só ficará visível ao público quando ela for concluída.
+                    {(archivedPendingByHistoryId.get(activeOpenHistory.id)?.length || 0) > 0 && (
+                      <span className="ml-1 font-bold">
+                        ({archivedPendingByHistoryId.get(activeOpenHistory.id)?.length} solicitação(ões) pendente(s))
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleSwitchSubTab('historico');
+                      setExpandedHistoryId(activeOpenHistory.id);
+                    }}
+                    className="h-7 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-amber-100/70 dark:hover:bg-amber-900/50 text-amber-900 dark:text-amber-200 text-[11px] font-bold whitespace-nowrap cursor-pointer transition"
+                  >
+                    Ver no Histórico
+                  </button>
+                  <button
+                    type="button"
+                    disabled={updatingHistoryStatusId === activeOpenHistory.id}
+                    onClick={() => void handleToggleHistoryStatus(activeOpenHistory, 'concluido')}
+                    className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition"
+                  >
+                    {updatingHistoryStatusId === activeOpenHistory.id ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-3 h-3" />
+                    )}
+                    <span>Marcar concluída</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* ADM Pending Separation Requests Banner */}
             {isAdmin && pendingRequests.length > 0 && rowFilter !== 'dados' && (
@@ -2813,15 +3277,27 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         </span>
                                       ) : null}
                                       {hasRowContent && (
-                                        <button
-                                          type="button"
-                                          onClick={() => handleClearRow(index)}
-                                          title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
-                                          aria-label={`Limpar linha ${row.pedido}`}
-                                          className="h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
-                                        >
-                                          <Trash2 className="w-3.5 h-3.5" />
-                                        </button>
+                                        <div className="flex items-center gap-0.5">
+                                          <button
+                                            type="button"
+                                            tabIndex={-1}
+                                            onClick={() => clientInputRefs.current[index]?.focus()}
+                                            title={`Editar cliente da linha ${row.pedido}`}
+                                            aria-label={`Editar cliente da linha ${row.pedido}`}
+                                            className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 opacity-60 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer"
+                                          >
+                                            <Pencil className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleClearRow(index)}
+                                            title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
+                                            aria-label={`Limpar linha ${row.pedido}`}
+                                            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
                                       )}
                                     </div>
                                   )}
@@ -3228,6 +3704,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 {filteredHistory.map(item => {
                   const isExpanded = expandedHistoryId === item.id;
                   const isEditingThis = editingHistoryId === item.id && historyEditDraft !== null;
+                  const isItemOpen = (isEditingThis ? historyEditDraft.status : item.status) === 'aberto';
+                  const itemPendingRequests = archivedPendingByHistoryId.get(item.id) || [];
+                  const isStatusBusy = updatingHistoryStatusId === item.id;
                   const historySourceRows = isEditingThis ? historyEditDraft.rows : item.rows;
                   const historyDuplicateSeqs = computeDuplicateClientSequences(historySourceRows);
                   const displayRowsWithIdx = isEditingThis
@@ -3256,6 +3735,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   const printTarget = isEditingThis
                     ? {
                         ...item,
+                        dateKey: historyEditDraft.dateKey,
+                        dateLabel: historyEditDraft.dateLabel,
                         notaAnterior: historyEditDraft.notaAnterior,
                         rows: historyEditDraft.rows,
                         filledCount: draftFilledCount
@@ -3263,16 +3744,27 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     : item;
 
                   return (
-                    <div key={item.id} className="bg-white dark:bg-slate-900">
+                    <div
+                      key={item.id}
+                      className={`bg-white dark:bg-slate-900 ${
+                        isItemOpen ? 'border-l-4 border-l-amber-500' : ''
+                      }`}
+                    >
                       <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-sm font-bold text-slate-900 dark:text-white font-['JetBrains_Mono',monospace] tabular-nums">
-                              {item.dateLabel}
+                              {isEditingThis ? historyEditDraft.dateLabel : item.dateLabel}
                             </span>
                             {(isEditingThis ? historyEditDraft.notaAnterior : item.notaAnterior) && (
                               <span className="text-xs font-semibold uppercase text-slate-600 dark:text-slate-300">
                                 · {isEditingThis ? historyEditDraft.notaAnterior : item.notaAnterior}
+                              </span>
+                            )}
+                            {itemPendingRequests.length > 0 && (
+                              <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 inline-flex items-center gap-1 tabular-nums">
+                                <Clock className="w-2.5 h-2.5" />
+                                {itemPendingRequests.length} pend.
                               </span>
                             )}
                             {isEditingThis && (
@@ -3288,6 +3780,33 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         </div>
 
                         <div className="flex items-center gap-2 flex-wrap shrink-0">
+                          {!isEditingThis && (
+                            <button
+                              type="button"
+                              disabled={isStatusBusy}
+                              onClick={() => void handleToggleHistoryStatus(item)}
+                              title={
+                                isItemOpen
+                                  ? 'Clique para marcar como Concluída e liberar a planilha de hoje para o público'
+                                  : 'Clique para deixar Em aberto e disponível para os separadores continuarem'
+                              }
+                              className={`h-8 px-2.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-60 ${
+                                isItemOpen
+                                  ? 'border-amber-300 dark:border-amber-700 bg-amber-100 dark:bg-amber-950/60 hover:bg-amber-200/80 dark:hover:bg-amber-900/60 text-amber-900 dark:text-amber-200'
+                                  : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300'
+                              }`}
+                            >
+                              {isStatusBusy ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : isItemOpen ? (
+                                <Clock className="w-3.5 h-3.5" />
+                              ) : (
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              )}
+                              <span>{isItemOpen ? 'Em aberto' : 'Concluída'}</span>
+                            </button>
+                          )}
+
                           {isEditingThis ? (
                             <button
                               type="button"
@@ -3373,35 +3892,180 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
                       {isExpanded && (
                         <div className="px-4 pb-4 pt-2 bg-slate-50/70 dark:bg-slate-950/40 space-y-2.5">
+                          {itemPendingRequests.length > 0 && (
+                            <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/35 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                                  <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                                  <span>
+                                    {itemPendingRequests.length === 1
+                                      ? '1 solicitação pendente nesta planilha arquivada'
+                                      : `${itemPendingRequests.length} solicitações pendentes nesta planilha arquivada`}
+                                  </span>
+                                </div>
+                                {itemPendingRequests.length >= 2 && (
+                                  <button
+                                    type="button"
+                                    disabled={resolvingArchivedKey !== null}
+                                    onClick={() =>
+                                      void handleAdminResolveArchivedRequest(item, 'accept', undefined, true)
+                                    }
+                                    className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    {resolvingArchivedKey === `${item.id}:all` ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Check className="w-3 h-3 stroke-[2.5]" />
+                                    )}
+                                    <span>Aceitar todas</span>
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                                {itemPendingRequests.map(reqItem => {
+                                  const isBusy =
+                                    resolvingArchivedKey === `${item.id}:${reqItem.pedido}` ||
+                                    resolvingArchivedKey === `${item.id}:all`;
+                                  const sepColor = getSeparatorColor(reqItem.separador);
+                                  return (
+                                    <div
+                                      key={`${item.id}-${reqItem.pedido}`}
+                                      className="inline-flex items-center gap-2 pl-2.5 pr-1.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-amber-200/90 dark:border-amber-800 text-[11px]"
+                                    >
+                                      <span className="font-['JetBrains_Mono',monospace] font-extrabold text-slate-900 dark:text-white">
+                                        #{reqItem.pedido}
+                                      </span>
+                                      <span className="font-bold uppercase text-slate-700 dark:text-slate-200 truncate max-w-[140px]">
+                                        {reqItem.cliente}
+                                      </span>
+                                      <span className="text-slate-400">→</span>
+                                      <span
+                                        className={`font-extrabold uppercase ${
+                                          sepColor?.text || 'text-amber-700 dark:text-amber-300'
+                                        }`}
+                                      >
+                                        {reqItem.separador}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          void handleAdminResolveArchivedRequest(
+                                            item,
+                                            'accept',
+                                            reqItem.pedido
+                                          )
+                                        }
+                                        className="h-6 px-2 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[10px] font-bold inline-flex items-center gap-0.5 cursor-pointer"
+                                      >
+                                        <Check className="w-3 h-3 stroke-[3]" />
+                                        <span>Aceitar</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() =>
+                                          void handleAdminResolveArchivedRequest(
+                                            item,
+                                            'reject',
+                                            reqItem.pedido
+                                          )
+                                        }
+                                        aria-label={`Recusar solicitação pedido ${reqItem.pedido}`}
+                                        className="h-6 w-6 rounded-md border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 inline-flex items-center justify-center cursor-pointer"
+                                      >
+                                        <X className="w-3 h-3 stroke-[2.5]" />
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
                           {isEditingThis && (
-                            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 p-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/60 dark:bg-amber-950/25">
-                              <div className="flex-1 min-w-0 flex items-center gap-2">
-                                <label
-                                  htmlFor={`history-nota-${item.id}`}
-                                  className="text-[11px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300 whitespace-nowrap"
-                                >
-                                  Nota:
-                                </label>
-                                <input
-                                  id={`history-nota-${item.id}`}
-                                  type="text"
-                                  value={historyEditDraft.notaAnterior}
-                                  onChange={e =>
-                                    setHistoryEditDraft(prev =>
-                                      prev
-                                        ? {
-                                            ...prev,
-                                            notaAnterior: e.target.value.toUpperCase().slice(0, 120)
-                                          }
-                                        : prev
-                                    )
-                                  }
-                                  placeholder="NOTA ANTERIOR..."
-                                  className="w-full h-8 px-2.5 rounded-lg border border-amber-300/80 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-bold uppercase text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500/40"
-                                />
+                            <div className="space-y-2.5 p-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/60 dark:bg-amber-950/25">
+                              <div className="grid grid-cols-1 md:grid-cols-[160px_150px_1fr] gap-2.5">
+                                <div className="flex flex-col gap-1">
+                                  <label
+                                    htmlFor={`history-date-${item.id}`}
+                                    className="text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300"
+                                  >
+                                    Data
+                                  </label>
+                                  <input
+                                    id={`history-date-${item.id}`}
+                                    type="date"
+                                    value={historyEditDraft.dateKey}
+                                    onChange={e => {
+                                      const val = e.target.value;
+                                      if (!val) return;
+                                      setHistoryEditDraft(prev =>
+                                        prev
+                                          ? {
+                                              ...prev,
+                                              dateKey: val,
+                                              dateLabel: formatPtBrDateFromKey(val)
+                                            }
+                                          : prev
+                                      );
+                                    }}
+                                    className="w-full h-8 px-2.5 rounded-lg border border-amber-300/80 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-bold font-['JetBrains_Mono',monospace] text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500"
+                                  />
+                                </div>
+
+                                <div className="flex flex-col gap-1">
+                                  <label
+                                    htmlFor={`history-status-${item.id}`}
+                                    className="text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300"
+                                  >
+                                    Status
+                                  </label>
+                                  <select
+                                    id={`history-status-${item.id}`}
+                                    value={historyEditDraft.status}
+                                    onChange={e => {
+                                      const val: OrderSheetStatus =
+                                        e.target.value === 'aberto' ? 'aberto' : 'concluido';
+                                      setHistoryEditDraft(prev =>
+                                        prev ? { ...prev, status: val } : prev
+                                      );
+                                    }}
+                                    className="w-full h-8 px-2.5 rounded-lg border border-amber-300/80 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500"
+                                  >
+                                    <option value="concluido">Concluída</option>
+                                    <option value="aberto">Em aberto</option>
+                                  </select>
+                                </div>
+
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <label
+                                    htmlFor={`history-nota-${item.id}`}
+                                    className="text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300"
+                                  >
+                                    Texto manual / Nota
+                                  </label>
+                                  <input
+                                    id={`history-nota-${item.id}`}
+                                    type="text"
+                                    value={historyEditDraft.notaAnterior}
+                                    onChange={e =>
+                                      setHistoryEditDraft(prev =>
+                                        prev
+                                          ? {
+                                              ...prev,
+                                              notaAnterior: e.target.value.toUpperCase().slice(0, 120)
+                                            }
+                                          : prev
+                                      )
+                                    }
+                                    placeholder="EX: + 6 DE ONTEM..."
+                                    className="w-full h-8 px-2.5 rounded-lg border border-amber-300/80 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-bold uppercase text-slate-900 dark:text-slate-100 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500/40"
+                                  />
+                                </div>
                               </div>
 
-                              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                              <div className="flex items-center justify-end gap-2 flex-wrap pt-1">
                                 {!historyEditShowAll && (
                                   <button
                                     type="button"
@@ -3532,25 +4196,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           {isEditingThis ? (
                                             <div className="relative flex items-center h-9 w-full">
                                               <input
+                                                ref={el => {
+                                                  historyClientInputRefs.current[idx] = el;
+                                                }}
                                                 type="text"
                                                 list="controle-pedidos-clientes-list"
                                                 aria-label={`Editar cliente pedido ${r.pedido}`}
-                                                value={
-                                                  focusedHistoryClientIdx === idx
-                                                    ? r.cliente
-                                                    : formatClienteDisplay(
-                                                        r.cliente,
-                                                        MAX_CLIENTE_DISPLAY_LENGTH,
-                                                        historyDuplicateSeqs[idx] || 0
-                                                      )
-                                                }
-                                                title={
-                                                  focusedHistoryClientIdx !== idx &&
-                                                  (r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
-                                                    (historyDuplicateSeqs[idx] || 0) > 0)
-                                                    ? r.cliente
-                                                    : undefined
-                                                }
+                                                placeholder="Código - Nome do cliente"
+                                                value={r.cliente}
                                                 onFocus={() => setFocusedHistoryClientIdx(idx)}
                                                 onBlur={() =>
                                                   setFocusedHistoryClientIdx(prev =>
@@ -3565,70 +4218,100 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                   )
                                                 }
                                                 className={`w-full h-9 pl-3 ${
-                                                  hasVerifiedSeparator
-                                                    ? 'pr-14'
-                                                    : hasRowContent
-                                                    ? 'pr-9'
-                                                    : 'pr-3'
+                                                  hasVerifiedSeparator || hasRowContent
+                                                    ? 'pr-20'
+                                                    : 'pr-8'
                                                 } bg-transparent text-xs uppercase ${
                                                   isRowPriority
                                                     ? 'font-extrabold text-red-600 dark:text-red-400'
                                                     : 'font-bold text-slate-900 dark:text-slate-100'
-                                                } outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
+                                                } placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
                                               />
-                                              {(hasVerifiedSeparator || hasRowContent) && (
-                                                <div className="absolute right-1 flex items-center gap-1">
-                                                  {hasVerifiedSeparator && (
-                                                    <span
-                                                      title={`Separador: ${r.separador}`}
-                                                      aria-label="Separador verificado"
-                                                      className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0 pointer-events-none"
-                                                    >
-                                                      <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                                    </span>
-                                                  )}
-                                                  {hasRowContent && (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => handleHistoryDraftClearRow(idx)}
-                                                      title={`Limpar linha ${r.pedido}`}
-                                                      aria-label={`Limpar linha ${r.pedido}`}
-                                                      className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
-                                                    >
-                                                      <Trash2 className="w-3 h-3" />
-                                                    </button>
-                                                  )}
-                                                </div>
-                                              )}
-                                            </div>
-                                          ) : (
-                                            <div className="flex items-center gap-1.5 min-w-0">
-                                              <span
-                                                className="truncate"
-                                                title={
-                                                  r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
-                                                  (historyDuplicateSeqs[idx] || 0) > 0
-                                                    ? r.cliente
-                                                    : undefined
-                                                }
-                                              >
-                                                {formatClienteDisplay(
-                                                  r.cliente,
-                                                  MAX_CLIENTE_DISPLAY_LENGTH,
-                                                  historyDuplicateSeqs[idx] || 0
+                                              <div className="absolute right-1 flex items-center gap-0.5">
+                                                {hasVerifiedSeparator && (
+                                                  <span
+                                                    title={`Separador: ${r.separador}`}
+                                                    aria-label="Separador verificado"
+                                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0 pointer-events-none"
+                                                  >
+                                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                                  </span>
                                                 )}
-                                              </span>
-                                              {hasVerifiedSeparator && (
-                                                <span
-                                                  title={`Separador: ${r.separador}`}
-                                                  aria-label="Separador verificado"
-                                                  className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
-                                                >
-                                                  <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                                </span>
-                                              )}
+                                                {r.cliente.trim() && focusedHistoryClientIdx !== idx && (
+                                                  <button
+                                                    type="button"
+                                                    tabIndex={-1}
+                                                    onClick={() => historyClientInputRefs.current[idx]?.focus()}
+                                                    title={`Editar nome do cliente pedido ${r.pedido}`}
+                                                    aria-label={`Editar nome do cliente pedido ${r.pedido}`}
+                                                    className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer"
+                                                  >
+                                                    <Pencil className="w-3 h-3" />
+                                                  </button>
+                                                )}
+                                                {hasRowContent && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => handleHistoryDraftClearRow(idx)}
+                                                    title={`Limpar linha ${r.pedido}`}
+                                                    aria-label={`Limpar linha ${r.pedido}`}
+                                                    className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                                  >
+                                                    <Trash2 className="w-3 h-3" />
+                                                  </button>
+                                                )}
+                                              </div>
                                             </div>
-                                          )}
+                                          ) : (() => {
+                                            const archivedNote = r.cliente.trim()
+                                              ? archivedShortageNoteByHistoryPedido.get(`${item.id}:${r.pedido}`) || null
+                                              : null;
+                                            return (
+                                              <div className="flex items-center gap-1.5 min-w-0">
+                                                {archivedNote && (
+                                                  <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                      handleOpenShortageModal(r.pedido, r.cliente, {
+                                                        historyId: item.id,
+                                                        dateKey: item.dateKey
+                                                      })
+                                                    }
+                                                    title={`Observação dos separadores: ${archivedNote.note}`}
+                                                    aria-label={`Ver observação do pedido ${r.pedido}`}
+                                                    className="relative inline-flex items-center justify-center w-5 h-5 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 shrink-0 cursor-pointer"
+                                                  >
+                                                    <MessageSquareWarning className="w-3 h-3" />
+                                                    <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
+                                                  </button>
+                                                )}
+                                                <span
+                                                  className="truncate"
+                                                  title={
+                                                    r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                                    (historyDuplicateSeqs[idx] || 0) > 0
+                                                      ? r.cliente
+                                                      : undefined
+                                                  }
+                                                >
+                                                  {formatClienteDisplay(
+                                                    r.cliente,
+                                                    MAX_CLIENTE_DISPLAY_LENGTH,
+                                                    historyDuplicateSeqs[idx] || 0
+                                                  )}
+                                                </span>
+                                                {hasVerifiedSeparator && (
+                                                  <span
+                                                    title={`Separador: ${r.separador}`}
+                                                    aria-label="Separador verificado"
+                                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
+                                                  >
+                                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                                  </span>
+                                                )}
+                                              </div>
+                                            );
+                                          })()}
                                         </td>
 
                                         {(() => {
@@ -3813,7 +4496,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
               {isAdmin
                 ? `Separadores salvos (${savedSeparators.length})`
-                : `Solicitar · Pedido #${orderData.rows[openSepPicker.index]?.pedido}`}
+                : `Solicitar · Pedido #${displayedOrderData.rows[openSepPicker.index]?.pedido}`}
             </span>
             {isAdmin && activePickerValue && (
               <button

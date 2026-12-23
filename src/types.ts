@@ -137,6 +137,8 @@ export interface DailyOrderRow {
   prioridade?: boolean;
 }
 
+export type OrderSheetStatus = 'aberto' | 'concluido';
+
 export interface DailyOrderControlData {
   dateKey: string;
   dateLabel: string;
@@ -144,12 +146,14 @@ export interface DailyOrderControlData {
   rows: DailyOrderRow[];
   updatedAt: string;
   updatedBy?: string;
+  status?: OrderSheetStatus;
 }
 
 export interface DailyOrderHistoryRecord extends DailyOrderControlData {
   id: string;
   archivedAt: string;
   filledCount: number;
+  status?: OrderSheetStatus;
 }
 
 export type OrderSeparatorRequestStatus = 'pendente' | 'aceito' | 'recusado' | 'cancelado';
@@ -157,6 +161,7 @@ export type OrderSeparatorRequestStatus = 'pendente' | 'aceito' | 'recusado' | '
 export interface OrderSeparatorRequest {
   id: string;
   dateKey: string;
+  historyId?: string;
   pedido: number;
   cliente: string;
   separador: string;
@@ -172,6 +177,7 @@ export const ORDER_SHORTAGE_NOTE_MAX_LENGTH = 200;
 export interface OrderShortageNote {
   id: string;
   dateKey: string;
+  historyId?: string;
   pedido: number;
   cliente: string;
   note: string;
