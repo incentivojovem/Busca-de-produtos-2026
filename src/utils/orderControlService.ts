@@ -233,7 +233,8 @@ function readLocalCurrent(): DailyOrderControlData | null {
       notaAnterior: String(parsed.notaAnterior ?? ''),
       rows: normalizeDailyOrderRows(parsed.rows),
       updatedAt: String(parsed.updatedAt || new Date().toISOString()),
-      updatedBy: parsed.updatedBy
+      ...(parsed.updatedBy ? { updatedBy: String(parsed.updatedBy) } : {}),
+      ...(parsed.status === 'aberto' || parsed.status === 'concluido' ? { status: parsed.status } : {})
     };
   } catch {
     return null;
@@ -317,7 +318,8 @@ function readLocalPublicArchived(): PublicArchivedCache {
 
 async function mirrorPublicArchivedToFirestoreIfAdmin(
   latestArchived: DailyOrderHistoryRecord | null,
-  activeOpenHistory: DailyOrderHistoryRecord | null
+  activeOpenHistory: DailyOrderHistoryRecord | null,
+  throwOnError = false
 ): Promise<void> {
   if (!auth.currentUser) return;
   try {
@@ -326,9 +328,62 @@ async function mirrorPublicArchivedToFirestoreIfAdmin(
       activeOpenHistory: activeOpenHistory || null,
       updatedAt: new Date().toISOString()
     });
-  } catch {
-    // non-blocking
+  } catch (err) {
+    if (throwOnError) {
+      throw err;
+    }
   }
+}
+
+interface OrderCurrentMemCache {
+  data: DailyOrderControlData;
+  rolledOverFrom: string | null;
+  separators?: string[];
+  requests?: OrderSeparatorRequest[];
+  shortageNotes?: OrderShortageNote[];
+  latestArchived?: DailyOrderHistoryRecord | null;
+  activeOpenHistory?: DailyOrderHistoryRecord | null;
+  archivedRequests?: OrderSeparatorRequest[];
+  archivedShortageNotes?: OrderShortageNote[];
+}
+
+function writeMemCurrentPreservingMeta(patch: Partial<OrderCurrentMemCache> & { data: DailyOrderControlData }): void {
+  const prev = memGet<OrderCurrentMemCache>(MEM_ORDER_CURRENT_KEY);
+  memSet(
+    MEM_ORDER_CURRENT_KEY,
+    {
+      ...(prev || {}),
+      ...patch,
+      rolledOverFrom: patch.rolledOverFrom !== undefined ? patch.rolledOverFrom : prev?.rolledOverFrom ?? null,
+      separators: patch.separators ?? prev?.separators ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
+      requests: patch.requests ?? prev?.requests ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
+      shortageNotes:
+        patch.shortageNotes ?? prev?.shortageNotes ?? memGet<OrderShortageNote[]>(MEM_ORDER_SHORTAGE_NOTES_KEY) ?? undefined
+    },
+    CACHE_TTL.ORDER_CONTROL_MS
+  );
+}
+
+function syncClienteIntoRequests(
+  list: OrderSeparatorRequest[],
+  rows: DailyOrderRow[]
+): OrderSeparatorRequest[] {
+  return list.map(r => {
+    const rowCliente = String(rows[r.pedido - 1]?.cliente ?? '').slice(0, 140).toUpperCase().trim();
+    if (!rowCliente || r.cliente === rowCliente) return r;
+    return { ...r, cliente: rowCliente };
+  });
+}
+
+function syncClienteIntoShortageNotes(
+  list: OrderShortageNote[],
+  rows: DailyOrderRow[]
+): OrderShortageNote[] {
+  return list.map(n => {
+    const rowCliente = String(rows[n.pedido - 1]?.cliente ?? '').slice(0, 140).toUpperCase().trim();
+    if (!rowCliente || n.cliente === rowCliente) return n;
+    return { ...n, cliente: rowCliente };
+  });
 }
 
 export function normalizeSeparatorName(raw: unknown): string {
@@ -479,6 +534,19 @@ async function clearStaleFirestoreRequestsIfAdmin(data: DailyOrderControlData): 
     });
     for (const reqItem of pendingToRemove) {
       await deleteDoc(doc(db, REQUESTS_COLLECTION, reqItem.id)).catch(() => undefined);
+    }
+    const pendingToUpdateCliente = reqs.filter(r => {
+      if (r.status !== 'pendente') return false;
+      const row = data.rows[r.pedido - 1];
+      const nextCliente = String(row?.cliente ?? '').slice(0, 140).toUpperCase().trim();
+      return Boolean(nextCliente && !row.separador.trim() && r.cliente !== nextCliente);
+    });
+    for (const reqItem of pendingToUpdateCliente) {
+      const nextCliente = String(data.rows[reqItem.pedido - 1]?.cliente ?? '').slice(0, 140).toUpperCase().trim();
+      await updateDoc(doc(db, REQUESTS_COLLECTION, reqItem.id), {
+        cliente: nextCliente,
+        updatedAt: serverTimestamp()
+      }).catch(() => undefined);
     }
   } catch {
     // non-blocking
@@ -978,9 +1046,22 @@ export async function saveCurrentOrderControl(payload: {
           notaAnterior: String(json.data.notaAnterior ?? ''),
           rows: normalizeDailyOrderRows(json.data.rows),
           updatedAt: String(json.data.updatedAt || new Date().toISOString()),
-          ...(json.data.updatedBy ? { updatedBy: String(json.data.updatedBy) } : {})
+          ...(json.data.updatedBy ? { updatedBy: String(json.data.updatedBy) } : {}),
+          ...(json.data.status === 'aberto' || json.data.status === 'concluido'
+            ? { status: json.data.status }
+            : {})
         };
         saveLocalCurrent(serverSaved);
+      }
+      if (Array.isArray(json?.requests) && serverSaved) {
+        const syncedServerReqs = sanitizeOrderRequestsList(json.requests, serverSaved.dateKey);
+        saveLocalRequests(syncedServerReqs, serverSaved.dateKey);
+        memSet(MEM_ORDER_REQUESTS_KEY, syncedServerReqs, CACHE_TTL.ORDER_CONTROL_MS);
+      }
+      if (Array.isArray(json?.shortageNotes) && serverSaved) {
+        const syncedServerNotes = sanitizeOrderShortageNotesList(json.shortageNotes, serverSaved.dateKey);
+        saveLocalShortageNotes(syncedServerNotes, serverSaved.dateKey);
+        memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, syncedServerNotes, CACHE_TTL.ORDER_CONTROL_MS);
       }
     }
   } catch (err: any) {
@@ -1004,7 +1085,10 @@ export async function saveCurrentOrderControl(payload: {
       notaAnterior: String(payload.notaAnterior ?? '').toUpperCase(),
       rows: normalizeDailyOrderRows(payload.rows),
       updatedAt: new Date().toISOString(),
-      ...(updaterEmail ? { updatedBy: updaterEmail } : {})
+      ...(updaterEmail ? { updatedBy: updaterEmail } : {}),
+      ...(payload.status === 'aberto' || payload.status === 'concluido'
+        ? { status: payload.status }
+        : {})
     };
     try {
       const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
@@ -1016,7 +1100,10 @@ export async function saveCurrentOrderControl(payload: {
             dateLabel: String(raw?.dateLabel || formatPtBrDateFromKey(todayKey)),
             notaAnterior: String(raw?.notaAnterior ?? ''),
             rows: normalizeDailyOrderRows(raw?.rows),
-            updatedAt: String(raw?.updatedAt || new Date().toISOString())
+            updatedAt: String(raw?.updatedAt || new Date().toISOString()),
+            ...(raw?.status === 'aberto' || raw?.status === 'concluido'
+              ? { status: raw.status }
+              : {})
           };
         }
       }
@@ -1036,46 +1123,59 @@ export async function saveCurrentOrderControl(payload: {
       notaAnterior: String(payload.notaAnterior ?? '').toUpperCase(),
       rows: normalizeDailyOrderRows(payload.rows),
       updatedAt: new Date().toISOString(),
-      ...(updaterEmail ? { updatedBy: updaterEmail } : {})
+      ...(updaterEmail ? { updatedBy: updaterEmail } : {}),
+      ...(payload.status === 'aberto' || payload.status === 'concluido'
+        ? { status: payload.status }
+        : {})
     };
   }
 
-  // Best-effort Firestore mirror (succeeds when updated firestore.rules are deployed)
+  // Persist to Firestore: required when Express backend is unavailable so public viewers see ADM edits;
+  // best-effort mirror when Express server already saved the canonical copy.
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID), effectiveData);
     await clearStaleFirestoreRequestsIfAdmin(effectiveData);
     await clearStaleFirestoreShortageNotesIfAdmin(effectiveData);
-  } catch {
-    // Non-blocking if firestore.rules hasn't been deployed yet on productsearch231
+  } catch (err: any) {
+    if (!serverSaved) {
+      const code = String(err?.code || '');
+      if (code === 'permission-denied') {
+        throw new Error(
+          'Permissão negada ao salvar alterações no banco público. Verifique as regras do Firebase e tente novamente.'
+        );
+      }
+      throw new Error('Não foi possível salvar as alterações para a página pública. Tente novamente.');
+    }
   }
 
-  const nextLocalRequests = readLocalRequests(effectiveData.dateKey).filter(r => {
-    if (r.status !== 'pendente') return true;
-    const row = effectiveData.rows[r.pedido - 1];
-    return Boolean(row && row.cliente.trim() && !row.separador.trim());
-  });
+  const nextLocalRequests = syncClienteIntoRequests(
+    readLocalRequests(effectiveData.dateKey).filter(r => {
+      if (r.status !== 'pendente') return true;
+      const row = effectiveData.rows[r.pedido - 1];
+      return Boolean(row && row.cliente.trim() && !row.separador.trim());
+    }),
+    effectiveData.rows
+  );
   saveLocalRequests(nextLocalRequests, effectiveData.dateKey);
   memSet(MEM_ORDER_REQUESTS_KEY, nextLocalRequests, CACHE_TTL.ORDER_CONTROL_MS);
 
-  const nextLocalShortageNotes = readLocalShortageNotes(effectiveData.dateKey).filter(n => {
-    const row = effectiveData.rows[n.pedido - 1];
-    return Boolean(row && row.cliente.trim());
-  });
+  const nextLocalShortageNotes = syncClienteIntoShortageNotes(
+    readLocalShortageNotes(effectiveData.dateKey).filter(n => {
+      const row = effectiveData.rows[n.pedido - 1];
+      return Boolean(row && row.cliente.trim());
+    }),
+    effectiveData.rows
+  );
   saveLocalShortageNotes(nextLocalShortageNotes, effectiveData.dateKey);
   memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, nextLocalShortageNotes, CACHE_TTL.ORDER_CONTROL_MS);
 
   saveLocalCurrent(effectiveData);
-  memSet(
-    MEM_ORDER_CURRENT_KEY,
-    {
-      data: effectiveData,
-      rolledOverFrom: null,
-      separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
-      requests: nextLocalRequests,
-      shortageNotes: nextLocalShortageNotes
-    },
-    CACHE_TTL.ORDER_CONTROL_MS
-  );
+  writeMemCurrentPreservingMeta({
+    data: effectiveData,
+    rolledOverFrom: null,
+    requests: nextLocalRequests,
+    shortageNotes: nextLocalShortageNotes
+  });
   notifyOrderControlBroadcast({
     data: effectiveData,
     requests: nextLocalRequests,
@@ -1352,6 +1452,8 @@ export async function updateOrderControlHistoryItem(payload: {
   history: DailyOrderHistoryRecord[];
   latestArchived?: DailyOrderHistoryRecord | null;
   activeOpenHistory?: DailyOrderHistoryRecord | null;
+  archivedRequests?: OrderSeparatorRequest[];
+  archivedShortageNotes?: OrderShortageNote[];
 }> {
   const token = await getIdTokenOrNull();
   if (!token) {
@@ -1389,6 +1491,8 @@ export async function updateOrderControlHistoryItem(payload: {
   let serverHistory: DailyOrderHistoryRecord[] | null = null;
   let serverLatestArchived: DailyOrderHistoryRecord | null | undefined;
   let serverActiveOpenHistory: DailyOrderHistoryRecord | null | undefined;
+  let serverArchivedRequests: OrderSeparatorRequest[] | undefined;
+  let serverArchivedShortageNotes: OrderShortageNote[] | undefined;
 
   try {
     const res = await tryProxyFetch(`/api/order-control/history/${encodeURIComponent(targetId)}`, {
@@ -1420,6 +1524,16 @@ export async function updateOrderControlHistoryItem(payload: {
         }
         serverLatestArchived = normalizeHistoryRecord(json.latestArchived);
         serverActiveOpenHistory = normalizeHistoryRecord(json.activeOpenHistory);
+        const exposedAfter = serverActiveOpenHistory || serverLatestArchived;
+        if (exposedAfter && Array.isArray(json.archivedRequests)) {
+          serverArchivedRequests = sanitizeOrderRequestsList(json.archivedRequests, exposedAfter.dateKey);
+        }
+        if (exposedAfter && Array.isArray(json.archivedShortageNotes)) {
+          serverArchivedShortageNotes = sanitizeOrderShortageNotesList(
+            json.archivedShortageNotes,
+            exposedAfter.dateKey
+          );
+        }
       } else if (!res.ok && res.status !== 404) {
         throw new Error(json?.error || 'Erro ao atualizar registro do histórico.');
       }
@@ -1454,11 +1568,19 @@ export async function updateOrderControlHistoryItem(payload: {
     ...(updaterEmail ? { updatedBy: updaterEmail } : {})
   };
 
-  // Best-effort Firestore mirror
+  // Persist to Firestore: required when backend API is unavailable so public viewers see archived edits
   try {
     await setDoc(doc(db, HISTORY_COLLECTION, targetId), effectiveItem, { merge: true });
-  } catch {
-    // Non-blocking if firestore.rules hasn't been deployed yet
+  } catch (err: any) {
+    if (!serverItem) {
+      const code = String(err?.code || '');
+      if (code === 'permission-denied') {
+        throw new Error(
+          'Permissão negada ao atualizar a planilha arquivada no banco. Verifique as regras do Firebase.'
+        );
+      }
+      throw new Error('Não foi possível salvar as alterações da planilha arquivada. Tente novamente.');
+    }
   }
 
   const nextHistory: DailyOrderHistoryRecord[] = (
@@ -1484,15 +1606,52 @@ export async function updateOrderControlHistoryItem(payload: {
     serverActiveOpenHistory !== undefined
       ? serverActiveOpenHistory
       : nextHistory.find(h => h.status === 'aberto') || null;
+  const exposed = activeOpenHistory || latestArchived;
+  const isExposedTarget = Boolean(
+    latestArchived?.id === targetId || activeOpenHistory?.id === targetId
+  );
+
+  const prevArch = readLocalPublicArchived();
+  const nextArchivedRequests = serverArchivedRequests
+    ? serverArchivedRequests
+    : exposed?.id === targetId && Array.isArray(prevArch.archivedRequests)
+    ? syncClienteIntoRequests(prevArch.archivedRequests, effectiveItem.rows)
+    : prevArch.archivedRequests;
+  const nextArchivedShortageNotes = serverArchivedShortageNotes
+    ? serverArchivedShortageNotes
+    : exposed?.id === targetId && Array.isArray(prevArch.archivedShortageNotes)
+    ? syncClienteIntoShortageNotes(prevArch.archivedShortageNotes, effectiveItem.rows)
+    : prevArch.archivedShortageNotes;
 
   saveLocalHistory(nextHistory);
   memSet(MEM_ORDER_HISTORY_KEY, nextHistory, CACHE_TTL.ORDER_HISTORY_MS);
-  const prevArch = readLocalPublicArchived();
-  saveLocalPublicArchived({ ...prevArch, latestArchived, activeOpenHistory });
-  void mirrorPublicArchivedToFirestoreIfAdmin(latestArchived, activeOpenHistory);
-  notifyOrderControlBroadcast({ latestArchived, activeOpenHistory });
+  saveLocalPublicArchived({
+    ...prevArch,
+    latestArchived,
+    activeOpenHistory,
+    ...(nextArchivedRequests ? { archivedRequests: nextArchivedRequests } : {}),
+    ...(nextArchivedShortageNotes ? { archivedShortageNotes: nextArchivedShortageNotes } : {})
+  });
+  await mirrorPublicArchivedToFirestoreIfAdmin(
+    latestArchived,
+    activeOpenHistory,
+    !serverItem && isExposedTarget
+  );
+  notifyOrderControlBroadcast({
+    latestArchived,
+    activeOpenHistory,
+    ...(nextArchivedRequests ? { archivedRequests: nextArchivedRequests } : {}),
+    ...(nextArchivedShortageNotes ? { archivedShortageNotes: nextArchivedShortageNotes } : {})
+  });
 
-  return { item: effectiveItem, history: nextHistory, latestArchived, activeOpenHistory };
+  return {
+    item: effectiveItem,
+    history: nextHistory,
+    latestArchived,
+    activeOpenHistory,
+    ...(nextArchivedRequests ? { archivedRequests: nextArchivedRequests } : {}),
+    ...(nextArchivedShortageNotes ? { archivedShortageNotes: nextArchivedShortageNotes } : {})
+  };
 }
 
 export async function setOrderControlHistoryStatus(payload: {
@@ -1595,7 +1754,7 @@ export async function setOrderControlHistoryStatus(payload: {
   memSet(MEM_ORDER_HISTORY_KEY, nextHistory, CACHE_TTL.ORDER_HISTORY_MS);
   const prevArch = readLocalPublicArchived();
   saveLocalPublicArchived({ ...prevArch, latestArchived, activeOpenHistory });
-  void mirrorPublicArchivedToFirestoreIfAdmin(latestArchived, activeOpenHistory);
+  await mirrorPublicArchivedToFirestoreIfAdmin(latestArchived, activeOpenHistory, !serverItem);
   notifyOrderControlBroadcast({ latestArchived, activeOpenHistory });
 
   return { item: effectiveItem, history: nextHistory, latestArchived, activeOpenHistory };
@@ -1679,7 +1838,10 @@ export async function registerClientInOrderControl(payload: {
           notaAnterior: String(json.data.notaAnterior ?? ''),
           rows: normalizeDailyOrderRows(json.data.rows),
           updatedAt: String(json.data.updatedAt || new Date().toISOString()),
-          ...(json.data.updatedBy ? { updatedBy: String(json.data.updatedBy) } : {})
+          ...(json.data.updatedBy ? { updatedBy: String(json.data.updatedBy) } : {}),
+          ...(json.data.status === 'aberto' || json.data.status === 'concluido'
+            ? { status: json.data.status }
+            : {})
         };
 
         try {
@@ -1688,15 +1850,10 @@ export async function registerClientInOrderControl(payload: {
           // non-blocking Firestore mirror
         }
         saveLocalCurrent(normalizedData);
-        memSet(
-          MEM_ORDER_CURRENT_KEY,
-          {
-            data: normalizedData,
-            rolledOverFrom: null,
-            separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined
-          },
-          CACHE_TTL.ORDER_CONTROL_MS
-        );
+        writeMemCurrentPreservingMeta({
+          data: normalizedData,
+          rolledOverFrom: null
+        });
         notifyOrderControlBroadcast({ data: normalizedData });
 
         return {
@@ -2333,7 +2490,7 @@ export async function resolveOrderSeparationRequest(payload: {
       }
       if (nextLatest?.id === historyId) nextLatest = effectiveHistoryItem;
       if (nextOpen?.id === historyId) nextOpen = effectiveHistoryItem;
-      void mirrorPublicArchivedToFirestoreIfAdmin(nextLatest, nextOpen);
+      await mirrorPublicArchivedToFirestoreIfAdmin(nextLatest, nextOpen);
     }
 
     saveLocalPublicArchived({
@@ -2691,18 +2848,17 @@ export function subscribeToOrderControlUpdates(options: {
           : undefined;
         if (nextData) {
           saveLocalCurrent(nextData);
-          memSet(
-            MEM_ORDER_CURRENT_KEY,
-            {
-              data: nextData,
-              rolledOverFrom: evt.data.rolledOverFrom || null,
-              separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
-              requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
-              shortageNotes:
-                nextNotes ?? memGet<OrderShortageNote[]>(MEM_ORDER_SHORTAGE_NOTES_KEY) ?? undefined
-            },
-            CACHE_TTL.ORDER_CONTROL_MS
-          );
+          writeMemCurrentPreservingMeta({
+            data: nextData,
+            rolledOverFrom: evt.data.rolledOverFrom || null,
+            ...(nextSeps ? { separators: nextSeps } : {}),
+            ...(nextReqs ? { requests: nextReqs } : {}),
+            ...(nextNotes ? { shortageNotes: nextNotes } : {}),
+            ...(nextLatestArchived !== undefined ? { latestArchived: nextLatestArchived } : {}),
+            ...(nextActiveOpen !== undefined ? { activeOpenHistory: nextActiveOpen } : {}),
+            ...(nextArchivedReqs ? { archivedRequests: nextArchivedReqs } : {}),
+            ...(nextArchivedNotes ? { archivedShortageNotes: nextArchivedNotes } : {})
+          });
         }
         if (nextSeps) {
           saveLocalSeparators(nextSeps);
@@ -2888,17 +3044,10 @@ export function subscribeToOrderControlUpdates(options: {
         }>(MEM_ORDER_CURRENT_KEY);
         if (!cached?.data?.updatedAt || nextData.updatedAt >= cached.data.updatedAt) {
           saveLocalCurrent(nextData);
-          memSet(
-            MEM_ORDER_CURRENT_KEY,
-            {
-              data: nextData,
-              rolledOverFrom: null,
-              separators: memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
-              requests: memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
-              shortageNotes: memGet<OrderShortageNote[]>(MEM_ORDER_SHORTAGE_NOTES_KEY) ?? undefined
-            },
-            CACHE_TTL.ORDER_CONTROL_MS
-          );
+          writeMemCurrentPreservingMeta({
+            data: nextData,
+            rolledOverFrom: null
+          });
         }
         options.onUpdate({
           data: nextData,

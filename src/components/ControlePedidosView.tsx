@@ -245,6 +245,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   const dirtyRef = useRef(false);
   const savingRef = useRef(false);
+  const hasLoadedRemoteRef = useRef(false);
+  const flushAfterSaveRef = useRef(false);
   const pendingOpsRef = useRef<OrderControlPatchOp[]>([]);
   const sseConnectedRef = useRef(false);
   const latestDataRef = useRef<DailyOrderControlData>(orderData);
@@ -281,6 +283,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       setErrorMessage(null);
       try {
         const res = await fetchCurrentOrderControl({ isAdmin, forceRefresh });
+        hasLoadedRemoteRef.current = true;
         if (!dirtyRef.current || res.rolledOverFrom) {
           setOrderData(res.data);
           dirtyRef.current = false;
@@ -330,21 +333,24 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   );
 
   useEffect(() => {
-    loadCurrent(false);
-  }, [loadCurrent]);
+    loadCurrent(false, !isAdmin);
+  }, [loadCurrent, isAdmin]);
 
   // Real-time live sync across tabs & devices (BroadcastChannel + SSE + Firestore onSnapshot)
   useEffect(() => {
     const mergeIncoming = (incoming: DailyOrderControlData, rolledOverFrom?: string | null) => {
       const current = latestDataRef.current;
+      const isInitialSnapshot = !hasLoadedRemoteRef.current;
       const isNewerDay = Boolean(incoming.dateKey && current?.dateKey && incoming.dateKey !== current.dateKey);
       const isNewerTs =
+        isInitialSnapshot ||
         !current?.updatedAt ||
         !incoming.updatedAt ||
         incoming.updatedAt > current.updatedAt ||
         isNewerDay;
 
       if (!isNewerTs && !rolledOverFrom) return;
+      hasLoadedRemoteRef.current = true;
 
       if (rolledOverFrom || isNewerDay) {
         if (saveTimerRef.current) {
@@ -414,10 +420,26 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           setShortageNotes([]);
         }
         if (nextLatestArchived !== undefined) {
-          setLatestArchived(nextLatestArchived);
+          setLatestArchived(prev => {
+            if (!nextLatestArchived || !prev || prev.id !== nextLatestArchived.id) {
+              return nextLatestArchived;
+            }
+            if (!prev.updatedAt || !nextLatestArchived.updatedAt || nextLatestArchived.updatedAt >= prev.updatedAt) {
+              return nextLatestArchived;
+            }
+            return prev;
+          });
         }
         if (nextActiveOpen !== undefined) {
-          setActiveOpenHistory(nextActiveOpen);
+          setActiveOpenHistory(prev => {
+            if (!nextActiveOpen || !prev || prev.id !== nextActiveOpen.id) {
+              return nextActiveOpen;
+            }
+            if (!prev.updatedAt || !nextActiveOpen.updatedAt || nextActiveOpen.updatedAt >= prev.updatedAt) {
+              return nextActiveOpen;
+            }
+            return prev;
+          });
         }
         if (Array.isArray(nextArchivedReqs)) {
           setArchivedRequests(nextArchivedReqs);
@@ -573,6 +595,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       } finally {
         savingRef.current = false;
         setSaving(false);
+        if (flushAfterSaveRef.current && pendingOpsRef.current.length > 0) {
+          flushAfterSaveRef.current = false;
+          const nextOps = pendingOpsRef.current;
+          pendingOpsRef.current = [];
+          const nextPatch: OrderControlPatch =
+            nextOps.length === 1 ? nextOps[0] : { type: 'batch', ops: nextOps };
+          void persistNow(latestDataRef.current, false, nextPatch);
+        } else {
+          flushAfterSaveRef.current = false;
+        }
       }
     },
     [isAdmin, onToast]
@@ -618,8 +650,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      if (pendingOpsRef.current.length === 0) return;
+      if (savingRef.current) {
+        flushAfterSaveRef.current = true;
+        return;
+      }
       const ops = pendingOpsRef.current;
-      if (ops.length === 0) return;
       pendingOpsRef.current = [];
       const patch: OrderControlPatch = ops.length === 1 ? ops[0] : { type: 'batch', ops };
       await persistNow(latestDataRef.current, showToastOnSuccess, patch);
@@ -1327,6 +1363,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       }
       if ('activeOpenHistory' in res && res.activeOpenHistory !== undefined) {
         setActiveOpenHistory(res.activeOpenHistory);
+      }
+      if (Array.isArray(res.archivedRequests)) {
+        setArchivedRequests(res.archivedRequests);
+      }
+      if (Array.isArray(res.archivedShortageNotes)) {
+        setArchivedShortageNotes(res.archivedShortageNotes);
       }
       setExpandedHistoryId(res.item.id);
       handleCancelEditHistory();
@@ -2565,6 +2607,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     const isBusy = resolvingPedido === reqItem.pedido || resolvingPedido === 'all';
                     const sepColor = getSeparatorColor(reqItem.separador);
                     const reqDupSeq = clientDuplicateSeqs[reqItem.pedido - 1] || 0;
+                    const liveReqCliente =
+                      displayedOrderData.rows[reqItem.pedido - 1]?.cliente?.trim() || reqItem.cliente;
                     return (
                       <div
                         key={reqItem.id}
@@ -2575,13 +2619,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         </span>
                         <span
                           title={
-                            reqDupSeq > 0 || reqItem.cliente.length > 20
-                              ? reqItem.cliente
+                            reqDupSeq > 0 || liveReqCliente.length > 20
+                              ? liveReqCliente
                               : undefined
                           }
                           className="font-bold uppercase text-slate-700 dark:text-slate-200 truncate max-w-[160px]"
                         >
-                          {formatClienteDisplay(reqItem.cliente, 20, reqDupSeq)}
+                          {formatClienteDisplay(liveReqCliente, 20, reqDupSeq)}
                         </span>
                         <span className="text-slate-400 shrink-0">→</span>
                         <span
@@ -4207,7 +4251,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         #{reqItem.pedido}
                                       </span>
                                       <span className="font-bold uppercase text-slate-700 dark:text-slate-200 truncate max-w-[140px]">
-                                        {reqItem.cliente}
+                                        {item.rows[reqItem.pedido - 1]?.cliente?.trim() || reqItem.cliente}
                                       </span>
                                       <span className="text-slate-400">→</span>
                                       <span

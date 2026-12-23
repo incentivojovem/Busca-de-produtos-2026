@@ -1582,6 +1582,38 @@ function removeShortageNotesForPedidos(
   });
 }
 
+function syncRowClienteInRelatedRecords(
+  store: OrderControlStore,
+  rows: ServerOrderRow[],
+  dateKey?: string,
+  historyId?: string
+): void {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const clienteByPedido = new Map<number, string>();
+  for (const r of rows) {
+    const clean = String(r.cliente ?? '').slice(0, 140).toUpperCase().trim();
+    if (clean) clienteByPedido.set(r.pedido, clean);
+  }
+  const matchesTarget = (item: { dateKey: string; historyId?: string }) =>
+    historyId
+      ? item.historyId === historyId
+      : Boolean(!item.historyId && (!dateKey || item.dateKey === dateKey));
+
+  store.requests = store.requests.map(reqItem => {
+    if (!matchesTarget(reqItem)) return reqItem;
+    const updatedCliente = clienteByPedido.get(reqItem.pedido);
+    if (!updatedCliente || reqItem.cliente === updatedCliente) return reqItem;
+    return { ...reqItem, cliente: updatedCliente };
+  });
+
+  store.shortageNotes = store.shortageNotes.map(noteItem => {
+    if (!matchesTarget(noteItem)) return noteItem;
+    const updatedCliente = clienteByPedido.get(noteItem.pedido);
+    if (!updatedCliente || noteItem.cliente === updatedCliente) return noteItem;
+    return { ...noteItem, cliente: updatedCliente };
+  });
+}
+
 function splitCurrentAndArchivedItems<T extends { dateKey: string; historyId?: string }>(
   items: T[],
   currentDateKey: string,
@@ -2718,6 +2750,9 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
         };
       }
 
+      // Keep related requests/notes aligned with manually edited client descriptions
+      syncRowClienteInRelatedRecords(store, store.current.rows, todayKey);
+
       // Clear stale pending requests and shortage notes for cleared rows (current day only)
       const pedidosToClearReq: number[] = [];
       const pedidosToClearNote: number[] = [];
@@ -3019,6 +3054,9 @@ app.put('/api/order-control/history/:id', async (req: Request, res: Response) =>
             : n
         );
       }
+
+      // Keep related requests/notes aligned with manually edited client descriptions
+      syncRowClienteInRelatedRecords(store, nextRows, nextDateKey, targetId);
 
       // Clear stale pending requests and shortage notes for cleared rows of this archived sheet
       const pedidosToClearReq: number[] = [];
