@@ -16,7 +16,7 @@ export interface RegisterClientTarget {
 interface RegisterOrderModalProps {
   target: RegisterClientTarget | null;
   onClose: () => void;
-  onSuccess: (assignedPedido: number, clienteText: string) => void;
+  onSuccess: (assignedPedido: number, clienteText: string, savedData?: DailyOrderControlData) => void;
   title?: string;
   confirmLabel?: string;
   submittingLabel?: string;
@@ -140,7 +140,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
         name: target.name,
         separador
       });
-      onSuccess(res.assignedPedido, res.clienteText);
+      onSuccess(res.assignedPedido, res.clienteText, res.data);
     } catch (err: any) {
       setError(err?.message || 'Não foi possível registrar na lista.');
     } finally {

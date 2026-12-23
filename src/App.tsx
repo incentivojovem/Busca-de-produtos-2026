@@ -9,7 +9,8 @@ import {
   UserAccessMode,
   SupportMessageRecord,
   DeliveryRoute,
-  DeliveryDeparturePoint
+  DeliveryDeparturePoint,
+  DailyOrderControlData
 } from './types';
 import {
   scoreRow,
@@ -58,7 +59,7 @@ import { PrintModal } from './components/PrintModal';
 import { RecordModal } from './components/RecordModal';
 import { OsintTool } from './components/OsintTool';
 import { IdentificacaoView } from './components/IdentificacaoView';
-import { ControlePedidosView } from './components/ControlePedidosView';
+import { ControlePedidosView, SmartClientSearchConfig } from './components/ControlePedidosView';
 import { RotasEntregaView } from './components/RotasEntregaView';
 import { SupportModal, SupportModalTab, parseSupportDoc } from './components/SupportModal';
 import { RegisterOrderModal, RegisterClientTarget } from './components/RegisterOrderModal';
@@ -174,6 +175,11 @@ export default function App() {
   const [currentPrint, setCurrentPrint] = useState<ClientPrintFields | null>(null);
   const [registerTarget, setRegisterTarget] = useState<RegisterClientTarget | null>(null);
   const [pendingHybridPrint, setPendingHybridPrint] = useState<ClientPrintFields | null>(null);
+  const [orderControlExternalData, setOrderControlExternalData] = useState<{
+    data: DailyOrderControlData;
+    seq: number;
+  } | null>(null);
+  const [pedidosSearchClearSignal, setPedidosSearchClearSignal] = useState(0);
   const [showRecordModal, setShowRecordModal] = useState(false);
   const [editingClientRowForModal, setEditingClientRowForModal] = useState<DataRow | null>(null);
   const [deliveryRoutes, setDeliveryRoutes] = useState<DeliveryRoute[]>([]);
@@ -1073,9 +1079,14 @@ export default function App() {
     return list;
   }, [clients, prodHeaders, clientHeaders]);
 
-  // Automatic return to Smart Search after printing a client complete
+  // Automatic return to Smart Search after printing a client (or stay on Controle de Pedidos when printing there)
   const handlePrintSuccess = useCallback(() => {
     setCurrentPrint(null);
+    if (publicPedidosRoute || activeNavTab === 'controle_pedidos') {
+      setPedidosSearchClearSignal(prev => prev + 1);
+      showToast('Ficha impressa com sucesso!');
+      return;
+    }
     setActiveNavTab('search');
     setSearchQuery('');
     setResults([]);
@@ -1086,7 +1097,7 @@ export default function App() {
     setTimeout(() => {
       searchInputRef.current?.focus();
     }, 150);
-  }, [showToast]);
+  }, [showToast, publicPedidosRoute, activeNavTab]);
 
   // Keyboard navigation
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -1415,6 +1426,26 @@ export default function App() {
           onGoToLogin={!currentUser ? () => closePublicPedidosPage() : undefined}
           onToast={showToast}
           clientSuggestions={currentUser?.isAdmin ? clientSuggestionNames : []}
+          smartClientSearch={
+            currentUser?.isAdmin && !isOsintOnly
+              ? ({
+                  clients,
+                  clientHeaders,
+                  prodHeaders,
+                  recentClients,
+                  onClearRecent: clearRecentClients,
+                  onSaveRecentClient: saveRecentClient,
+                  onCopyCode: copyCode,
+                  onCopyCnpj: copyCnpj,
+                  onRegisterClient: setRegisterTarget,
+                  onPrintClient: openPrint,
+                  onAddClientToRoute: handleAddClientToRoute,
+                  isClientInActiveRoute,
+                  clearSignal: pedidosSearchClearSignal
+                } satisfies SmartClientSearchConfig)
+              : undefined
+          }
+          externalOrderData={orderControlExternalData}
         />
       ) : !currentUser ? (
         <LoginView
@@ -1956,6 +1987,26 @@ export default function App() {
                 }}
                 onToast={showToast}
                 clientSuggestions={clientSuggestionNames}
+                smartClientSearch={
+                  !isOsintOnly
+                    ? ({
+                        clients,
+                        clientHeaders,
+                        prodHeaders,
+                        recentClients,
+                        onClearRecent: clearRecentClients,
+                        onSaveRecentClient: saveRecentClient,
+                        onCopyCode: copyCode,
+                        onCopyCnpj: copyCnpj,
+                        onRegisterClient: setRegisterTarget,
+                        onPrintClient: openPrint,
+                        onAddClientToRoute: handleAddClientToRoute,
+                        isClientInActiveRoute,
+                        clearSignal: pedidosSearchClearSignal
+                      } satisfies SmartClientSearchConfig)
+                    : undefined
+                }
+                externalOrderData={orderControlExternalData}
               />
             </main>
           )}
@@ -2041,10 +2092,21 @@ export default function App() {
             setRegisterTarget(null);
             setPendingHybridPrint(null);
           }}
-          onSuccess={async (assignedPedido, clienteText) => {
+          onSuccess={async (assignedPedido, clienteText, savedData) => {
             const cardToPrint = pendingHybridPrint;
             setRegisterTarget(null);
             setPendingHybridPrint(null);
+
+            if (savedData) {
+              setOrderControlExternalData(prev => ({
+                data: savedData,
+                seq: (prev?.seq ?? 0) + 1
+              }));
+            }
+
+            if (publicPedidosRoute || activeNavTab === 'controle_pedidos') {
+              setPedidosSearchClearSignal(prev => prev + 1);
+            }
 
             if (cardToPrint) {
               showToast(`Pedido Nº ${assignedPedido} registrado: ${clienteText}. Abrindo impressão...`);

@@ -30,10 +30,13 @@ import {
   ListChecks,
   UserMinus,
   MessageSquareWarning,
-  CheckCircle2
+  CheckCircle2,
+  Route as RouteIcon
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
 import {
+  DataRow,
+  SearchResultItem,
   DailyOrderControlData,
   DailyOrderHistoryRecord,
   DailyOrderRow,
@@ -42,7 +45,14 @@ import {
   OrderShortageNote,
   ORDER_SHORTAGE_NOTE_MAX_LENGTH
 } from '../types';
-import { getControlePedidosPublicUrl } from '../utils/searchEngine';
+import {
+  getControlePedidosPublicUrl,
+  getClientCode,
+  getName,
+  clientExtras,
+  highlightText,
+  scoreRow
+} from '../utils/searchEngine';
 import {
   fetchCurrentOrderControl,
   saveCurrentOrderControl,
@@ -71,6 +81,32 @@ import {
   OrderControlPatchOp
 } from '../utils/orderControlService';
 
+export interface RecentClientSearchEntry {
+  key: string;
+  code: string;
+  name: string;
+  fantasia?: string;
+  cnpj?: string;
+  bairro?: string;
+  record: DataRow;
+}
+
+export interface SmartClientSearchConfig {
+  clients: DataRow[];
+  clientHeaders: string[];
+  prodHeaders: string[];
+  recentClients: RecentClientSearchEntry[];
+  onClearRecent: () => void;
+  onSaveRecentClient: (record: DataRow) => void;
+  onCopyCode: (item: SearchResultItem) => void;
+  onCopyCnpj: (cnpjValue?: string | null) => void;
+  onRegisterClient: (target: { code: string; name: string }) => void;
+  onPrintClient: (item: { record: DataRow }) => void;
+  onAddClientToRoute: (record: DataRow) => void;
+  isClientInActiveRoute: (record: DataRow) => boolean;
+  clearSignal?: number;
+}
+
 interface ControlePedidosViewProps {
   isAdmin: boolean;
   isPublicRoute?: boolean;
@@ -81,6 +117,8 @@ interface ControlePedidosViewProps {
   onGoToLogin?: () => void;
   onToast?: (msg: string) => void;
   clientSuggestions?: string[];
+  smartClientSearch?: SmartClientSearchConfig;
+  externalOrderData?: { data: DailyOrderControlData; seq: number } | null;
 }
 
 type ViewTab = 'lista' | 'historico';
@@ -125,7 +163,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   onBack,
   onGoToLogin,
   onToast,
-  clientSuggestions = []
+  clientSuggestions = [],
+  smartClientSearch,
+  externalOrderData = null
 }) => {
   const [orderData, setOrderData] = useState<DailyOrderControlData>(() => createBlankDailyOrderData());
   const [loading, setLoading] = useState<boolean>(true);
@@ -136,6 +176,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   const [activeSubTab, setActiveSubTab] = useState<ViewTab>('lista');
   const [searchTerm, setSearchTerm] = useState('');
+  const [smartDropdownOpen, setSmartDropdownOpen] = useState(false);
+  const [smartFocusedIndex, setSmartFocusedIndex] = useState(-1);
+  const smartSearchWrapRef = useRef<HTMLDivElement>(null);
+  const smartSearchInputRef = useRef<HTMLInputElement>(null);
+  const lastExternalSeqRef = useRef<number>(0);
+  const lastClearSignalRef = useRef<number>(smartClientSearch?.clearSignal ?? 0);
   const [rowFilter, setRowFilter] = useState<RowFilter>('all');
   const [isHeaderExpanded, setIsHeaderExpanded] = useState<boolean>(() => {
     try {
@@ -454,6 +500,53 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       unsubscribe();
     };
   }, [isAdmin]);
+
+  // Immediately reflect same-tab order registrations (from smart search / print modal)
+  useEffect(() => {
+    if (!externalOrderData || externalOrderData.seq === lastExternalSeqRef.current) return;
+    lastExternalSeqRef.current = externalOrderData.seq;
+    const incoming = externalOrderData.data;
+    if (!incoming) return;
+    hasLoadedRemoteRef.current = true;
+    if (pendingOpsRef.current.length > 0) {
+      const merged = applyOrderControlPatch(incoming, {
+        type: 'batch',
+        ops: pendingOpsRef.current
+      });
+      setOrderData(merged);
+    } else {
+      setOrderData(incoming);
+      if (!savingRef.current) {
+        dirtyRef.current = false;
+        setSaveState('saved');
+      }
+    }
+  }, [externalOrderData]);
+
+  // Close smart client search dropdown when clicking outside
+  useEffect(() => {
+    if (!smartDropdownOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (smartSearchWrapRef.current && !smartSearchWrapRef.current.contains(e.target as Node)) {
+        setSmartDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [smartDropdownOpen]);
+
+  // Clear and refocus smart search bar after print/register completes on this page
+  useEffect(() => {
+    const sig = smartClientSearch?.clearSignal ?? 0;
+    if (sig === lastClearSignalRef.current) return;
+    lastClearSignalRef.current = sig;
+    setSearchTerm('');
+    setSmartFocusedIndex(-1);
+    setSmartDropdownOpen(false);
+    setTimeout(() => {
+      smartSearchInputRef.current?.focus();
+    }, 120);
+  }, [smartClientSearch?.clearSignal]);
 
   // Automatic midnight 00h check & fallback polling when SSE is disconnected (paused when tab is hidden)
   useEffect(() => {
@@ -1841,6 +1934,85 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       });
   }, [displayedOrderData.rows, rowFilter, searchTerm, pendingRequestByPedido]);
 
+  const smartSearchEnabled = Boolean(isAdmin && smartClientSearch);
+
+  const smartClientResults = useMemo<SearchResultItem[]>(() => {
+    if (!smartSearchEnabled || !smartClientSearch) return [];
+    const qTrim = searchTerm.trim();
+    if (!qTrim) return [];
+    const out: SearchResultItem[] = [];
+    smartClientSearch.clients.forEach(r => {
+      const x = scoreRow(r, 'clientes', qTrim);
+      if (x) out.push(x);
+    });
+    return out.sort((a, b) => b.score - a.score);
+  }, [smartSearchEnabled, smartClientSearch, searchTerm]);
+
+  const handleSmartSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!smartSearchEnabled || !smartClientSearch) return;
+    const recentList = smartClientSearch.recentClients;
+    const showingRecent = !searchTerm.trim() && smartDropdownOpen && recentList.length > 0;
+    const top = smartClientResults.slice(0, 6);
+    const listLen = showingRecent ? recentList.length : top.length;
+
+    if (e.key === 'ArrowDown' && listLen) {
+      e.preventDefault();
+      setSmartDropdownOpen(true);
+      setSmartFocusedIndex(prev => (prev + 1) % listLen);
+    } else if (e.key === 'ArrowUp' && listLen) {
+      e.preventDefault();
+      setSmartDropdownOpen(true);
+      setSmartFocusedIndex(prev => (prev <= 0 ? listLen - 1 : prev - 1));
+    } else if (e.key === 'Escape') {
+      setSmartDropdownOpen(false);
+    } else if (e.key === 'Enter' && (smartDropdownOpen || searchTerm.trim())) {
+      if (showingRecent) {
+        e.preventDefault();
+        const picked = recentList[smartFocusedIndex >= 0 ? smartFocusedIndex : 0];
+        if (picked) {
+          const liveRecord =
+            smartClientSearch.clients.find(
+              c =>
+                (picked.record._docId && String(c._docId) === String(picked.record._docId)) ||
+                (picked.code && getClientCode(c, smartClientSearch.clientHeaders) === picked.code)
+            ) || picked.record;
+          setSmartDropdownOpen(false);
+          smartClientSearch.onPrintClient({ record: liveRecord });
+        }
+        return;
+      }
+
+      const digits = searchTerm.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+      const exact = smartClientSearch.clients.find(r => {
+        const code = getClientCode(r, smartClientSearch.clientHeaders)
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+        const cnpj = (r['CNPJ'] || '')
+          .toString()
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '');
+        return digits && (digits === code || digits === cnpj);
+      });
+
+      if (exact) {
+        e.preventDefault();
+        setSmartDropdownOpen(false);
+        smartClientSearch.onPrintClient({ record: exact });
+        return;
+      }
+
+      if (smartFocusedIndex >= 0 && top[smartFocusedIndex]) {
+        e.preventDefault();
+        setSmartDropdownOpen(false);
+        smartClientSearch.onPrintClient(top[smartFocusedIndex]);
+      } else if (top[0] && smartDropdownOpen) {
+        e.preventDefault();
+        setSmartDropdownOpen(false);
+        smartClientSearch.onPrintClient(top[0]);
+      }
+    }
+  };
+
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
     if (!q) return historyList;
@@ -2273,25 +2445,459 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 isAdmin ? 'pt-3 border-t border-slate-100 dark:border-slate-800' : ''
               }`}
             >
-              <div className="relative w-full md:flex-1 md:max-w-md min-w-0">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={searchTerm}
-                  onChange={e => setSearchTerm(e.target.value)}
-                  placeholder="Buscar pedido, cliente, separador..."
-                  className="w-full h-9 pl-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition"
-                />
-                {searchTerm && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchTerm('')}
-                    aria-label="Limpar busca"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
+              <div
+                ref={smartSearchWrapRef}
+                className={`relative w-full md:flex-1 min-w-0 ${
+                  smartSearchEnabled ? 'md:max-w-xl z-30' : 'md:max-w-md'
+                }`}
+              >
+                <div className="relative">
+                  <Search
+                    className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none ${
+                      smartSearchEnabled
+                        ? 'text-blue-600 dark:text-blue-400'
+                        : 'text-slate-400'
+                    }`}
+                  />
+                  <input
+                    ref={smartSearchInputRef}
+                    type="text"
+                    autoComplete="off"
+                    value={searchTerm}
+                    onChange={e => {
+                      const val = e.target.value;
+                      setSearchTerm(val);
+                      if (smartSearchEnabled) {
+                        setSmartFocusedIndex(-1);
+                        setSmartDropdownOpen(Boolean(val.trim()) || (smartClientSearch?.recentClients.length ?? 0) > 0);
+                      }
+                    }}
+                    onKeyDown={handleSmartSearchKeyDown}
+                    onClick={() => {
+                      if (!smartSearchEnabled || !smartClientSearch) return;
+                      if (searchTerm.trim()) {
+                        setSmartDropdownOpen(true);
+                      } else if (smartClientSearch.recentClients.length > 0) {
+                        setSmartFocusedIndex(-1);
+                        setSmartDropdownOpen(true);
+                      }
+                    }}
+                    onFocus={() => {
+                      if (!smartSearchEnabled) return;
+                      if (searchTerm.trim()) {
+                        setSmartDropdownOpen(true);
+                      }
+                    }}
+                    placeholder={
+                      smartSearchEnabled
+                        ? 'Pesquisar cliente (imprimir/registrar), código, CNPJ, pedido ou separador...'
+                        : 'Buscar pedido, cliente, separador...'
+                    }
+                    className={`w-full pl-9 outline-none transition ${
+                      smartSearchEnabled
+                        ? 'h-10 pr-20 rounded-xl border border-blue-300 dark:border-blue-500/60 bg-white dark:bg-slate-900 text-xs sm:text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 shadow-xs shadow-blue-500/10 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15'
+                        : 'h-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500'
+                    }`}
+                  />
+                  {searchTerm && (
+                    smartSearchEnabled ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchTerm('');
+                          setSmartFocusedIndex(-1);
+                          setSmartDropdownOpen(false);
+                          smartSearchInputRef.current?.focus();
+                        }}
+                        aria-label="Limpar busca"
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 h-7 px-2.5 rounded-lg border border-blue-200 dark:border-slate-600 bg-blue-50 dark:bg-slate-800 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-slate-700 text-[11px] font-bold cursor-pointer transition"
+                      >
+                        Limpar
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setSearchTerm('')}
+                        aria-label="Limpar busca"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )
+                  )}
+                </div>
+
+                {/* Smart Search Dropdown: Últimas 5 Pesquisas de Clientes */}
+                {smartSearchEnabled &&
+                  smartClientSearch &&
+                  smartDropdownOpen &&
+                  !searchTerm.trim() &&
+                  smartClientSearch.recentClients.length > 0 && (
+                    <div className="dropdown min-[651px]:!top-full max-[650px]:!top-auto !mt-1.5 md:!right-auto md:!w-[min(700px,calc(100vw-3rem))]">
+                      <div className="dropdown-head">
+                        <span>Últimas 5 Pesquisas de Clientes</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            smartClientSearch.onClearRecent();
+                            setSmartDropdownOpen(false);
+                          }}
+                          className="text-[10px] font-extrabold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer uppercase tracking-wider"
+                        >
+                          Limpar Histórico
+                        </button>
+                      </div>
+                      <div className="suggestions">
+                        {smartClientSearch.recentClients.map((rc, i) => {
+                          const liveRecord =
+                            smartClientSearch.clients.find(
+                              c =>
+                                (rc.record._docId &&
+                                  String(c._docId) === String(rc.record._docId)) ||
+                                (rc.code &&
+                                  getClientCode(c, smartClientSearch.clientHeaders) === rc.code)
+                            ) || rc.record;
+                          const itemObj: SearchResultItem = {
+                            category: 'clientes',
+                            record: liveRecord,
+                            score: 100,
+                            quantidade: null,
+                            matchedFields: []
+                          };
+                          const code =
+                            rc.code || getClientCode(liveRecord, smartClientSearch.clientHeaders);
+                          const inRoute = smartClientSearch.isClientInActiveRoute(liveRecord);
+
+                          return (
+                            <div
+                              key={rc.key || i}
+                              className={`suggestion ${smartFocusedIndex === i ? 'focused' : ''}`}
+                              onClick={e => {
+                                if ((e.target as HTMLElement).closest('button')) return;
+                                setSmartDropdownOpen(false);
+                                smartClientSearch.onPrintClient({ record: liveRecord });
+                              }}
+                            >
+                              <div className="s-top">
+                                <div className="left-tags">
+                                  <span className="type client">Cliente recente</span>
+                                  {code && <span className="code">{code}</span>}
+                                </div>
+                                <div className="s-actions">
+                                  <button
+                                    className="small"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      smartClientSearch.onCopyCode(itemObj);
+                                    }}
+                                    title="Copiar código do cadastro"
+                                    type="button"
+                                  >
+                                    Copiar
+                                  </button>
+                                  <button
+                                    className="small cnpj"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      smartClientSearch.onSaveRecentClient(liveRecord);
+                                      smartClientSearch.onCopyCnpj(
+                                        rc.cnpj ||
+                                          String(liveRecord['CNPJ'] || liveRecord['CPF/CNPJ'] || '')
+                                      );
+                                    }}
+                                    title="Copiar apenas o CNPJ do cliente"
+                                    type="button"
+                                  >
+                                    Copiar CNPJ
+                                  </button>
+                                  <button
+                                    className="small register"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      smartClientSearch.onSaveRecentClient(liveRecord);
+                                      setSmartDropdownOpen(false);
+                                      smartClientSearch.onRegisterClient({
+                                        code,
+                                        name: rc.name
+                                      });
+                                    }}
+                                    title="Registrar cliente no Controle de Pedidos"
+                                    type="button"
+                                  >
+                                    Registrar
+                                  </button>
+                                  <button
+                                    className={`small inline-flex items-center justify-center ${
+                                      inRoute
+                                        ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300'
+                                        : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100'
+                                    }`}
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      smartClientSearch.onSaveRecentClient(liveRecord);
+                                      smartClientSearch.onAddClientToRoute(liveRecord);
+                                    }}
+                                    title={
+                                      inRoute
+                                        ? 'Cliente já está na rota ativa'
+                                        : 'Adicionar cliente à lista de rota'
+                                    }
+                                    aria-label="Adicionar à rota"
+                                    type="button"
+                                  >
+                                    {inRoute ? (
+                                      <Check className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <RouteIcon className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                  <button
+                                    className="small print"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      setSmartDropdownOpen(false);
+                                      smartClientSearch.onPrintClient({ record: liveRecord });
+                                    }}
+                                    type="button"
+                                  >
+                                    🖨 Imprimir
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="name-label">Cliente</div>
+                              <div className="name">{rc.name}</div>
+
+                              {(rc.fantasia || rc.cnpj || rc.bairro) && (
+                                <div className="client-extra">
+                                  {rc.fantasia && <span>Fantasia: {rc.fantasia}</span>}
+                                  {rc.cnpj && (
+                                    <span
+                                      className="cnpj-tag-btn"
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        smartClientSearch.onSaveRecentClient(liveRecord);
+                                        smartClientSearch.onCopyCnpj(rc.cnpj);
+                                      }}
+                                      title="Clique para copiar este CNPJ"
+                                    >
+                                      CNPJ: {rc.cnpj}
+                                      <span className="opacity-70 text-[9px] ml-0.5">📋</span>
+                                    </span>
+                                  )}
+                                  {rc.bairro && <span>Bairro: {rc.bairro}</span>}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                {/* Smart Search Dropdown: Sugestões Inteligentes de Clientes */}
+                {smartSearchEnabled &&
+                  smartClientSearch &&
+                  smartDropdownOpen &&
+                  searchTerm.trim() && (
+                    <div className="dropdown min-[651px]:!top-full max-[650px]:!top-auto !mt-1.5 md:!right-auto md:!w-[min(700px,calc(100vw-3rem))]">
+                      <div className="dropdown-head">
+                        <span>Sugestões Inteligentes (Clientes)</span>
+                        <span>↑ ↓ + Enter</span>
+                      </div>
+                      <div className="suggestions">
+                        {smartClientResults.length === 0 ? (
+                          <div className="empty" style={{ width: '100%', border: 0, margin: 0 }}>
+                            Nenhum cliente encontrado para este termo.
+                          </div>
+                        ) : (
+                          smartClientResults.slice(0, 6).map((it, i) => {
+                            const code = getClientCode(
+                              it.record,
+                              smartClientSearch.clientHeaders
+                            );
+                            const name = getName(
+                              it,
+                              smartClientSearch.prodHeaders,
+                              smartClientSearch.clientHeaders
+                            );
+                            const ex = clientExtras(it.record);
+                            const inRoute = smartClientSearch.isClientInActiveRoute(it.record);
+
+                            return (
+                              <div
+                                key={it.record._docId || i}
+                                className={`suggestion ${
+                                  smartFocusedIndex === i ? 'focused' : ''
+                                }`}
+                                onClick={e => {
+                                  if ((e.target as HTMLElement).closest('button')) return;
+                                  setSmartDropdownOpen(false);
+                                  smartClientSearch.onPrintClient(it);
+                                }}
+                              >
+                                <div className="s-top">
+                                  <div className="left-tags">
+                                    <span className="type client">Cliente</span>
+                                    <span
+                                      className="code"
+                                      dangerouslySetInnerHTML={{
+                                        __html: highlightText(code, searchTerm)
+                                      }}
+                                    />
+                                  </div>
+                                  <div className="s-actions">
+                                    <button
+                                      className="small"
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        smartClientSearch.onCopyCode(it);
+                                      }}
+                                      title="Copiar código do cadastro"
+                                      type="button"
+                                    >
+                                      Copiar
+                                    </button>
+                                    <button
+                                      className="small cnpj"
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        smartClientSearch.onSaveRecentClient(it.record);
+                                        smartClientSearch.onCopyCnpj(
+                                          ex.cnpj ||
+                                            String(
+                                              it.record['CNPJ'] || it.record['CPF/CNPJ'] || ''
+                                            )
+                                        );
+                                      }}
+                                      title="Copiar apenas o CNPJ do cliente"
+                                      type="button"
+                                    >
+                                      Copiar CNPJ
+                                    </button>
+                                    <button
+                                      className="small register"
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        smartClientSearch.onSaveRecentClient(it.record);
+                                        setSmartDropdownOpen(false);
+                                        smartClientSearch.onRegisterClient({
+                                          code,
+                                          name
+                                        });
+                                      }}
+                                      title="Registrar cliente no Controle de Pedidos"
+                                      type="button"
+                                    >
+                                      Registrar
+                                    </button>
+                                    <button
+                                      className={`small inline-flex items-center justify-center ${
+                                        inRoute
+                                          ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300'
+                                          : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100'
+                                      }`}
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        smartClientSearch.onSaveRecentClient(it.record);
+                                        smartClientSearch.onAddClientToRoute(it.record);
+                                      }}
+                                      title={
+                                        inRoute
+                                          ? 'Cliente já está na rota ativa'
+                                          : 'Adicionar cliente à lista de rota'
+                                      }
+                                      aria-label="Adicionar à rota"
+                                      type="button"
+                                    >
+                                      {inRoute ? (
+                                        <Check className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <RouteIcon className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                    <button
+                                      className="small print"
+                                      onClick={e => {
+                                        e.stopPropagation();
+                                        setSmartDropdownOpen(false);
+                                        smartClientSearch.onPrintClient(it);
+                                      }}
+                                      type="button"
+                                    >
+                                      🖨 Imprimir
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="name-label">Cliente</div>
+                                <div
+                                  className="name"
+                                  dangerouslySetInnerHTML={{
+                                    __html: highlightText(name, searchTerm)
+                                  }}
+                                />
+
+                                {(ex.fantasia || ex.cnpj || ex.bairro || ex.cep) && (
+                                  <div className="client-extra">
+                                    {ex.fantasia && (
+                                      <span>
+                                        Fantasia:{' '}
+                                        <span
+                                          dangerouslySetInnerHTML={{
+                                            __html: highlightText(ex.fantasia, searchTerm)
+                                          }}
+                                        />
+                                      </span>
+                                    )}
+                                    {ex.cnpj && (
+                                      <span
+                                        className="cnpj-tag-btn"
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          smartClientSearch.onSaveRecentClient(it.record);
+                                          smartClientSearch.onCopyCnpj(ex.cnpj);
+                                        }}
+                                        title="Clique para copiar este CNPJ"
+                                      >
+                                        CNPJ:{' '}
+                                        <span
+                                          dangerouslySetInnerHTML={{
+                                            __html: highlightText(ex.cnpj, searchTerm)
+                                          }}
+                                        />
+                                        <span className="opacity-70 text-[9px] ml-0.5">📋</span>
+                                      </span>
+                                    )}
+                                    {ex.bairro && (
+                                      <span>
+                                        Bairro:{' '}
+                                        <span
+                                          dangerouslySetInnerHTML={{
+                                            __html: highlightText(ex.bairro, searchTerm)
+                                          }}
+                                        />
+                                      </span>
+                                    )}
+                                    {ex.cep && (
+                                      <span>
+                                        CEP:{' '}
+                                        <span
+                                          dangerouslySetInnerHTML={{
+                                            __html: highlightText(ex.cep, searchTerm)
+                                          }}
+                                        />
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
               </div>
 
               <div className="flex flex-col sm:flex-row sm:items-center md:justify-end gap-2 sm:gap-3 w-full md:w-auto min-w-0">
