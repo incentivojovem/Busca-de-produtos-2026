@@ -718,9 +718,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     schedulePatchSave({ type: 'clear_row', index }, true);
     onToast?.(`Linha ${targetRow.pedido} limpa para lançamento manual.`);
     requestAnimationFrame(() => {
-      clientInputRefs.current[index]?.focus();
+      focusClientRow(index);
     });
   };
+
+  const focusClientRow = useCallback((index: number) => {
+    setFocusedClientRowIndex(index);
+    requestAnimationFrame(() => {
+      clientInputRefs.current[index]?.focus();
+    });
+  }, []);
 
   const openSeparatorDropdown = useCallback((index: number, el: HTMLElement | null) => {
     if (!el) return;
@@ -968,29 +975,31 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     if (e.key === 'Enter' || e.key === 'ArrowDown') {
       e.preventDefault();
       if (col === 'separador') setOpenSepPicker(null);
-      const targetRefs =
-        col === 'cliente'
-          ? clientInputRefs.current
-          : col === 'separador'
-          ? sepInputRefs.current
-          : obsInputRefs.current;
+      if (col === 'cliente') {
+        if (rowIdx + 1 < orderData.rows.length) {
+          focusClientRow(rowIdx + 1);
+        } else {
+          sepInputRefs.current[0]?.focus();
+        }
+        return;
+      }
+      const targetRefs = col === 'separador' ? sepInputRefs.current : obsInputRefs.current;
       const nextInput = targetRefs[rowIdx + 1];
       if (nextInput) {
         nextInput.focus();
-      } else if (col === 'cliente') {
-        sepInputRefs.current[0]?.focus();
       } else if (col === 'separador') {
         obsInputRefs.current[0]?.focus();
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (col === 'separador') setOpenSepPicker(null);
-      const targetRefs =
-        col === 'cliente'
-          ? clientInputRefs.current
-          : col === 'separador'
-          ? sepInputRefs.current
-          : obsInputRefs.current;
+      if (col === 'cliente') {
+        if (rowIdx - 1 >= 0) {
+          focusClientRow(rowIdx - 1);
+        }
+        return;
+      }
+      const targetRefs = col === 'separador' ? sepInputRefs.current : obsInputRefs.current;
       targetRefs[rowIdx - 1]?.focus();
     }
   };
@@ -2898,7 +2907,48 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           </div>
 
                           <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex items-stretch gap-2 min-w-0">
+                            <div className="flex items-stretch min-w-0">
+                              <div className="w-[82px] pr-1.5 mr-2 border-r border-slate-200/90 dark:border-slate-700/90 flex items-center justify-center text-center shrink-0">
+                                {hasCliente && splitCliente?.hasCode ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
+                                    title={
+                                      shortageNote
+                                        ? 'Observação de falta registrada — clique para editar'
+                                        : 'Clique no código para informar falta de itens'
+                                    }
+                                    aria-label={`Informar falta de itens no pedido ${row.pedido}`}
+                                    className={`inline-flex items-center justify-center gap-0.5 rounded px-1 py-0.5 font-['JetBrains_Mono',monospace] tabular-nums text-[11px] font-bold underline decoration-dotted underline-offset-2 transition cursor-pointer ${
+                                      shortageNote
+                                        ? 'bg-amber-100/90 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 decoration-amber-500'
+                                        : isPriority
+                                        ? 'text-red-600 dark:text-red-400 decoration-red-400 hover:bg-red-100/70 dark:hover:bg-red-950/60'
+                                        : 'text-slate-800 dark:text-slate-100 decoration-slate-400 hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300'
+                                    }`}
+                                  >
+                                    <span className="truncate">{splitCliente.code}</span>
+                                    {shortageNote && (
+                                      <MessageSquareWarning className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                    )}
+                                  </button>
+                                ) : hasCliente && shortageNote ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
+                                    title="Observação de falta registrada — clique para editar"
+                                    aria-label={`Editar observação de falta do pedido ${row.pedido}`}
+                                    className="inline-flex items-center justify-center w-5 h-5 rounded bg-amber-100/90 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 cursor-pointer"
+                                  >
+                                    <MessageSquareWarning className="w-3 h-3" />
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] text-slate-300 dark:text-slate-700 select-none">
+                                    —
+                                  </span>
+                                )}
+                              </div>
+
                               <span
                                 title={
                                   hasCliente &&
@@ -2917,28 +2967,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               >
                                 {hasCliente && splitCliente ? (
                                   splitCliente.hasCode ? (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
-                                        title={
-                                          shortageNote
-                                            ? 'Observação de falta registrada — clique para editar'
-                                            : 'Clique no código para informar falta de itens'
-                                        }
-                                        className={`inline-flex items-center gap-1 rounded px-1 -ml-1 py-0.5 underline decoration-dotted underline-offset-2 transition cursor-pointer ${
-                                          shortageNote
-                                            ? 'bg-amber-100/90 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 decoration-amber-500'
-                                            : 'hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 decoration-slate-400'
-                                        }`}
-                                      >
-                                        <span>{splitCliente.code}</span>
-                                        {shortageNote && (
-                                          <MessageSquareWarning className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
-                                        )}
-                                      </button>
-                                      <span>{splitCliente.separator}{splitCliente.name}</span>
-                                    </>
+                                    <span className="block truncate">{splitCliente.name}</span>
                                   ) : (
                                     <button
                                       type="button"
@@ -2948,12 +2977,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           ? 'Observação de falta registrada — clique para editar'
                                           : 'Clique para informar falta de itens'
                                       }
-                                      className="inline-flex items-center gap-1 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer"
+                                      className="inline-flex items-center gap-1 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer max-w-full"
                                     >
-                                      <span>{displayCliente}</span>
-                                      {shortageNote && (
-                                        <MessageSquareWarning className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
-                                      )}
+                                      <span className="truncate">{displayCliente}</span>
                                     </button>
                                   )
                                 ) : (
@@ -3064,18 +3090,22 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 )}
 
                 <div className={isAdmin ? 'w-full overflow-x-auto' : 'hidden md:block w-full overflow-x-auto'}>
-                <table className="w-full min-w-[680px] table-fixed border-collapse text-left">
+                <table className="w-full min-w-[740px] table-fixed border-collapse text-left">
                   <colgroup>
-                    <col className="w-[54px] sm:w-[70px]" />
+                    <col className="w-[52px] sm:w-[64px]" />
+                    <col className="w-[98px] sm:w-[108px]" />
                     <col />
                     <col className="w-[38px] sm:w-[42px]" />
+                    <col className="w-[22%] sm:w-[20%]" />
                     <col className="w-[23%] sm:w-[22%]" />
-                    <col className="w-[24%] sm:w-[24%]" />
                   </colgroup>
                   <thead>
                     <tr className="bg-slate-50 dark:bg-slate-950 border-b-2 border-slate-300 dark:border-slate-700 text-[11px] font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
                       <th className="py-2.5 px-2 text-center border-r border-slate-200 dark:border-slate-800">
                         PEDIDO
+                      </th>
+                      <th className="py-2.5 px-2 text-center border-r border-slate-200 dark:border-slate-800">
+                        CÓDIGO
                       </th>
                       <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
                         CLIENTE:
@@ -3152,180 +3182,253 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             {row.pedido}
                           </td>
 
-                          <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
-                            {(() => {
-                              const hasCliente = Boolean(row.cliente.trim());
-                              const shortageNote = hasCliente
-                                ? shortageNoteByPedido.get(row.pedido) || null
-                                : null;
-                              const displayCliente = hasCliente
-                                ? formatClienteDisplay(
-                                    row.cliente,
-                                    MAX_CLIENTE_DISPLAY_LENGTH,
-                                    clientDuplicateSeqs[index] || 0
-                                  )
-                                : '';
-                              const splitCliente = hasCliente
-                                ? splitClienteCodeAndName(displayCliente)
-                                : null;
-                              const showAdminOverlay =
-                                isAdmin && hasCliente && focusedClientRowIndex !== index;
+                          {(() => {
+                            const hasCliente = Boolean(row.cliente.trim());
+                            const shortageNote = hasCliente
+                              ? shortageNoteByPedido.get(row.pedido) || null
+                              : null;
+                            const displayCliente = hasCliente
+                              ? formatClienteDisplay(
+                                  row.cliente,
+                                  MAX_CLIENTE_DISPLAY_LENGTH,
+                                  clientDuplicateSeqs[index] || 0
+                                )
+                              : '';
+                            const splitCliente = hasCliente
+                              ? splitClienteCodeAndName(displayCliente)
+                              : null;
 
-                              return isAdmin ? (
-                                <div className="relative flex items-center h-10 w-full">
-                                  <input
-                                    ref={el => {
-                                      clientInputRefs.current[index] = el;
-                                    }}
-                                    type="text"
-                                    list="controle-pedidos-clientes-list"
-                                    aria-label={`Cliente pedido ${row.pedido}`}
-                                    value={
-                                      focusedClientRowIndex === index ? row.cliente : displayCliente
-                                    }
-                                    title={
-                                      focusedClientRowIndex !== index &&
-                                      (row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
-                                        (clientDuplicateSeqs[index] || 0) > 0)
-                                        ? row.cliente
-                                        : undefined
-                                    }
-                                    onFocus={() => setFocusedClientRowIndex(index)}
-                                    onBlur={() => {
-                                      setFocusedClientRowIndex(prev => (prev === index ? null : prev));
-                                      if (pendingOpsRef.current.length > 0) void flushPendingOps(false);
-                                    }}
-                                    onChange={e => handleRowFieldChange(index, 'cliente', e.target.value)}
-                                    onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
-                                    placeholder=""
-                                    className={`w-full h-10 pl-3 ${
-                                      hasRowContent ? 'pr-16' : 'pr-3'
-                                    } bg-transparent text-xs sm:text-[13px] ${
-                                      showAdminOverlay ? 'text-transparent caret-transparent' : ''
-                                    } ${
-                                      isPriority
-                                        ? 'font-extrabold text-red-600 dark:text-red-400'
-                                        : 'font-bold text-slate-900 dark:text-slate-100'
-                                    } uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
-                                  />
-                                  {showAdminOverlay && splitCliente && (
-                                    <div
-                                      onClick={() => clientInputRefs.current[index]?.focus()}
+                            if (isAdmin && focusedClientRowIndex === index) {
+                              return (
+                                <td
+                                  colSpan={2}
+                                  className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800"
+                                >
+                                  <div className="relative flex items-center h-10 w-full">
+                                    <input
+                                      ref={el => {
+                                        clientInputRefs.current[index] = el;
+                                      }}
+                                      autoFocus
+                                      type="text"
+                                      list="controle-pedidos-clientes-list"
+                                      aria-label={`Cliente pedido ${row.pedido}`}
+                                      value={row.cliente}
+                                      onBlur={() => {
+                                        setFocusedClientRowIndex(prev =>
+                                          prev === index ? null : prev
+                                        );
+                                        if (pendingOpsRef.current.length > 0) {
+                                          void flushPendingOps(false);
+                                        }
+                                      }}
+                                      onChange={e =>
+                                        handleRowFieldChange(index, 'cliente', e.target.value)
+                                      }
+                                      onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
+                                      placeholder="Código - Nome do cliente"
+                                      className={`w-full h-10 pl-3 ${
+                                        hasRowContent ? 'pr-10' : 'pr-3'
+                                      } bg-transparent text-xs sm:text-[13px] ${
+                                        isPriority
+                                          ? 'font-extrabold text-red-600 dark:text-red-400'
+                                          : 'font-bold text-slate-900 dark:text-slate-100'
+                                      } uppercase placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
+                                    />
+                                    {hasRowContent && (
+                                      <button
+                                        type="button"
+                                        tabIndex={-1}
+                                        onMouseDown={e => e.preventDefault()}
+                                        onClick={() => handleClearRow(index)}
+                                        title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
+                                        aria-label={`Limpar linha ${row.pedido}`}
+                                        className="absolute right-1.5 h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              );
+                            }
+
+                            return (
+                              <>
+                                <td
+                                  onClick={
+                                    isAdmin && (!hasCliente || !splitCliente?.hasCode)
+                                      ? () => focusClientRow(index)
+                                      : undefined
+                                  }
+                                  className={`h-10 px-1.5 text-center align-middle border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold ${
+                                    isAdmin && (!hasCliente || !splitCliente?.hasCode)
+                                      ? 'cursor-text'
+                                      : ''
+                                  } ${
+                                    isPriority
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : 'text-slate-800 dark:text-slate-200'
+                                  }`}
+                                >
+                                  {isAdmin ? (
+                                    hasCliente && splitCliente?.hasCode ? (
+                                      <button
+                                        type="button"
+                                        tabIndex={-1}
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          handleOpenShortageModal(row.pedido, row.cliente);
+                                        }}
+                                        title={
+                                          shortageNote
+                                            ? `Observação dos separadores disponível: ${shortageNote.note}`
+                                            : 'Clique no código para consultar observações de falta'
+                                        }
+                                        aria-label={`Ver observação do pedido ${row.pedido}`}
+                                        className={`inline-flex items-center justify-center gap-1 rounded px-1.5 py-0.5 max-w-full transition cursor-pointer ${
+                                          shortageNote
+                                            ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 dark:hover:bg-amber-900/70'
+                                            : 'hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300'
+                                        }`}
+                                      >
+                                        <span className="truncate">{splitCliente.code}</span>
+                                        {shortageNote && (
+                                          <span className="relative inline-flex items-center justify-center shrink-0">
+                                            <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                                            <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
+                                          </span>
+                                        )}
+                                      </button>
+                                    ) : hasCliente && shortageNote ? (
+                                      <button
+                                        type="button"
+                                        tabIndex={-1}
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          handleOpenShortageModal(row.pedido, row.cliente);
+                                        }}
+                                        title={`Observação dos separadores disponível: ${shortageNote.note}`}
+                                        aria-label={`Ver observação do pedido ${row.pedido}`}
+                                        className="relative inline-flex items-center justify-center w-6 h-6 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 cursor-pointer"
+                                      >
+                                        <MessageSquareWarning className="w-3.5 h-3.5" />
+                                        <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
+                                      </button>
+                                    ) : null
+                                  ) : hasCliente && splitCliente?.hasCode ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleOpenShortageModal(row.pedido, row.cliente)
+                                      }
                                       title={
-                                        row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
-                                        (clientDuplicateSeqs[index] || 0) > 0
+                                        shortageNote
+                                          ? 'Observação de falta registrada — clique para editar'
+                                          : 'Clique no código para informar falta de itens'
+                                      }
+                                      aria-label={`Informar falta de itens no pedido ${row.pedido}`}
+                                      className={`inline-flex items-center justify-center gap-1 rounded px-1.5 py-0.5 max-w-full underline decoration-dotted underline-offset-2 transition cursor-pointer ${
+                                        shortageNote
+                                          ? 'bg-amber-100/90 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 decoration-amber-500'
+                                          : 'hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 decoration-slate-400'
+                                      }`}
+                                    >
+                                      <span className="truncate">{splitCliente.code}</span>
+                                      {shortageNote && (
+                                        <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                      )}
+                                    </button>
+                                  ) : hasCliente && shortageNote ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleOpenShortageModal(row.pedido, row.cliente)
+                                      }
+                                      title="Observação de falta registrada — clique para editar"
+                                      aria-label={`Editar observação de falta do pedido ${row.pedido}`}
+                                      className="inline-flex items-center justify-center w-6 h-6 rounded bg-amber-100/90 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 cursor-pointer"
+                                    >
+                                      <MessageSquareWarning className="w-3.5 h-3.5" />
+                                    </button>
+                                  ) : null}
+                                </td>
+
+                                <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
+                                  {isAdmin ? (
+                                    <div
+                                      onClick={() => focusClientRow(index)}
+                                      title={
+                                        hasCliente &&
+                                        (row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                          (clientDuplicateSeqs[index] || 0) > 0)
                                           ? row.cliente
                                           : undefined
                                       }
-                                      className={`absolute inset-y-0 left-0 ${
-                                        hasRowContent ? 'right-16' : 'right-2'
-                                      } pl-3 flex items-center min-w-0 text-xs sm:text-[13px] uppercase cursor-text ${
+                                      className={`relative flex items-center h-10 w-full pl-3 ${
+                                        hasRowContent ? 'pr-16' : 'pr-3'
+                                      } min-w-0 text-xs sm:text-[13px] uppercase cursor-text ${
                                         isPriority
                                           ? 'font-extrabold text-red-600 dark:text-red-400'
                                           : 'font-bold text-slate-900 dark:text-slate-100'
                                       }`}
                                     >
-                                      {splitCliente.hasCode ? (
-                                        <>
+                                      <span className="truncate">
+                                        {hasCliente && splitCliente
+                                          ? splitCliente.hasCode
+                                            ? splitCliente.name
+                                            : displayCliente
+                                          : ''}
+                                      </span>
+                                      {hasRowContent && (
+                                        <div className="absolute right-1.5 flex items-center gap-0.5 z-10">
                                           <button
                                             type="button"
                                             tabIndex={-1}
                                             onClick={e => {
                                               e.stopPropagation();
-                                              handleOpenShortageModal(row.pedido, row.cliente);
+                                              focusClientRow(index);
                                             }}
-                                            title={
-                                              shortageNote
-                                                ? `Observação dos separadores disponível: ${shortageNote.note}`
-                                                : 'Clique no código para consultar observações de falta'
-                                            }
-                                            aria-label={`Ver observação do pedido ${row.pedido}`}
-                                            className={`inline-flex items-center gap-1 rounded px-1 -ml-1 py-0.5 shrink-0 transition cursor-pointer ${
-                                              shortageNote
-                                                ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 dark:hover:bg-amber-900/70'
-                                                : 'hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300'
-                                            }`}
+                                            title={`Editar cliente da linha ${row.pedido}`}
+                                            aria-label={`Editar cliente da linha ${row.pedido}`}
+                                            className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 opacity-60 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer"
                                           >
-                                            <span>{splitCliente.code}</span>
-                                            {shortageNote && (
-                                              <span className="relative inline-flex items-center justify-center shrink-0">
-                                                <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                                                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
-                                              </span>
-                                            )}
+                                            <Pencil className="w-3 h-3" />
                                           </button>
-                                          <span className="truncate whitespace-pre">
-                                            {splitCliente.separator}
-                                            {splitCliente.name}
-                                          </span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          {shortageNote && (
-                                            <button
-                                              type="button"
-                                              tabIndex={-1}
-                                              onClick={e => {
-                                                e.stopPropagation();
-                                                handleOpenShortageModal(row.pedido, row.cliente);
-                                              }}
-                                              title={`Observação dos separadores disponível: ${shortageNote.note}`}
-                                              aria-label={`Ver observação do pedido ${row.pedido}`}
-                                              className="relative mr-1.5 inline-flex items-center justify-center w-5 h-5 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 shrink-0 cursor-pointer"
-                                            >
-                                              <MessageSquareWarning className="w-3 h-3" />
-                                              <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
-                                            </button>
-                                          )}
-                                          <span className="truncate">{displayCliente}</span>
-                                        </>
+                                          <button
+                                            type="button"
+                                            onClick={e => {
+                                              e.stopPropagation();
+                                              handleClearRow(index);
+                                            }}
+                                            title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
+                                            aria-label={`Limpar linha ${row.pedido}`}
+                                            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
                                       )}
                                     </div>
-                                  )}
-                                  {hasRowContent && (
-                                    <div className="absolute right-1.5 flex items-center gap-0.5 z-10">
-                                      <button
-                                        type="button"
-                                        tabIndex={-1}
-                                        onClick={() => clientInputRefs.current[index]?.focus()}
-                                        title={`Editar cliente da linha ${row.pedido}`}
-                                        aria-label={`Editar cliente da linha ${row.pedido}`}
-                                        className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 opacity-60 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer"
-                                      >
-                                        <Pencil className="w-3 h-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleClearRow(index)}
-                                        title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
-                                        aria-label={`Limpar linha ${row.pedido}`}
-                                        className="h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    </div>
-                                  )}
-                                </div>
-                              ) : (
-                                <div
-                                  className={`h-10 px-3 flex items-center justify-between gap-2 min-w-0 text-xs sm:text-[13px] uppercase ${
-                                    isPriority
-                                      ? 'font-extrabold text-red-600 dark:text-red-400'
-                                      : 'font-bold text-slate-900 dark:text-slate-100'
-                                  }`}
-                                >
-                                  <span
-                                    className="flex items-center min-w-0"
-                                    title={
-                                      row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
-                                      (clientDuplicateSeqs[index] || 0) > 0
-                                        ? row.cliente
-                                        : undefined
-                                    }
-                                  >
-                                    {hasCliente && splitCliente ? (
-                                      splitCliente.hasCode ? (
-                                        <>
+                                  ) : (
+                                    <div
+                                      className={`h-10 px-3 flex items-center min-w-0 text-xs sm:text-[13px] uppercase ${
+                                        isPriority
+                                          ? 'font-extrabold text-red-600 dark:text-red-400'
+                                          : 'font-bold text-slate-900 dark:text-slate-100'
+                                      }`}
+                                      title={
+                                        hasCliente &&
+                                        (row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                          (clientDuplicateSeqs[index] || 0) > 0)
+                                          ? row.cliente
+                                          : undefined
+                                      }
+                                    >
+                                      {hasCliente && splitCliente ? (
+                                        splitCliente.hasCode ? (
+                                          <span className="truncate">{splitCliente.name}</span>
+                                        ) : (
                                           <button
                                             type="button"
                                             onClick={() =>
@@ -3334,50 +3437,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                             title={
                                               shortageNote
                                                 ? 'Observação de falta registrada — clique para editar'
-                                                : 'Clique no código para informar falta de itens'
+                                                : 'Clique para informar falta de itens'
                                             }
-                                            aria-label={`Informar falta de itens no pedido ${row.pedido}`}
-                                            className={`inline-flex items-center gap-1 rounded px-1 -ml-1 py-0.5 shrink-0 underline decoration-dotted underline-offset-2 transition cursor-pointer ${
-                                              shortageNote
-                                                ? 'bg-amber-100/90 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 decoration-amber-500'
-                                                : 'hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 decoration-slate-400'
-                                            }`}
+                                            className="inline-flex items-center gap-1 min-w-0 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer"
                                           >
-                                            <span>{splitCliente.code}</span>
-                                            {shortageNote && (
-                                              <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                                            )}
+                                            <span className="truncate">{displayCliente}</span>
                                           </button>
-                                          <span className="truncate whitespace-pre">
-                                            {splitCliente.separator}
-                                            {splitCliente.name}
-                                          </span>
-                                        </>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            handleOpenShortageModal(row.pedido, row.cliente)
-                                          }
-                                          title={
-                                            shortageNote
-                                              ? 'Observação de falta registrada — clique para editar'
-                                              : 'Clique para informar falta de itens'
-                                          }
-                                          className="inline-flex items-center gap-1 min-w-0 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer"
-                                        >
-                                          <span className="truncate">{displayCliente}</span>
-                                          {shortageNote && (
-                                            <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                                          )}
-                                        </button>
-                                      )
-                                    ) : null}
-                                  </span>
-                                </div>
-                              );
-                            })()}
-                          </td>
+                                        )
+                                      ) : null}
+                                    </div>
+                                  )}
+                                </td>
+                              </>
+                            );
+                          })()}
 
                           <td className="h-10 px-1 text-center align-middle border-r border-slate-200/90 dark:border-slate-800">
                             {hasVerifiedSeparator ? (
@@ -4310,18 +4383,22 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           )}
 
                           <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto bg-white dark:bg-slate-900">
-                            <table className="w-full min-w-[620px] table-fixed border-collapse text-left">
+                            <table className="w-full min-w-[690px] table-fixed border-collapse text-left">
                               <colgroup>
-                                <col className="w-[60px]" />
+                                <col className="w-[56px]" />
+                                <col className="w-[100px]" />
                                 <col />
                                 <col className="w-[38px]" />
+                                <col className="w-[21%]" />
                                 <col className="w-[22%]" />
-                                <col className="w-[24%]" />
                               </colgroup>
                               <thead>
                                 <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
                                   <th className="py-2 px-2 text-center border-r border-slate-200 dark:border-slate-700">
                                     PEDIDO
+                                  </th>
+                                  <th className="py-2 px-2 text-center border-r border-slate-200 dark:border-slate-700">
+                                    CÓDIGO
                                   </th>
                                   <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-700">
                                     CLIENTE:
@@ -4350,7 +4427,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 {displayRowsWithIdx.length === 0 ? (
                                   <tr>
                                     <td
-                                      colSpan={5}
+                                      colSpan={6}
                                       className="py-5 px-3 text-center text-xs text-slate-500"
                                     >
                                       {isEditingThis
@@ -4390,16 +4467,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           {r.pedido}
                                         </td>
 
-                                        <td
-                                          className={`${
-                                            isEditingThis ? 'h-9 p-0' : 'py-2 px-3'
-                                          } border-r border-slate-200/80 dark:border-slate-800 text-xs uppercase ${
-                                            isRowPriority
-                                              ? 'font-extrabold text-red-600 dark:text-red-400'
-                                              : 'font-bold text-slate-900 dark:text-slate-100'
-                                          }`}
-                                        >
-                                          {isEditingThis ? (
+                                        {isEditingThis ? (
+                                          <td
+                                            colSpan={2}
+                                            className={`h-9 p-0 border-r border-slate-200/80 dark:border-slate-800 text-xs uppercase ${
+                                              isRowPriority
+                                                ? 'font-extrabold text-red-600 dark:text-red-400'
+                                                : 'font-bold text-slate-900 dark:text-slate-100'
+                                            }`}
+                                          >
                                             <div className="relative flex items-center h-9 w-full">
                                               <input
                                                 ref={el => {
@@ -4457,13 +4533,50 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                 )}
                                               </div>
                                             </div>
-                                          ) : (() => {
-                                            const archivedNote = r.cliente.trim()
-                                              ? archivedShortageNoteByHistoryPedido.get(`${item.id}:${r.pedido}`) || null
-                                              : null;
-                                            return (
-                                              <div className="flex items-center gap-1.5 min-w-0">
-                                                {archivedNote && (
+                                          </td>
+                                        ) : (() => {
+                                          const archivedNote = r.cliente.trim()
+                                            ? archivedShortageNoteByHistoryPedido.get(`${item.id}:${r.pedido}`) || null
+                                            : null;
+                                          const displayHistoryCliente = formatClienteDisplay(
+                                            r.cliente,
+                                            MAX_CLIENTE_DISPLAY_LENGTH,
+                                            historyDuplicateSeqs[idx] || 0
+                                          );
+                                          const splitHistory = splitClienteCodeAndName(displayHistoryCliente);
+                                          return (
+                                            <>
+                                              <td
+                                                className={`py-2 px-1.5 text-center align-middle border-r border-slate-200/80 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold ${
+                                                  isRowPriority
+                                                    ? 'text-red-600 dark:text-red-400'
+                                                    : 'text-slate-800 dark:text-slate-200'
+                                                }`}
+                                              >
+                                                {splitHistory.hasCode ? (
+                                                  archivedNote ? (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        handleOpenShortageModal(r.pedido, r.cliente, {
+                                                          historyId: item.id,
+                                                          dateKey: item.dateKey
+                                                        })
+                                                      }
+                                                      title={`Observação dos separadores: ${archivedNote.note}`}
+                                                      aria-label={`Ver observação do pedido ${r.pedido}`}
+                                                      className="inline-flex items-center justify-center gap-1 rounded px-1.5 py-0.5 max-w-full bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 ring-1 ring-amber-300/80 dark:ring-amber-700/80 cursor-pointer"
+                                                    >
+                                                      <span className="truncate">{splitHistory.code}</span>
+                                                      <span className="relative inline-flex items-center justify-center shrink-0">
+                                                        <MessageSquareWarning className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                                                        <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
+                                                      </span>
+                                                    </button>
+                                                  ) : (
+                                                    <span className="block truncate">{splitHistory.code}</span>
+                                                  )
+                                                ) : archivedNote ? (
                                                   <button
                                                     type="button"
                                                     onClick={() =>
@@ -4474,14 +4587,22 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                     }
                                                     title={`Observação dos separadores: ${archivedNote.note}`}
                                                     aria-label={`Ver observação do pedido ${r.pedido}`}
-                                                    className="relative inline-flex items-center justify-center w-5 h-5 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 shrink-0 cursor-pointer"
+                                                    className="relative inline-flex items-center justify-center w-5 h-5 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 cursor-pointer"
                                                   >
                                                     <MessageSquareWarning className="w-3 h-3" />
                                                     <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
                                                   </button>
-                                                )}
+                                                ) : null}
+                                              </td>
+                                              <td
+                                                className={`py-2 px-3 border-r border-slate-200/80 dark:border-slate-800 text-xs uppercase ${
+                                                  isRowPriority
+                                                    ? 'font-extrabold text-red-600 dark:text-red-400'
+                                                    : 'font-bold text-slate-900 dark:text-slate-100'
+                                                }`}
+                                              >
                                                 <span
-                                                  className="truncate"
+                                                  className="block truncate"
                                                   title={
                                                     r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
                                                     (historyDuplicateSeqs[idx] || 0) > 0
@@ -4489,16 +4610,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                       : undefined
                                                   }
                                                 >
-                                                  {formatClienteDisplay(
-                                                    r.cliente,
-                                                    MAX_CLIENTE_DISPLAY_LENGTH,
-                                                    historyDuplicateSeqs[idx] || 0
-                                                  )}
+                                                  {splitHistory.hasCode
+                                                    ? splitHistory.name
+                                                    : displayHistoryCliente}
                                                 </span>
-                                              </div>
-                                            );
-                                          })()}
-                                        </td>
+                                              </td>
+                                            </>
+                                          );
+                                        })()}
 
                                         <td className="px-1 text-center align-middle border-r border-slate-200/80 dark:border-slate-800">
                                           {hasVerifiedSeparator ? (
@@ -5365,7 +5484,7 @@ function escapeHtml(text: string): string {
   });
 }
 
-const MAX_CLIENTE_DISPLAY_LENGTH = 30;
+const MAX_CLIENTE_DISPLAY_LENGTH = 25;
 
 function stripTrailingDuplicateTag(value: string): string {
   return value.replace(/\s*\(\d+\)\s*$/, '').trimEnd();
