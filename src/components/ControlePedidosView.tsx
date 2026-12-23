@@ -189,6 +189,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [publicViewArchived, setPublicViewArchived] = useState(false);
   const [updatingHistoryStatusId, setUpdatingHistoryStatusId] = useState<string | null>(null);
   const [togglingCurrentStatus, setTogglingCurrentStatus] = useState(false);
+  const [statusConfirm, setStatusConfirm] = useState<
+    | { kind: 'current'; nextStatus: OrderSheetStatus; dateLabel: string }
+    | { kind: 'history'; item: DailyOrderHistoryRecord; nextStatus: OrderSheetStatus }
+    | null
+  >(null);
   const [resolvingArchivedKey, setResolvingArchivedKey] = useState<string | null>(null);
 
   // Saved separators (ADM manages list; shown on click in SEPARADOR column for ADM & public requests)
@@ -1097,6 +1102,54 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     }
   };
 
+  const requestToggleCurrentSheetStatus = () => {
+    if (!isAdmin || togglingCurrentStatus) return;
+    const nextStatus: OrderSheetStatus =
+      orderData.status === 'aberto' ? 'concluido' : 'aberto';
+    setStatusConfirm({
+      kind: 'current',
+      nextStatus,
+      dateLabel: orderData.dateLabel
+    });
+  };
+
+  const requestToggleHistoryStatus = (
+    item: DailyOrderHistoryRecord,
+    forcedStatus?: OrderSheetStatus
+  ) => {
+    if (!isAdmin || updatingHistoryStatusId) return;
+    const nextStatus: OrderSheetStatus =
+      forcedStatus || (item.status === 'aberto' ? 'concluido' : 'aberto');
+    setStatusConfirm({
+      kind: 'history',
+      item,
+      nextStatus
+    });
+  };
+
+  const isStatusConfirmBusy =
+    statusConfirm?.kind === 'current'
+      ? togglingCurrentStatus
+      : statusConfirm?.kind === 'history'
+      ? updatingHistoryStatusId === statusConfirm.item.id
+      : false;
+
+  const handleCloseStatusConfirm = useCallback(() => {
+    if (togglingCurrentStatus || updatingHistoryStatusId) return;
+    setStatusConfirm(null);
+  }, [togglingCurrentStatus, updatingHistoryStatusId]);
+
+  const handleConfirmStatusChange = async () => {
+    if (!statusConfirm) return;
+    const target = statusConfirm;
+    if (target.kind === 'current') {
+      await handleToggleCurrentSheetStatus();
+    } else {
+      await handleToggleHistoryStatus(target.item, target.nextStatus);
+    }
+    setStatusConfirm(null);
+  };
+
   const handleAdminResolveArchivedRequest = useCallback(
     async (
       item: DailyOrderHistoryRecord,
@@ -1676,6 +1729,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [shortageModalRow, handleCloseShortageModal]);
 
+  useEffect(() => {
+    if (!statusConfirm) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleCloseStatusConfirm();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [statusConfirm, handleCloseStatusConfirm]);
+
   const activePickerValue = useMemo(() => {
     if (!openSepPicker) return '';
     return normalizeSeparatorName(displayedOrderData.rows[openSepPicker.index]?.separador ?? '');
@@ -2032,7 +2096,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         <button
                           type="button"
                           disabled={togglingCurrentStatus}
-                          onClick={() => void handleToggleCurrentSheetStatus()}
+                          onClick={requestToggleCurrentSheetStatus}
                           title={
                             orderData.status === 'aberto'
                               ? 'Planilha de hoje marcada como Em aberto (seguirá visível após 00h). Clique para marcar como Concluída.'
@@ -2444,7 +2508,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   <button
                     type="button"
                     disabled={updatingHistoryStatusId === activeOpenHistory.id}
-                    onClick={() => void handleToggleHistoryStatus(activeOpenHistory, 'concluido')}
+                    onClick={() => requestToggleHistoryStatus(activeOpenHistory, 'concluido')}
                     className="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition"
                   >
                     {updatingHistoryStatusId === activeOpenHistory.id ? (
@@ -2834,7 +2898,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           </div>
 
                           <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex items-center gap-1.5 min-w-0">
+                            <div className="flex items-stretch gap-2 min-w-0">
                               <span
                                 title={
                                   hasCliente &&
@@ -2843,7 +2907,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     ? row.cliente
                                     : undefined
                                 }
-                                className={`text-xs uppercase leading-snug break-words min-w-0 ${
+                                className={`flex-1 text-xs uppercase leading-snug break-words min-w-0 self-center ${
                                   !hasCliente
                                     ? 'text-slate-300 dark:text-slate-700 font-medium'
                                     : isPriority
@@ -2896,23 +2960,25 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   '—'
                                 )}
                               </span>
-                              {hasVerifiedSeparator ? (
-                                <span
-                                  title={`Separador: ${row.separador}`}
-                                  aria-label="Separador verificado"
-                                  className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
-                                >
-                                  <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                </span>
-                              ) : pendingReq ? (
-                                <span
-                                  title={`Pendente: ${pendingReq.separador} (aguardando ADM)`}
-                                  aria-label="Solicitação de separação pendente"
-                                  className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-white shrink-0"
-                                >
-                                  <Clock className="w-2.5 h-2.5 stroke-[2.5]" />
-                                </span>
-                              ) : null}
+                              <div className="w-7 pl-2 border-l border-slate-200/90 dark:border-slate-700/90 flex items-center justify-center shrink-0">
+                                {hasVerifiedSeparator ? (
+                                  <span
+                                    title={`Separador: ${row.separador}`}
+                                    aria-label="Separador verificado"
+                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
+                                  >
+                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                  </span>
+                                ) : pendingReq ? (
+                                  <span
+                                    title={`Pendente: ${pendingReq.separador} (aguardando ADM)`}
+                                    aria-label="Solicitação de separação pendente"
+                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-white shrink-0"
+                                  >
+                                    <Clock className="w-2.5 h-2.5 stroke-[2.5]" />
+                                  </span>
+                                ) : null}
+                              </div>
                             </div>
 
                             {(obsText || isPriority) && (
@@ -3002,6 +3068,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   <colgroup>
                     <col className="w-[54px] sm:w-[70px]" />
                     <col />
+                    <col className="w-[38px] sm:w-[42px]" />
                     <col className="w-[23%] sm:w-[22%]" />
                     <col className="w-[24%] sm:w-[24%]" />
                   </colgroup>
@@ -3012,6 +3079,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       </th>
                       <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
                         CLIENTE:
+                      </th>
+                      <th
+                        className="py-2.5 px-1 text-center border-r border-slate-200 dark:border-slate-800"
+                        title="Status de separação"
+                        aria-label="Status de separação"
+                      >
+                        <Check className="w-3.5 h-3.5 mx-auto text-slate-400 dark:text-slate-500 stroke-[2.5]" />
                       </th>
                       <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
                         <div className="flex items-center justify-between gap-2">
@@ -3125,11 +3199,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
                                     placeholder=""
                                     className={`w-full h-10 pl-3 ${
-                                      hasVerifiedSeparator || pendingReq
-                                        ? 'pr-15'
-                                        : hasRowContent
-                                        ? 'pr-9'
-                                        : 'pr-3'
+                                      hasRowContent ? 'pr-16' : 'pr-3'
                                     } bg-transparent text-xs sm:text-[13px] ${
                                       showAdminOverlay ? 'text-transparent caret-transparent' : ''
                                     } ${
@@ -3148,11 +3218,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           : undefined
                                       }
                                       className={`absolute inset-y-0 left-0 ${
-                                        hasVerifiedSeparator || pendingReq
-                                          ? 'right-15'
-                                          : hasRowContent
-                                          ? 'right-9'
-                                          : 'right-2'
+                                        hasRowContent ? 'right-16' : 'right-2'
                                       } pl-3 flex items-center min-w-0 text-xs sm:text-[13px] uppercase cursor-text ${
                                         isPriority
                                           ? 'font-extrabold text-red-600 dark:text-red-400'
@@ -3216,48 +3282,27 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       )}
                                     </div>
                                   )}
-                                  {(hasVerifiedSeparator || pendingReq || hasRowContent) && (
-                                    <div className="absolute right-1.5 flex items-center gap-1 z-10">
-                                      {hasVerifiedSeparator ? (
-                                        <span
-                                          title={`Separador: ${row.separador}`}
-                                          aria-label="Separador verificado"
-                                          className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0 shadow-xs pointer-events-none"
-                                        >
-                                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                        </span>
-                                      ) : pendingReq ? (
-                                        <span
-                                          title={`Solicitação pendente: ${pendingReq.separador} (aguardando aceitação)`}
-                                          aria-label="Solicitação de separação pendente"
-                                          className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-white shrink-0 shadow-xs pointer-events-none"
-                                        >
-                                          <Clock className="w-2.5 h-2.5 stroke-[2.5]" />
-                                        </span>
-                                      ) : null}
-                                      {hasRowContent && (
-                                        <div className="flex items-center gap-0.5">
-                                          <button
-                                            type="button"
-                                            tabIndex={-1}
-                                            onClick={() => clientInputRefs.current[index]?.focus()}
-                                            title={`Editar cliente da linha ${row.pedido}`}
-                                            aria-label={`Editar cliente da linha ${row.pedido}`}
-                                            className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 opacity-60 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer"
-                                          >
-                                            <Pencil className="w-3 h-3" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => handleClearRow(index)}
-                                            title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
-                                            aria-label={`Limpar linha ${row.pedido}`}
-                                            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
-                                          >
-                                            <Trash2 className="w-3.5 h-3.5" />
-                                          </button>
-                                        </div>
-                                      )}
+                                  {hasRowContent && (
+                                    <div className="absolute right-1.5 flex items-center gap-0.5 z-10">
+                                      <button
+                                        type="button"
+                                        tabIndex={-1}
+                                        onClick={() => clientInputRefs.current[index]?.focus()}
+                                        title={`Editar cliente da linha ${row.pedido}`}
+                                        aria-label={`Editar cliente da linha ${row.pedido}`}
+                                        className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 opacity-60 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleClearRow(index)}
+                                        title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
+                                        aria-label={`Limpar linha ${row.pedido}`}
+                                        className="h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
                                     </div>
                                   )}
                                 </div>
@@ -3329,26 +3374,33 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       )
                                     ) : null}
                                   </span>
-                                  {hasVerifiedSeparator ? (
-                                    <span
-                                      title={`Separador: ${row.separador}`}
-                                      aria-label="Separador verificado"
-                                      className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0 shadow-xs"
-                                    >
-                                      <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                    </span>
-                                  ) : pendingReq ? (
-                                    <span
-                                      title={`Pedido de separação pendente: ${pendingReq.separador} (aguardando ADM)`}
-                                      aria-label="Solicitação de separação pendente"
-                                      className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-white shrink-0 shadow-xs"
-                                    >
-                                      <Clock className="w-2.5 h-2.5 stroke-[2.5]" />
-                                    </span>
-                                  ) : null}
                                 </div>
                               );
                             })()}
+                          </td>
+
+                          <td className="h-10 px-1 text-center align-middle border-r border-slate-200/90 dark:border-slate-800">
+                            {hasVerifiedSeparator ? (
+                              <span
+                                title={`Separador: ${row.separador}`}
+                                aria-label="Separador verificado"
+                                className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500 text-white shadow-xs"
+                              >
+                                <Check className="w-3 h-3 stroke-[3]" />
+                              </span>
+                            ) : pendingReq ? (
+                              <span
+                                title={
+                                  isAdmin
+                                    ? `Solicitação pendente: ${pendingReq.separador} (aguardando aceitação)`
+                                    : `Pedido de separação pendente: ${pendingReq.separador} (aguardando ADM)`
+                                }
+                                aria-label="Solicitação de separação pendente"
+                                className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-amber-500 text-white shadow-xs"
+                              >
+                                <Clock className="w-3 h-3 stroke-[2.5]" />
+                              </span>
+                            ) : null}
                           </td>
 
                           <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
@@ -3745,7 +3797,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             <button
                               type="button"
                               disabled={isStatusBusy}
-                              onClick={() => void handleToggleHistoryStatus(item)}
+                              onClick={() => requestToggleHistoryStatus(item)}
                               title={
                                 isItemOpen
                                   ? 'Clique para marcar como Concluída e liberar a planilha de hoje para o público'
@@ -4262,6 +4314,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               <colgroup>
                                 <col className="w-[60px]" />
                                 <col />
+                                <col className="w-[38px]" />
                                 <col className="w-[22%]" />
                                 <col className="w-[24%]" />
                               </colgroup>
@@ -4272,6 +4325,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   </th>
                                   <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-700">
                                     CLIENTE:
+                                  </th>
+                                  <th
+                                    className="py-2 px-1 text-center border-r border-slate-200 dark:border-slate-700"
+                                    title="Status de separação"
+                                    aria-label="Status de separação"
+                                  >
+                                    <Check className="w-3.5 h-3.5 mx-auto text-slate-400 dark:text-slate-500 stroke-[2.5]" />
                                   </th>
                                   <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-700">
                                     SEPARADOR:
@@ -4290,7 +4350,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 {displayRowsWithIdx.length === 0 ? (
                                   <tr>
                                     <td
-                                      colSpan={4}
+                                      colSpan={5}
                                       className="py-5 px-3 text-center text-xs text-slate-500"
                                     >
                                       {isEditingThis
@@ -4364,9 +4424,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                   )
                                                 }
                                                 className={`w-full h-9 pl-3 ${
-                                                  hasVerifiedSeparator || hasRowContent
-                                                    ? 'pr-20'
-                                                    : 'pr-8'
+                                                  hasRowContent ? 'pr-14' : 'pr-3'
                                                 } bg-transparent text-xs uppercase ${
                                                   isRowPriority
                                                     ? 'font-extrabold text-red-600 dark:text-red-400'
@@ -4374,15 +4432,6 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                 } placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
                                               />
                                               <div className="absolute right-1 flex items-center gap-0.5">
-                                                {hasVerifiedSeparator && (
-                                                  <span
-                                                    title={`Separador: ${r.separador}`}
-                                                    aria-label="Separador verificado"
-                                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0 pointer-events-none"
-                                                  >
-                                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                                  </span>
-                                                )}
                                                 {r.cliente.trim() && focusedHistoryClientIdx !== idx && (
                                                   <button
                                                     type="button"
@@ -4446,18 +4495,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                     historyDuplicateSeqs[idx] || 0
                                                   )}
                                                 </span>
-                                                {hasVerifiedSeparator && (
-                                                  <span
-                                                    title={`Separador: ${r.separador}`}
-                                                    aria-label="Separador verificado"
-                                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
-                                                  >
-                                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                                  </span>
-                                                )}
                                               </div>
                                             );
                                           })()}
+                                        </td>
+
+                                        <td className="px-1 text-center align-middle border-r border-slate-200/80 dark:border-slate-800">
+                                          {hasVerifiedSeparator ? (
+                                            <span
+                                              title={`Separador: ${r.separador}`}
+                                              aria-label="Separador verificado"
+                                              className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500 text-white shadow-xs"
+                                            >
+                                              <Check className="w-3 h-3 stroke-[3]" />
+                                            </span>
+                                          ) : null}
                                         </td>
 
                                         {(() => {
@@ -5175,6 +5227,118 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Card Modal: Toggle Sheet Status (Em aberto / Concluída) */}
+      {statusConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/55 backdrop-blur-xs"
+          onClick={handleCloseStatusConfirm}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="status-confirm-modal-title"
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
+            onClick={e => e.stopPropagation()}
+          >
+            <div
+              className={`px-5 py-4 border-b flex items-center justify-between gap-3 ${
+                statusConfirm.nextStatus === 'aberto'
+                  ? 'border-amber-200/80 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30'
+                  : 'border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                    statusConfirm.nextStatus === 'aberto'
+                      ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300'
+                      : 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {statusConfirm.nextStatus === 'aberto' ? (
+                    <Clock className="w-4.5 h-4.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4.5 h-4.5" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <h3
+                    id="status-confirm-modal-title"
+                    className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight"
+                  >
+                    {statusConfirm.nextStatus === 'aberto'
+                      ? 'Marcar planilha como Em aberto?'
+                      : 'Marcar planilha como Concluída?'}
+                  </h3>
+                  <p className="text-[11px] font-medium text-slate-600 dark:text-slate-400 mt-0.5 truncate">
+                    {statusConfirm.kind === 'current'
+                      ? `Planilha de hoje · ${statusConfirm.dateLabel}`
+                      : `Planilha arquivada · ${statusConfirm.item.dateLabel}`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isStatusConfirmBusy}
+                onClick={handleCloseStatusConfirm}
+                aria-label="Fechar confirmação"
+                className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white/70 dark:hover:bg-slate-800/70 transition cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs sm:text-[13px] leading-relaxed text-slate-700 dark:text-slate-300">
+                {statusConfirm.kind === 'current'
+                  ? statusConfirm.nextStatus === 'aberto'
+                    ? 'A planilha de hoje ficará marcada como Em aberto e continuará disponível para os separadores mesmo após 00h.'
+                    : 'A planilha de hoje voltará ao status Concluída, seguindo o encerramento normal do dia.'
+                  : statusConfirm.nextStatus === 'aberto'
+                  ? `A planilha de ${statusConfirm.item.dateLabel} ficará visível para os separadores continuarem a separação. Enquanto estiver Em aberto, a lista de hoje ficará oculta ao público.`
+                  : `A planilha de ${statusConfirm.item.dateLabel} será encerrada como Concluída e a lista de hoje ficará liberada para visualização pública.`}
+              </p>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isStatusConfirmBusy}
+                  onClick={handleCloseStatusConfirm}
+                  className="h-9 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={isStatusConfirmBusy}
+                  onClick={() => void handleConfirmStatusChange()}
+                  className={`h-9 px-4 rounded-xl text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer transition disabled:opacity-60 ${
+                    statusConfirm.nextStatus === 'aberto'
+                      ? 'bg-amber-600 hover:bg-amber-700 shadow-amber-500/20'
+                      : 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-500/20'
+                  }`}
+                >
+                  {isStatusConfirmBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : statusConfirm.nextStatus === 'aberto' ? (
+                    <Clock className="w-3.5 h-3.5" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isStatusConfirmBusy
+                      ? 'Atualizando...'
+                      : statusConfirm.nextStatus === 'aberto'
+                      ? 'Confirmar: Em aberto'
+                      : 'Confirmar: Concluída'}
+                  </span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
