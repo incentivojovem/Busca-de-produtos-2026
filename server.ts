@@ -1810,7 +1810,7 @@ async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolled
         store.history.unshift(archiveEntry);
       }
       store.history.sort((a, b) => b.archivedAt.localeCompare(a.archivedAt));
-      store.history = store.history.slice(0, 180);
+      store.history = store.history.slice(0, 400);
     }
 
     // Tag requests and shortage notes from the rolled-over day with its historyId so separators can continue seamlessly
@@ -2849,7 +2849,7 @@ app.post('/api/order-control/archive', async (req: Request, res: Response) => {
           status: entryStatus
         };
         store.history.unshift(archiveEntry);
-        store.history = store.history.slice(0, 180);
+        store.history = store.history.slice(0, 400);
 
         store.requests = store.requests.map(r =>
           !r.historyId && r.dateKey === store.current.dateKey ? { ...r, historyId: entryId } : r

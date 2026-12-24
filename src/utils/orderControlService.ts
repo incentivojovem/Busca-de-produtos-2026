@@ -243,7 +243,7 @@ function readLocalCurrent(): DailyOrderControlData | null {
 
 function saveLocalHistory(history: DailyOrderHistoryRecord[]): void {
   try {
-    localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(history.slice(0, 60)));
+    localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(history.slice(0, 180)));
   } catch {
     // ignore storage errors
   }
@@ -1408,7 +1408,7 @@ export async function fetchOrderControlHistory(options?: {
     if (merged.size === 0 || forceRefresh) {
       try {
         const snap = await getDocs(
-          query(collection(db, HISTORY_COLLECTION), orderBy('archivedAt', 'desc'), limit(90))
+          query(collection(db, HISTORY_COLLECTION), orderBy('archivedAt', 'desc'), limit(400))
         );
         snap.docs.forEach(d => {
           const item = d.data() as DailyOrderHistoryRecord;
