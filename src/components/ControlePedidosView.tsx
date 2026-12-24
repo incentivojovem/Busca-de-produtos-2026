@@ -2631,8 +2631,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   <button
                                     className={`small inline-flex items-center justify-center ${
                                       inRoute
-                                        ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300'
-                                        : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100'
+                                        ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300 dark:!border-emerald-700'
+                                        : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100 dark:!bg-blue-950/60 dark:!text-blue-300 dark:!border-blue-800 dark:hover:!bg-blue-900/60'
                                     }`}
                                     onClick={e => {
                                       e.stopPropagation();
@@ -2796,8 +2796,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     <button
                                       className={`small inline-flex items-center justify-center ${
                                         inRoute
-                                          ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300'
-                                          : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100'
+                                          ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300 dark:!border-emerald-700'
+                                          : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100 dark:!bg-blue-950/60 dark:!text-blue-300 dark:!border-blue-800 dark:hover:!bg-blue-900/60'
                                       }`}
                                       onClick={e => {
                                         e.stopPropagation();

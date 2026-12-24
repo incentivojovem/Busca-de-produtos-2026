@@ -1207,7 +1207,7 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
                     type="button"
                     onClick={() => setQuickQuery('')}
                     aria-label="Limpar busca"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -1666,7 +1666,7 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
                       type="checkbox"
                       checked={keepHighPriorityFirst}
                       onChange={e => setKeepHighPriorityFirst(e.target.checked)}
-                      className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      className="rounded border-slate-300 dark:border-slate-600 dark:bg-slate-800 text-emerald-600 focus:ring-emerald-500"
                     />
                     Manter prioridade Alta primeiro
                   </label>
@@ -1809,7 +1809,7 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShowNewRouteModal(false)}
-                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                 aria-label="Fechar"
               >
                 <X className="w-4 h-4" />
