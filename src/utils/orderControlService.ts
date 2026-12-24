@@ -1791,6 +1791,8 @@ export async function registerClientInOrderControl(payload: {
   code?: string;
   name: string;
   separador?: string;
+  prioridade?: boolean;
+  obs?: string;
 }): Promise<{
   data: DailyOrderControlData;
   assignedPedido: number;
@@ -1804,6 +1806,8 @@ export async function registerClientInOrderControl(payload: {
   const cleanCode = String(payload.code ?? '').trim().toUpperCase();
   const cleanName = String(payload.name ?? '').trim().toUpperCase();
   const cleanSep = String(payload.separador ?? '').trim().toUpperCase();
+  const isPriority = Boolean(payload.prioridade);
+  const cleanObs = String(payload.obs ?? '').trim().toUpperCase().slice(0, 120);
 
   if (!cleanName) {
     throw new Error('Nome do cliente é obrigatório.');
@@ -1821,7 +1825,9 @@ export async function registerClientInOrderControl(payload: {
       body: JSON.stringify({
         code: cleanCode,
         name: cleanName,
-        separador: cleanSep
+        separador: cleanSep,
+        prioridade: isPriority,
+        obs: cleanObs
       })
     });
 
@@ -1894,8 +1900,8 @@ export async function registerClientInOrderControl(payload: {
     pedido: slotIdx + 1,
     cliente: fallbackClienteText,
     separador: cleanSep.slice(0, 80),
-    obs: '',
-    prioridade: false
+    obs: cleanObs,
+    prioridade: isPriority
   };
 
   const savedRes = await saveCurrentOrderControl({

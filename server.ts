@@ -2902,6 +2902,8 @@ app.post('/api/order-control/register', async (req: Request, res: Response) => {
   const rawCode = String(req.body?.code ?? '').trim().toUpperCase();
   const rawName = String(req.body?.name ?? '').trim().toUpperCase();
   const rawSeparador = String(req.body?.separador ?? '').trim().toUpperCase();
+  const rawPrioridade = Boolean(req.body?.prioridade);
+  const rawObs = String(req.body?.obs ?? '').trim().toUpperCase();
 
   if (!rawName) {
     return res.status(400).json({ error: 'Nome do cliente é obrigatório para registrar na lista.' });
@@ -2909,6 +2911,7 @@ app.post('/api/order-control/register', async (req: Request, res: Response) => {
 
   const clienteText = (rawCode ? `${rawCode} - ${rawName}` : rawName).slice(0, 140);
   const separadorText = rawSeparador.slice(0, 80);
+  const obsText = rawObs.slice(0, 120);
 
   try {
     const result = await runWithOrderControlLock(async () => {
@@ -2929,8 +2932,8 @@ app.post('/api/order-control/register', async (req: Request, res: Response) => {
         pedido: slotIdx + 1,
         cliente: clienteText,
         separador: separadorText,
-        obs: '',
-        prioridade: false
+        obs: obsText,
+        prioridade: rawPrioridade
       };
 
       store.current = {
