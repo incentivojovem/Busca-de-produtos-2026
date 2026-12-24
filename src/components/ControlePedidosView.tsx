@@ -2996,6 +2996,28 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     <BarChart3 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
                     <span className="hidden sm:inline">Dados</span>
                   </button>
+                  {!isAdmin && (
+                    <>
+                      <span
+                        aria-hidden="true"
+                        className="w-px h-4 bg-slate-300/80 dark:bg-slate-700 mx-0.5 shrink-0"
+                      />
+                      <button
+                        type="button"
+                        onClick={onToggleTheme}
+                        title={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+                        aria-label={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+                        aria-pressed={isDark}
+                        className="flex-1 sm:flex-initial h-8 sm:h-7 sm:w-7 px-1.5 sm:px-0 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center transition cursor-pointer text-slate-600 dark:text-amber-400 hover:bg-white dark:hover:bg-slate-900 hover:text-blue-600 dark:hover:text-amber-300 shrink-0"
+                      >
+                        {isDark ? (
+                          <Sun className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                        ) : (
+                          <Moon className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                        )}
+                      </button>
+                    </>
+                  )}
                 </div>
 
                 {!isAdmin && (activeOpenHistory || latestArchived || updatedTimeLabel) && (
@@ -3502,7 +3524,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     setSearchTerm('');
                     setRowFilter('all');
                   }}
-                  className="h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-slate-50 cursor-pointer"
+                  className="h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
                 >
                   Mostrar todas as 60 linhas
                 </button>
