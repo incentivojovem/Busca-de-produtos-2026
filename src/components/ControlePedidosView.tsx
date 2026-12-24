@@ -276,6 +276,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   } | null>(null);
   const [sepFilterActive, setSepFilterActive] = useState(false);
   const [focusedClientRowIndex, setFocusedClientRowIndex] = useState<number | null>(null);
+  const [focusedCodeRowIndex, setFocusedCodeRowIndex] = useState<number | null>(null);
+  const [codeDraft, setCodeDraft] = useState('');
+  const [codeHighlightIndex, setCodeHighlightIndex] = useState(0);
+  const [codePickerPos, setCodePickerPos] = useState<{
+    index: number;
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+  } | null>(null);
 
   const activePublicArchived = useMemo(
     () => (isAdmin ? null : activeOpenHistory || (publicViewArchived ? latestArchived : null)),
@@ -302,11 +312,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const displayedHistoryIdRef = useRef<string | undefined>(displayedHistoryId);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clientInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const codeInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const historyClientInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const sepInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const publicSepButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const obsInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const sepDropdownRef = useRef<HTMLDivElement | null>(null);
+  const codeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const codeAppliedRef = useRef(false);
 
   useEffect(() => {
     latestDataRef.current = orderData;
@@ -631,6 +644,37 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     };
   }, [openSepPicker]);
 
+  // Close inline code lookup dropdown on outside click, scroll or resize
+  useEffect(() => {
+    if (!codePickerPos) return;
+
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (codeDropdownRef.current?.contains(target)) return;
+      const activeInput = codeInputRefs.current[codePickerPos.index];
+      if (activeInput?.contains(target)) return;
+      setCodePickerPos(null);
+    };
+
+    const handleScroll = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && codeDropdownRef.current?.contains(target)) return;
+      setCodePickerPos(null);
+    };
+
+    const handleResize = () => setCodePickerPos(null);
+
+    document.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [codePickerPos]);
+
   const persistNow = useCallback(
     async (
       dataToSave: DailyOrderControlData,
@@ -853,12 +897,358 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     });
   };
 
+  const indexedCodeClients = useMemo(() => {
+    if (!isAdmin || !smartClientSearch?.clients?.length) return [];
+    const seen = new Set<string>();
+    const list: Array<{
+      code: string;
+      normCode: string;
+      name: string;
+      normName: string;
+      fantasia: string;
+      bairro: string;
+      normCnpj: string;
+      formatted: string;
+    }> = [];
+    for (const rec of smartClientSearch.clients) {
+      const rawCode = getClientCode(rec, smartClientSearch.clientHeaders).trim().toUpperCase();
+      const rawName = getName(
+        { category: 'clientes', record: rec },
+        smartClientSearch.prodHeaders,
+        smartClientSearch.clientHeaders
+      )
+        .trim()
+        .toUpperCase();
+      if (!rawCode && !rawName) continue;
+      const normCode = rawCode.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const dedupeKey = `${normCode}|${rawName}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      const extras = clientExtras(rec);
+      const formatted = (rawCode ? `${rawCode} - ${rawName}` : rawName).slice(0, 140).toUpperCase();
+      list.push({
+        code: rawCode,
+        normCode,
+        name: rawName,
+        normName: rawName.toLowerCase(),
+        fantasia: String(extras.fantasia || '').trim().toUpperCase(),
+        bairro: String(extras.bairro || '').trim(),
+        normCnpj: String(extras.cnpj || '').toLowerCase().replace(/[^a-z0-9]/g, ''),
+        formatted
+      });
+    }
+    return list;
+  }, [isAdmin, smartClientSearch]);
+
+  const codeLookupMatches = useMemo(() => {
+    if (focusedCodeRowIndex === null || !indexedCodeClients.length) return [];
+    const trimmed = codeDraft.trim();
+    if (!trimmed) {
+      // Show recent searched clients first when empty for quick selection
+      const recent = smartClientSearch?.recentClients || [];
+      const fromRecent: typeof indexedCodeClients = [];
+      const usedCodes = new Set<string>();
+      for (const rc of recent) {
+        const rcNormCode = String(rc.code || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const found = indexedCodeClients.find(
+          c => (rcNormCode && c.normCode === rcNormCode) || c.name === rc.name.trim().toUpperCase()
+        );
+        if (found && !usedCodes.has(found.formatted)) {
+          usedCodes.add(found.formatted);
+          fromRecent.push(found);
+        }
+        if (fromRecent.length >= 6) break;
+      }
+      return fromRecent;
+    }
+
+    const lowerQ = trimmed.toLowerCase();
+    const normQ = lowerQ.replace(/[^a-z0-9]/g, '');
+    const scored: Array<{ entry: (typeof indexedCodeClients)[number]; rank: number }> = [];
+
+    for (const entry of indexedCodeClients) {
+      if (normQ && entry.normCode === normQ) {
+        scored.push({ entry, rank: 0 });
+      } else if (normQ && entry.normCode.startsWith(normQ)) {
+        scored.push({ entry, rank: 1 });
+      } else if (normQ && entry.normCode.includes(normQ)) {
+        scored.push({ entry, rank: 2 });
+      } else if (entry.normName.includes(lowerQ) || entry.fantasia.toLowerCase().includes(lowerQ)) {
+        scored.push({ entry, rank: 3 });
+      } else if (normQ.length >= 4 && entry.normCnpj.includes(normQ)) {
+        scored.push({ entry, rank: 4 });
+      }
+    }
+
+    scored.sort((a, b) => a.rank - b.rank || a.entry.code.localeCompare(b.entry.code));
+    return scored.slice(0, 8).map(s => s.entry);
+  }, [focusedCodeRowIndex, codeDraft, indexedCodeClients, smartClientSearch]);
+
+  const updateCodePickerPosition = useCallback((index: number, el?: HTMLElement | null) => {
+    const target = el || codeInputRefs.current[index];
+    if (!target) return;
+    const rect = target.getBoundingClientRect();
+    const isNarrow = window.innerWidth < 640;
+    const width = isNarrow
+      ? Math.min(window.innerWidth - 16, 340)
+      : Math.min(window.innerWidth - 16, 380);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    if (spaceBelow < 240 && spaceAbove > spaceBelow) {
+      setCodePickerPos({
+        index,
+        bottom: window.innerHeight - rect.top + 4,
+        left,
+        width
+      });
+    } else {
+      setCodePickerPos({
+        index,
+        top: rect.bottom + 4,
+        left,
+        width
+      });
+    }
+  }, []);
+
   const focusClientRow = useCallback((index: number) => {
+    setFocusedCodeRowIndex(null);
+    setCodePickerPos(null);
     setFocusedClientRowIndex(index);
     requestAnimationFrame(() => {
       clientInputRefs.current[index]?.focus();
     });
   }, []);
+
+  const focusCodeRow = useCallback(
+    (index: number) => {
+      if (!isAdmin) return;
+      const row = latestDataRef.current.rows[index];
+      if (!row) return;
+      const parsed = splitClienteCodeAndName(row.cliente);
+      setFocusedClientRowIndex(null);
+      setOpenSepPicker(null);
+      codeAppliedRef.current = false;
+      setCodeDraft(parsed.hasCode ? parsed.code : '');
+      setCodeHighlightIndex(0);
+      setFocusedCodeRowIndex(index);
+      requestAnimationFrame(() => {
+        const input = codeInputRefs.current[index];
+        if (input) {
+          input.focus();
+          input.select();
+          updateCodePickerPosition(index, input);
+        }
+      });
+    },
+    [isAdmin, updateCodePickerPosition]
+  );
+
+  const applyClientMatchToRow = useCallback(
+    (
+      index: number,
+      entry: { code: string; name: string; formatted: string },
+      options?: { advanceNext?: boolean; showToast?: boolean }
+    ) => {
+      if (!isAdmin) return;
+      const nextRows = [...latestDataRef.current.rows];
+      const targetRow = nextRows[index];
+      if (!targetRow) return;
+      codeAppliedRef.current = true;
+      nextRows[index] = {
+        ...targetRow,
+        cliente: entry.formatted
+      };
+      const updated: DailyOrderControlData = {
+        ...latestDataRef.current,
+        rows: nextRows
+      };
+      setOrderData(updated);
+      setFocusedCodeRowIndex(null);
+      setCodePickerPos(null);
+      setCodeDraft('');
+      schedulePatchSave({ type: 'row', index, fields: { cliente: entry.formatted } }, true);
+      if (options?.showToast) {
+        onToast?.(
+          entry.code
+            ? `Pedido ${targetRow.pedido}: ${entry.code} - ${entry.name}`
+            : `Pedido ${targetRow.pedido}: ${entry.name}`
+        );
+      }
+      if (options?.advanceNext && index + 1 < nextRows.length) {
+        requestAnimationFrame(() => {
+          focusCodeRow(index + 1);
+        });
+      }
+    },
+    [isAdmin, schedulePatchSave, onToast, focusCodeRow]
+  );
+
+  const commitManualCodeValue = useCallback(
+    (index: number, rawCode: string) => {
+      if (!isAdmin) return;
+      const nextRows = [...latestDataRef.current.rows];
+      const targetRow = nextRows[index];
+      if (!targetRow) return;
+      const trimmed = rawCode.trim().toUpperCase();
+      const parsed = splitClienteCodeAndName(targetRow.cliente);
+      let nextCliente = targetRow.cliente;
+      if (!trimmed) {
+        nextCliente = parsed.hasCode ? parsed.name.trim().toUpperCase() : targetRow.cliente;
+      } else if (parsed.hasCode) {
+        nextCliente = `${trimmed} - ${parsed.name.trim()}`.slice(0, 140).toUpperCase();
+      } else if (parsed.name.trim()) {
+        nextCliente = `${trimmed} - ${parsed.name.trim()}`.slice(0, 140).toUpperCase();
+      } else {
+        nextCliente = `${trimmed} - `.slice(0, 140).toUpperCase();
+      }
+      if (nextCliente === targetRow.cliente) return;
+      nextRows[index] = {
+        ...targetRow,
+        cliente: nextCliente
+      };
+      const updated: DailyOrderControlData = {
+        ...latestDataRef.current,
+        rows: nextRows
+      };
+      setOrderData(updated);
+      schedulePatchSave({ type: 'row', index, fields: { cliente: nextCliente } }, true);
+    },
+    [isAdmin, schedulePatchSave]
+  );
+
+  const handleCodeInputChange = useCallback(
+    (index: number, rawValue: string) => {
+      const upper = rawValue.toUpperCase();
+      const prevTrim = codeDraft.trim();
+      setCodeDraft(upper);
+      setCodeHighlightIndex(0);
+      updateCodePickerPosition(index);
+
+      // Auto-fill code + client immediately when typing forward hits a unique exact code match
+      const nextTrim = upper.trim();
+      if (nextTrim.length > prevTrim.length && indexedCodeClients.length > 0) {
+        const normQ = nextTrim.toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (normQ.length >= 2) {
+          const exact = indexedCodeClients.find(c => c.normCode === normQ);
+          if (exact) {
+            const hasLongerPrefix = indexedCodeClients.some(
+              c => c.normCode !== normQ && c.normCode.startsWith(normQ)
+            );
+            if (!hasLongerPrefix) {
+              applyClientMatchToRow(index, exact, { advanceNext: false, showToast: true });
+            }
+          }
+        }
+      }
+    },
+    [codeDraft, indexedCodeClients, updateCodePickerPosition, applyClientMatchToRow]
+  );
+
+  const handleCodeInputBlur = useCallback(
+    (index: number) => {
+      if (codeAppliedRef.current) {
+        codeAppliedRef.current = false;
+        setFocusedCodeRowIndex(prev => (prev === index ? null : prev));
+        setCodePickerPos(null);
+        return;
+      }
+      const trimmed = codeDraft.trim().toUpperCase();
+      const normQ = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const exact = normQ
+        ? indexedCodeClients.find(c => c.normCode === normQ)
+        : undefined;
+      if (exact) {
+        applyClientMatchToRow(index, exact, { advanceNext: false, showToast: true });
+        return;
+      }
+      commitManualCodeValue(index, trimmed);
+      setFocusedCodeRowIndex(prev => (prev === index ? null : prev));
+      setCodePickerPos(null);
+    },
+    [codeDraft, indexedCodeClients, applyClientMatchToRow, commitManualCodeValue]
+  );
+
+  const handleCodeInputKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>, index: number) => {
+      if (e.key === 'ArrowDown' && codeLookupMatches.length > 0) {
+        e.preventDefault();
+        setCodeHighlightIndex(prev => (prev + 1) % codeLookupMatches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp' && codeLookupMatches.length > 0) {
+        e.preventDefault();
+        setCodeHighlightIndex(prev =>
+          prev <= 0 ? codeLookupMatches.length - 1 : prev - 1
+        );
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        codeAppliedRef.current = true;
+        setFocusedCodeRowIndex(null);
+        setCodePickerPos(null);
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const trimmed = codeDraft.trim();
+        if (codeLookupMatches.length > 0 && (trimmed || codeHighlightIndex >= 0)) {
+          const picked = codeLookupMatches[codeHighlightIndex] || codeLookupMatches[0];
+          if (picked && trimmed) {
+            applyClientMatchToRow(index, picked, { advanceNext: true, showToast: true });
+            return;
+          }
+        }
+        if (trimmed) {
+          codeAppliedRef.current = true;
+          commitManualCodeValue(index, trimmed);
+          setFocusedCodeRowIndex(null);
+          setCodePickerPos(null);
+          focusClientRow(index);
+          return;
+        }
+        if (index + 1 < latestDataRef.current.rows.length) {
+          codeAppliedRef.current = true;
+          focusCodeRow(index + 1);
+        }
+        return;
+      }
+      if (e.key === 'Tab' && !e.shiftKey) {
+        const trimmed = codeDraft.trim();
+        if (trimmed) {
+          e.preventDefault();
+          const normQ = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '');
+          const exact = indexedCodeClients.find(c => c.normCode === normQ);
+          if (exact) {
+            applyClientMatchToRow(index, exact, { advanceNext: false, showToast: true });
+          } else if (codeLookupMatches[codeHighlightIndex]) {
+            applyClientMatchToRow(index, codeLookupMatches[codeHighlightIndex], {
+              advanceNext: false,
+              showToast: true
+            });
+          } else {
+            codeAppliedRef.current = true;
+            commitManualCodeValue(index, trimmed);
+            setFocusedCodeRowIndex(null);
+            setCodePickerPos(null);
+          }
+          focusClientRow(index);
+        }
+      }
+    },
+    [
+      codeDraft,
+      codeHighlightIndex,
+      codeLookupMatches,
+      indexedCodeClients,
+      applyClientMatchToRow,
+      commitManualCodeValue,
+      focusClientRow,
+      focusCodeRow
+    ]
+  );
 
   const openSeparatorDropdown = useCallback((index: number, el: HTMLElement | null) => {
     if (!el) return;
@@ -3834,7 +4224,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       return (
                         <tr
                           key={row.pedido}
-                          className={`border-b border-slate-200/90 dark:border-slate-800 last:border-b-0 transition-colors ${
+                          className={`group border-b border-slate-200/90 dark:border-slate-800 last:border-b-0 transition-colors ${
                             isPriority
                               ? 'bg-red-50/85 dark:bg-red-950/35 hover:bg-red-50 dark:hover:bg-red-950/50'
                               : pendingReq
@@ -3872,72 +4262,28 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               ? splitClienteCodeAndName(displayCliente)
                               : null;
 
-                            if (isAdmin && focusedClientRowIndex === index) {
-                              return (
-                                <td
-                                  colSpan={2}
-                                  className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800"
-                                >
-                                  <div className="relative flex items-center h-10 w-full">
-                                    <input
-                                      ref={el => {
-                                        clientInputRefs.current[index] = el;
-                                      }}
-                                      autoFocus
-                                      type="text"
-                                      list="controle-pedidos-clientes-list"
-                                      aria-label={`Cliente pedido ${row.pedido}`}
-                                      value={row.cliente}
-                                      onBlur={() => {
-                                        setFocusedClientRowIndex(prev =>
-                                          prev === index ? null : prev
-                                        );
-                                        if (pendingOpsRef.current.length > 0) {
-                                          void flushPendingOps(false);
-                                        }
-                                      }}
-                                      onChange={e =>
-                                        handleRowFieldChange(index, 'cliente', e.target.value)
-                                      }
-                                      onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
-                                      placeholder="Código - Nome do cliente"
-                                      className={`w-full h-10 pl-3 ${
-                                        hasRowContent ? 'pr-10' : 'pr-3'
-                                      } bg-transparent text-xs sm:text-[13px] ${
-                                        isPriority
-                                          ? 'font-extrabold text-red-600 dark:text-red-400'
-                                          : 'font-bold text-slate-900 dark:text-slate-100'
-                                      } uppercase placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
-                                    />
-                                    {hasRowContent && (
-                                      <button
-                                        type="button"
-                                        tabIndex={-1}
-                                        onMouseDown={e => e.preventDefault()}
-                                        onClick={() => handleClearRow(index)}
-                                        title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
-                                        aria-label={`Limpar linha ${row.pedido}`}
-                                        className="absolute right-1.5 h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
-                              );
-                            }
-
                             return (
                               <>
                                 <td
                                   onClick={
-                                    isAdmin && (!hasCliente || !splitCliente?.hasCode)
-                                      ? () => focusClientRow(index)
+                                    isAdmin &&
+                                    focusedCodeRowIndex !== index &&
+                                    !(hasCliente && shortageNote)
+                                      ? () => focusCodeRow(index)
                                       : undefined
                                   }
-                                  className={`h-10 px-1.5 text-center align-middle border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold ${
-                                    isAdmin && (!hasCliente || !splitCliente?.hasCode)
-                                      ? 'cursor-text'
+                                  title={
+                                    isAdmin &&
+                                    focusedCodeRowIndex !== index &&
+                                    !(hasCliente && shortageNote)
+                                      ? 'Clique para digitar o código e preencher cliente automaticamente'
+                                      : undefined
+                                  }
+                                  className={`h-10 p-0 text-center align-middle border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold ${
+                                    isAdmin &&
+                                    focusedCodeRowIndex !== index &&
+                                    !(hasCliente && shortageNote)
+                                      ? 'cursor-text hover:bg-blue-50/80 dark:hover:bg-blue-950/35 transition-colors'
                                       : ''
                                   } ${
                                     isPriority
@@ -3945,35 +4291,63 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       : 'text-slate-800 dark:text-slate-200'
                                   }`}
                                 >
-                                  {isAdmin ? (
+                                  {isAdmin && focusedCodeRowIndex === index ? (
+                                    <input
+                                      ref={el => {
+                                        codeInputRefs.current[index] = el;
+                                      }}
+                                      autoFocus
+                                      type="text"
+                                      inputMode="search"
+                                      autoComplete="off"
+                                      aria-label={`Código do cliente pedido ${row.pedido}`}
+                                      value={codeDraft}
+                                      onFocus={e => updateCodePickerPosition(index, e.currentTarget)}
+                                      onChange={e => handleCodeInputChange(index, e.target.value)}
+                                      onBlur={() => handleCodeInputBlur(index)}
+                                      onKeyDown={e => handleCodeInputKeyDown(e, index)}
+                                      placeholder="Código..."
+                                      className={`w-full h-10 px-1.5 text-center font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold uppercase bg-blue-50/80 dark:bg-blue-950/50 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none ring-1 ring-inset ring-blue-500/70 ${
+                                        isPriority
+                                          ? 'text-red-600 dark:text-red-400'
+                                          : 'text-slate-900 dark:text-slate-100'
+                                      }`}
+                                    />
+                                  ) : isAdmin ? (
                                     hasCliente && splitCliente?.hasCode ? (
-                                      <button
-                                        type="button"
-                                        tabIndex={-1}
-                                        onClick={e => {
-                                          e.stopPropagation();
-                                          handleOpenShortageModal(row.pedido, row.cliente);
-                                        }}
-                                        title={
-                                          shortageNote
-                                            ? `Observação dos separadores disponível: ${shortageNote.note}`
-                                            : 'Clique no código para consultar observações de falta'
-                                        }
-                                        aria-label={`Ver observação do pedido ${row.pedido}`}
-                                        className={`inline-flex items-center justify-center gap-1 rounded px-1.5 py-0.5 max-w-full transition cursor-pointer ${
-                                          shortageNote
-                                            ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 dark:hover:bg-amber-900/70'
-                                            : 'hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300'
-                                        }`}
-                                      >
-                                        <span className="truncate">{splitCliente.code}</span>
-                                        {shortageNote && (
+                                      shortageNote ? (
+                                        <button
+                                          type="button"
+                                          tabIndex={-1}
+                                          onClick={e => {
+                                            e.stopPropagation();
+                                            handleOpenShortageModal(row.pedido, row.cliente);
+                                          }}
+                                          title={`Observação dos separadores disponível: ${shortageNote.note}`}
+                                          aria-label={`Ver observação do pedido ${row.pedido}`}
+                                          className="inline-flex items-center justify-center gap-1 rounded px-1.5 py-0.5 max-w-full transition cursor-pointer bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 dark:hover:bg-amber-900/70"
+                                        >
+                                          <span className="truncate">{splitCliente.code}</span>
                                           <span className="relative inline-flex items-center justify-center shrink-0">
                                             <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                                             <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
                                           </span>
-                                        )}
-                                      </button>
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          tabIndex={-1}
+                                          onClick={e => {
+                                            e.stopPropagation();
+                                            focusCodeRow(index);
+                                          }}
+                                          title="Clique para editar ou buscar cliente pelo código"
+                                          aria-label={`Editar código do pedido ${row.pedido}`}
+                                          className="inline-flex items-center justify-center rounded px-1.5 py-0.5 max-w-full transition cursor-text hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300"
+                                        >
+                                          <span className="truncate">{splitCliente.code}</span>
+                                        </button>
+                                      )
                                     ) : hasCliente && shortageNote ? (
                                       <button
                                         type="button"
@@ -3989,7 +4363,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         <MessageSquareWarning className="w-3.5 h-3.5" />
                                         <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
                                       </button>
-                                    ) : null
+                                    ) : (
+                                      <span className="text-[10px] font-sans font-semibold text-slate-400 dark:text-slate-500 opacity-0 group-hover:opacity-75 transition-opacity select-none">
+                                        + Código
+                                      </span>
+                                    )
                                   ) : hasCliente && splitCliente?.hasCode ? (
                                     <button
                                       type="button"
@@ -4029,7 +4407,53 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 </td>
 
                                 <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
-                                  {isAdmin ? (
+                                  {isAdmin && focusedClientRowIndex === index ? (
+                                    <div className="relative flex items-center h-10 w-full">
+                                      <input
+                                        ref={el => {
+                                          clientInputRefs.current[index] = el;
+                                        }}
+                                        autoFocus
+                                        type="text"
+                                        list="controle-pedidos-clientes-list"
+                                        aria-label={`Cliente pedido ${row.pedido}`}
+                                        value={row.cliente}
+                                        onBlur={() => {
+                                          setFocusedClientRowIndex(prev =>
+                                            prev === index ? null : prev
+                                          );
+                                          if (pendingOpsRef.current.length > 0) {
+                                            void flushPendingOps(false);
+                                          }
+                                        }}
+                                        onChange={e =>
+                                          handleRowFieldChange(index, 'cliente', e.target.value)
+                                        }
+                                        onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
+                                        placeholder="Código - Nome do cliente"
+                                        className={`w-full h-10 pl-3 ${
+                                          hasRowContent ? 'pr-10' : 'pr-3'
+                                        } bg-transparent text-xs sm:text-[13px] ${
+                                          isPriority
+                                            ? 'font-extrabold text-red-600 dark:text-red-400'
+                                            : 'font-bold text-slate-900 dark:text-slate-100'
+                                        } uppercase placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
+                                      />
+                                      {hasRowContent && (
+                                        <button
+                                          type="button"
+                                          tabIndex={-1}
+                                          onMouseDown={e => e.preventDefault()}
+                                          onClick={() => handleClearRow(index)}
+                                          title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
+                                          aria-label={`Limpar linha ${row.pedido}`}
+                                          className="absolute right-1.5 h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  ) : isAdmin ? (
                                     <div
                                       onClick={() => focusClientRow(index)}
                                       title={
@@ -5498,6 +5922,97 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      )}
+      {/* Floating Client Lookup Dropdown for manual CÓDIGO entry */}
+      {isAdmin && codePickerPos && focusedCodeRowIndex === codePickerPos.index && (
+        <div
+          ref={codeDropdownRef}
+          role="listbox"
+          aria-label="Buscar cliente por código"
+          style={{
+            position: 'fixed',
+            left: `${codePickerPos.left}px`,
+            width: `${codePickerPos.width}px`,
+            ...(codePickerPos.top !== undefined
+              ? { top: `${codePickerPos.top}px` }
+              : { bottom: `${codePickerPos.bottom}px` })
+          }}
+          className="z-50 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-80"
+        >
+          <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 truncate">
+              {codeDraft.trim()
+                ? `Buscar código · Pedido #${displayedOrderData.rows[codePickerPos.index]?.pedido}`
+                : `Clientes recentes · Pedido #${displayedOrderData.rows[codePickerPos.index]?.pedido}`}
+            </span>
+            {codeDraft.trim() && (
+              <span className="text-[10px] font-semibold text-blue-600 dark:text-blue-400 shrink-0">
+                {codeLookupMatches.length} encontrado{codeLookupMatches.length === 1 ? '' : 's'}
+              </span>
+            )}
+          </div>
+          {codeLookupMatches.length > 0 ? (
+            <div className="overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+              {codeLookupMatches.map((entry, idx) => {
+                const isHighlighted = idx === codeHighlightIndex;
+                const normDraft = codeDraft.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+                const isExact = Boolean(normDraft && entry.normCode === normDraft);
+                return (
+                  <button
+                    key={`${entry.code}-${entry.name}`}
+                    type="button"
+                    role="option"
+                    aria-selected={isHighlighted}
+                    onMouseDown={e => e.preventDefault()}
+                    onMouseEnter={() => setCodeHighlightIndex(idx)}
+                    onClick={() =>
+                      applyClientMatchToRow(codePickerPos.index, entry, {
+                        advanceNext: false,
+                        showToast: true
+                      })
+                    }
+                    className={`w-full px-3 py-2 text-left transition flex items-start justify-between gap-2 cursor-pointer ${
+                      isHighlighted
+                        ? 'bg-blue-50 dark:bg-blue-950/60'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        {entry.code && (
+                          <span className="font-['JetBrains_Mono',monospace] tabular-nums text-[11px] font-extrabold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/80 border border-blue-200/80 dark:border-blue-800/80 rounded px-1.5 py-0.5 shrink-0">
+                            {entry.code}
+                          </span>
+                        )}
+                        <span className="text-xs font-bold uppercase text-slate-900 dark:text-slate-100 truncate">
+                          {entry.name}
+                        </span>
+                      </div>
+                      {(entry.fantasia || entry.bairro) && (
+                        <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          {[entry.fantasia, entry.bairro].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                    {isExact && (
+                      <span className="text-[9px] font-extrabold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800 rounded px-1.5 py-0.5 shrink-0 self-center">
+                        Exato
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="px-3 py-3 text-xs text-slate-500 dark:text-slate-400">
+              {indexedCodeClients.length === 0
+                ? 'Base de clientes indisponível. Pressione Enter para manter o código manual.'
+                : codeDraft.trim()
+                ? 'Nenhum cliente encontrado para este código. Pressione Enter para manter manual e preencher o cliente.'
+                : 'Digite o código do cliente para buscar e preencher automaticamente.'}
+            </div>
+          )}
         </div>
       )}
       {/* Floating Separator Options Dropdown (ADM assigns directly; non-admin requests separation) */}
