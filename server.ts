@@ -2738,12 +2738,29 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
           ...(nextStatus ? { status: nextStatus } : {})
         };
       } else {
+        const nextRows = sanitizeOrderRows(rows);
+        const nextNota = String(notaAnterior ?? '').slice(0, 120).toUpperCase();
+        const incomingHasContent = hasOrderDayContent({
+          ...store.current,
+          notaAnterior: nextNota,
+          rows: nextRows
+        });
+        if (
+          !incomingHasContent &&
+          hasOrderDayContent(store.current) &&
+          req.body?.allowEmptyOverwrite !== true
+        ) {
+          return {
+            conflictEmptyOverwrite: true as const,
+            filledCount: countFilledOrderRows(store.current.rows)
+          };
+        }
         const nextStatus = sanitizeSheetStatus(req.body?.status) ?? store.current.status;
         store.current = {
           dateKey: todayKey,
           dateLabel: formatPtBrDateFromKey(todayKey),
-          notaAnterior: String(notaAnterior ?? '').slice(0, 120).toUpperCase(),
-          rows: sanitizeOrderRows(rows),
+          notaAnterior: nextNota,
+          rows: nextRows,
           updatedAt: new Date().toISOString(),
           updatedBy: authCheck.email,
           ...(nextStatus ? { status: nextStatus } : {})
@@ -2779,6 +2796,14 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
         ...payload
       };
     });
+
+    if ('conflictEmptyOverwrite' in result && result.conflictEmptyOverwrite) {
+      return res.status(409).json({
+        error: `Salvamento vazio bloqueado: a planilha de hoje já possui ${result.filledCount} pedido(s) preenchido(s). Use "Arquivar e Limpar" para zerar a planilha.`,
+        code: 'EMPTY_OVERWRITE_BLOCKED',
+        filledCount: result.filledCount
+      });
+    }
 
     if (result.conflictRollover) {
       return res.status(409).json({

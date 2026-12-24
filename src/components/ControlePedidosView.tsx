@@ -399,10 +399,25 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   // Real-time live sync across tabs & devices (BroadcastChannel + SSE + Firestore onSnapshot)
   useEffect(() => {
-    const mergeIncoming = (incoming: DailyOrderControlData, rolledOverFrom?: string | null) => {
+    const mergeIncoming = (
+      incoming: DailyOrderControlData,
+      rolledOverFrom?: string | null,
+      source?: 'sse' | 'firestore' | 'broadcast'
+    ) => {
       const current = latestDataRef.current;
       const isInitialSnapshot = !hasLoadedRemoteRef.current;
       const isNewerDay = Boolean(incoming.dateKey && current?.dateKey && incoming.dateKey !== current.dateKey);
+      // Never let a blank SSE snapshot from an uninitialized local server wipe out a populated same-day sheet in memory
+      if (
+        source === 'sse' &&
+        !rolledOverFrom &&
+        !isNewerDay &&
+        current &&
+        hasDailyOrderContent(current) &&
+        !hasDailyOrderContent(incoming)
+      ) {
+        return;
+      }
       const isNewerTs =
         isInitialSnapshot ||
         !current?.updatedAt ||
@@ -462,10 +477,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         activeOpenHistory: nextActiveOpen,
         archivedRequests: nextArchivedReqs,
         archivedShortageNotes: nextArchivedNotes,
-        rolledOverFrom
+        rolledOverFrom,
+        source
       }) => {
         if (data) {
-          mergeIncoming(data, rolledOverFrom);
+          mergeIncoming(data, rolledOverFrom, source);
         }
         if (Array.isArray(separators)) {
           setSavedSeparators(separators);

@@ -755,7 +755,6 @@ export async function fetchCurrentOrderControl(options?: {
                 : {})
             };
             rolledOverFrom = json.rolledOverFrom || null;
-            saveLocalCurrent(normalized);
 
             let separators: string[] | undefined;
             if (Array.isArray(json.separators)) {
@@ -793,6 +792,81 @@ export async function fetchCurrentOrderControl(options?: {
               archivedRequests,
               archivedShortageNotes
             });
+
+            // Safety recovery: if the local Express server started with an empty sheet (e.g. missing .data file)
+            // check Firestore for a populated sheet for the same day before accepting a blank response.
+            if (!hasDailyOrderContent(normalized)) {
+              try {
+                const fsSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
+                if (fsSnap.exists()) {
+                  const fsRaw = fsSnap.data() as Partial<DailyOrderControlData>;
+                  const fsKey = String(fsRaw?.dateKey || '').trim();
+                  const fsRows = normalizeDailyOrderRows(fsRaw?.rows);
+                  const fsNota = String(fsRaw?.notaAnterior ?? '');
+                  if (fsKey === normalized.dateKey && hasDailyOrderContent({ notaAnterior: fsNota, rows: fsRows })) {
+                    normalized.notaAnterior = fsNota;
+                    normalized.rows = fsRows;
+                    normalized.updatedAt = String(fsRaw?.updatedAt || normalized.updatedAt);
+                    if (fsRaw?.updatedBy) normalized.updatedBy = String(fsRaw.updatedBy);
+                    if (fsRaw?.status === 'aberto' || fsRaw?.status === 'concluido') {
+                      normalized.status = fsRaw.status;
+                    }
+                    // Also recover Firestore requests/shortage notes/separators if server returned none
+                    if (!requests || requests.length === 0) {
+                      const fsReqs = await fetchFirestoreRequestsForDate(fsKey).catch(() => []);
+                      if (fsReqs.length > 0) {
+                        requests = fsReqs;
+                        saveLocalRequests(requests, fsKey);
+                        memSet(MEM_ORDER_REQUESTS_KEY, requests, CACHE_TTL.ORDER_CONTROL_MS);
+                      }
+                    }
+                    if (!shortageNotes || shortageNotes.length === 0) {
+                      const fsNotes = await fetchFirestoreShortageNotesForDate(fsKey).catch(() => []);
+                      if (fsNotes.length > 0) {
+                        shortageNotes = fsNotes;
+                        saveLocalShortageNotes(shortageNotes, fsKey);
+                        memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, shortageNotes, CACHE_TTL.ORDER_CONTROL_MS);
+                      }
+                    }
+                    if (!separators || separators.length === 0) {
+                      const sepSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID)).catch(() => null);
+                      if (sepSnap?.exists()) {
+                        const rawSep = sepSnap.data() as { names?: unknown };
+                        const fsSeps = sanitizeSeparatorsList(rawSep?.names);
+                        if (fsSeps.length > 0) {
+                          separators = fsSeps;
+                          saveLocalSeparators(separators);
+                          memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+                        }
+                      }
+                    }
+                    // Best-effort hydrate local Express server so subsequent reads/edits don't start blank
+                    if (options?.isAdmin) {
+                      const hydrateToken = await getIdTokenOrNull();
+                      if (hydrateToken) {
+                        void tryProxyFetch('/api/order-control', {
+                          method: 'PUT',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: `Bearer ${hydrateToken}`
+                          },
+                          body: JSON.stringify({
+                            dateKey: normalized.dateKey,
+                            notaAnterior: normalized.notaAnterior,
+                            rows: normalized.rows,
+                            ...(normalized.status ? { status: normalized.status } : {})
+                          })
+                        }).catch(() => undefined);
+                      }
+                    }
+                  }
+                }
+              } catch {
+                // Non-blocking fallback if Firestore cannot be reached
+              }
+            }
+
+            saveLocalCurrent(normalized);
 
             // Keep Firestore mirror synced on rollover when ADM opens/logs in
             if (rolledOverFrom) {
@@ -998,6 +1072,39 @@ export async function saveCurrentOrderControl(payload: {
     throw new Error('Sessão administrativa necessária para salvar alterações.');
   }
 
+  // Protection against accidental blank overwrites: never let an empty sheet overwrite
+  // a populated same-day sheet in Firestore (except explicit single-row deletion of the last row,
+  // or the dedicated "Arquivar e Limpar" flow which bypasses saveCurrentOrderControl).
+  const isSingleRowClear = payload.patch?.type === 'clear_row';
+  const payloadHasContent = hasDailyOrderContent({
+    notaAnterior: payload.notaAnterior,
+    rows: payload.rows
+  });
+  if (!payloadHasContent) {
+    try {
+      const existingSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
+      if (existingSnap.exists()) {
+        const fsRaw = existingSnap.data() as Partial<DailyOrderControlData>;
+        const fsKey = String(fsRaw?.dateKey || '').trim();
+        const fsRows = normalizeDailyOrderRows(fsRaw?.rows);
+        const fsNota = String(fsRaw?.notaAnterior ?? '');
+        if (fsKey === payload.dateKey && hasDailyOrderContent({ notaAnterior: fsNota, rows: fsRows })) {
+          const fsFilled = countFilledDailyOrderRows(fsRows);
+          const allowLastRowClear = isSingleRowClear && fsFilled <= 1 && !fsNota.trim();
+          if (!allowLastRowClear) {
+            throw new Error(
+              `Salvamento vazio bloqueado: a planilha de hoje já possui ${fsFilled} pedido(s) preenchido(s) no banco. Recarregue a página para sincronizar ou use "Arquivar e Limpar".`
+            );
+          }
+        }
+      }
+    } catch (guardErr: any) {
+      if (String(guardErr?.message || '').includes('Salvamento vazio bloqueado')) {
+        throw guardErr;
+      }
+    }
+  }
+
   let serverSaved: DailyOrderControlData | null = null;
 
   try {
@@ -1035,6 +1142,13 @@ export async function saveCurrentOrderControl(payload: {
         };
       }
 
+      if (res.status === 409 && json?.code === 'EMPTY_OVERWRITE_BLOCKED') {
+        throw new Error(
+          json?.error ||
+            'Salvamento vazio bloqueado: a planilha atual já possui pedidos preenchidos. Use "Arquivar e Limpar" para zerar.'
+        );
+      }
+
       if (!res.ok) {
         throw new Error(json?.error || 'Erro ao salvar Controle de Pedidos.');
       }
@@ -1067,7 +1181,12 @@ export async function saveCurrentOrderControl(payload: {
   } catch (err: any) {
     // Only fall back to Firestore if server endpoint itself was unreachable (network error / 404 on static host)
     const msg = String(err?.message || '');
-    if (msg.includes('administradores') || msg.includes('Sessão') || msg.includes('DAY_ROLLED_OVER')) {
+    if (
+      msg.includes('administradores') ||
+      msg.includes('Sessão') ||
+      msg.includes('DAY_ROLLED_OVER') ||
+      msg.includes('Salvamento vazio bloqueado')
+    ) {
       throw err;
     }
   }
@@ -1132,11 +1251,35 @@ export async function saveCurrentOrderControl(payload: {
 
   // Persist to Firestore: required when Express backend is unavailable so public viewers see ADM edits;
   // best-effort mirror when Express server already saved the canonical copy.
+  // Final guard: never overwrite a populated Firestore same-day document with an empty effectiveData
+  // (e.g. if the Express server returned a blank state because its local .data file was empty).
   try {
+    if (!hasDailyOrderContent(effectiveData)) {
+      const existingSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
+      if (existingSnap.exists()) {
+        const fsRaw = existingSnap.data() as Partial<DailyOrderControlData>;
+        const fsKey = String(fsRaw?.dateKey || '').trim();
+        const fsRows = normalizeDailyOrderRows(fsRaw?.rows);
+        const fsNota = String(fsRaw?.notaAnterior ?? '');
+        if (fsKey === effectiveData.dateKey && hasDailyOrderContent({ notaAnterior: fsNota, rows: fsRows })) {
+          const fsFilled = countFilledDailyOrderRows(fsRows);
+          const allowLastRowClear = isSingleRowClear && fsFilled <= 1 && !fsNota.trim();
+          if (!allowLastRowClear) {
+            throw new Error(
+              `Salvamento vazio bloqueado: a planilha de hoje já possui ${fsFilled} pedido(s) preenchido(s) no banco. Recarregue a página para sincronizar.`
+            );
+          }
+        }
+      }
+    }
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID), effectiveData);
     await clearStaleFirestoreRequestsIfAdmin(effectiveData);
     await clearStaleFirestoreShortageNotesIfAdmin(effectiveData);
   } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('Salvamento vazio bloqueado')) {
+      throw err;
+    }
     if (!serverSaved) {
       const code = String(err?.code || '');
       if (code === 'permission-denied') {
@@ -3048,7 +3191,14 @@ export function subscribeToOrderControlUpdates(options: {
           requests?: OrderSeparatorRequest[];
           shortageNotes?: OrderShortageNote[];
         }>(MEM_ORDER_CURRENT_KEY);
-        if (!cached?.data?.updatedAt || nextData.updatedAt >= cached.data.updatedAt) {
+        const cachedIsPopulated = Boolean(cached?.data && hasDailyOrderContent(cached.data));
+        const nextIsPopulated = hasDailyOrderContent(nextData);
+        const allowOverwrite =
+          !cached?.data?.updatedAt ||
+          (nextIsPopulated && nextData.updatedAt >= cached.data.updatedAt) ||
+          (!cachedIsPopulated && nextData.updatedAt >= cached.data.updatedAt) ||
+          (cachedIsPopulated && !nextIsPopulated && nextData.updatedAt > cached.data.updatedAt);
+        if (allowOverwrite) {
           saveLocalCurrent(nextData);
           writeMemCurrentPreservingMeta({
             data: nextData,
