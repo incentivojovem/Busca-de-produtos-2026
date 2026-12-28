@@ -186,9 +186,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [rowFilter, setRowFilter] = useState<RowFilter>('all');
   const [isHeaderExpanded, setIsHeaderExpanded] = useState<boolean>(() => {
     try {
-      return localStorage.getItem(HEADER_EXPANDED_STORAGE_KEY) === 'true';
+      const saved = localStorage.getItem(HEADER_EXPANDED_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
     } catch {
-      return false;
+      return true;
     }
   });
 
@@ -2452,7 +2453,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   return (
     <div
-      className={`min-h-screen w-full overflow-x-hidden transition-colors ${
+      className={`min-h-screen w-full transition-colors ${
+        isAdmin ? 'overflow-x-clip' : 'overflow-x-hidden'
+      } ${
         isPublicRoute
           ? 'bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100'
           : ''
@@ -2497,111 +2500,60 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         </header>
       )}
 
-      <div className="w-full max-w-[1180px] mx-auto px-2.5 sm:px-6 py-3 sm:py-6 space-y-3 sm:space-y-4">
-        {/* Top Control Panel */}
-        <section
-          className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl ${
-            isAdmin ? 'p-3 sm:p-4 space-y-3' : 'px-3 py-2.5 sm:px-5 sm:py-3.5 space-y-2.5 sm:space-y-3'
-          }`}
-        >
-          {isAdmin && (
-            <div className="space-y-3">
-              {/* Compact collapsible header bar */}
-              <div className="flex items-center justify-between gap-2.5">
-                <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  {onBack && (
-                    <button
-                      type="button"
-                      onClick={onBack}
-                      className="h-8 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
-                    >
-                      <ArrowLeft className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Voltar</span>
-                    </button>
-                  )}
-
+      <div
+        className={
+          isAdmin
+            ? 'w-full max-w-none px-2 py-2 sm:px-2.5 sm:py-2 flex flex-col md:flex-row md:items-start gap-2'
+            : 'w-full max-w-[1180px] mx-auto px-2.5 sm:px-6 py-3 sm:py-6 space-y-3 sm:space-y-4'
+        }
+      >
+        {/* Top Control Panel (Admin: slim left tower menu | Public: original top bar) */}
+        {isAdmin ? (
+          <aside
+            aria-label="Menu de controles e atalhos"
+            className={`w-full md:w-[20%] md:min-w-[200px] md:max-w-[290px] shrink-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 space-y-2.5 md:sticky ${
+              isPublicRoute && !isLoggedIn
+                ? 'md:top-[64px]'
+                : isPublicRoute && isLoggedIn
+                ? 'md:top-2'
+                : 'md:top-[72px]'
+            } ${smartDropdownOpen ? 'z-50' : 'z-20'}`}
+          >
+            {/* Header: Back + Status dot + Title & Metadata */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                {onBack ? (
                   <button
                     type="button"
-                    onClick={toggleHeaderExpanded}
-                    aria-expanded={isHeaderExpanded}
-                    aria-controls="controle-pedidos-admin-header-details"
-                    className="flex items-center gap-2.5 min-w-0 flex-1 text-left group cursor-pointer rounded-xl py-0.5 pr-2 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition"
+                    onClick={onBack}
+                    title="Voltar"
+                    className="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition cursor-pointer"
                   >
-                    <div className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
-                      <ClipboardList className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <h1 className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif] leading-tight truncate">
-                        Controle de Pedidos
-                      </h1>
-                      <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums">
-                        <span>{orderData.dateLabel}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{filledCount}/60</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{withSeparatorCount} sep.</span>
-                        {activeSubTab === 'historico' && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-blue-600 dark:text-blue-400 font-bold font-sans">Histórico</span>
-                          </>
-                        )}
-                      </span>
-                    </div>
+                    <ArrowLeft className="w-3 h-3" />
+                    <span>Voltar</span>
                   </button>
-                </div>
+                ) : (
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    ADM
+                  </span>
+                )}
 
-                <div className="flex items-center gap-2 shrink-0">
-                  {activeOpenHistory && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleSwitchSubTab('historico');
-                        setExpandedHistoryId(activeOpenHistory.id);
-                      }}
-                      title={`Planilha de ${activeOpenHistory.dateLabel} está Em aberto para os separadores`}
-                      className="h-7 px-2.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap hover:bg-amber-200/80 dark:hover:bg-amber-900/60 transition cursor-pointer"
-                    >
-                      <History className="w-3 h-3 shrink-0" />
-                      <span className="hidden sm:inline">{activeOpenHistory.dateLabel} aberta</span>
-                    </button>
-                  )}
-                  {(pendingRequests.length > 0 || archivedPendingTotal > 0) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (pendingRequests.length > 0) {
-                          setActiveSubTab('lista');
-                          setRowFilter('solicitacoes');
-                        } else {
-                          handleSwitchSubTab('historico');
-                          const firstId = Array.from(archivedPendingByHistoryId.keys())[0];
-                          if (firstId) setExpandedHistoryId(firstId);
-                        }
-                      }}
-                      title="Ver solicitações de separação pendentes"
-                      className="h-7 px-2.5 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap hover:bg-amber-200/80 dark:hover:bg-amber-900/60 transition cursor-pointer"
-                    >
-                      <Clock className="w-3 h-3 shrink-0" />
-                      <span className="tabular-nums">
-                        {pendingRequests.length + archivedPendingTotal}
-                        <span className="hidden sm:inline"> pend.</span>
-                      </span>
-                    </button>
-                  )}
+                <span
+                  title={
+                    saveState === 'saving'
+                      ? 'Salvando alterações...'
+                      : saveState === 'dirty'
+                      ? 'Alterações não salvas...'
+                      : saveState === 'error'
+                      ? 'Falha ao salvar'
+                      : updatedTimeLabel
+                      ? `Salvo às ${updatedTimeLabel}`
+                      : 'Sincronizado'
+                  }
+                  className="inline-flex items-center gap-1 text-[9.5px] font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap"
+                >
                   <span
-                    title={
-                      saveState === 'saving'
-                        ? 'Salvando alterações...'
-                        : saveState === 'dirty'
-                        ? 'Alterações não salvas...'
-                        : saveState === 'error'
-                        ? 'Falha ao salvar'
-                        : updatedTimeLabel
-                        ? `Salvo às ${updatedTimeLabel}`
-                        : 'Sincronizado'
-                    }
-                    className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                    className={`w-2 h-2 rounded-full shrink-0 ${
                       saveState === 'saving'
                         ? 'bg-blue-500 animate-pulse'
                         : saveState === 'dirty'
@@ -2611,257 +2563,131 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         : 'bg-emerald-500'
                     }`}
                   />
+                  <span className="font-['JetBrains_Mono',monospace] tabular-nums">
+                    {saveState === 'saving'
+                      ? '...'
+                      : saveState === 'dirty'
+                      ? 'pend.'
+                      : saveState === 'error'
+                      ? 'erro'
+                      : updatedTimeLabel || 'ok'}
+                  </span>
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className="w-7 h-7 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-800 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <ClipboardList className="w-3.5 h-3.5" />
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-xs font-extrabold tracking-tight text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif] leading-tight truncate">
+                    Controle de Pedidos
+                  </h1>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums leading-tight truncate">
+                    {orderData.dateLabel}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-1 px-1.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 text-[9.5px] font-['JetBrains_Mono',monospace] tabular-nums text-slate-600 dark:text-slate-300">
+                <span title="Linhas preenchidas">{filledCount}/60</span>
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                <span title="Pedidos com separador">{withSeparatorCount} sep.</span>
+              </div>
+            </div>
+
+            {/* Active Alert Shortcuts */}
+            {(activeOpenHistory || pendingRequests.length > 0 || archivedPendingTotal > 0) && (
+              <div className="flex flex-col gap-1 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+                {activeOpenHistory && (
                   <button
                     type="button"
-                    onClick={toggleHeaderExpanded}
-                    aria-expanded={isHeaderExpanded}
-                    aria-controls="controle-pedidos-admin-header-details"
-                    title={isHeaderExpanded ? 'Ocultar cabeçalho' : 'Exibir cabeçalho completo'}
-                    className="h-8 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition cursor-pointer"
+                    onClick={() => {
+                      handleSwitchSubTab('historico');
+                      setExpandedHistoryId(activeOpenHistory.id);
+                    }}
+                    title={`Planilha de ${activeOpenHistory.dateLabel} está Em aberto para os separadores`}
+                    className="w-full h-7 px-2 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-[10px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-amber-200/80 dark:hover:bg-amber-900/60 transition cursor-pointer"
                   >
-                    <span className="hidden sm:inline">{isHeaderExpanded ? 'Ocultar' : 'Exibir'}</span>
-                    {isHeaderExpanded ? (
-                      <ChevronUp className="w-4 h-4" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4" />
-                    )}
+                    <History className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{activeOpenHistory.dateLabel} aberta</span>
                   </button>
-                </div>
+                )}
+                {(pendingRequests.length > 0 || archivedPendingTotal > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (pendingRequests.length > 0) {
+                        setActiveSubTab('lista');
+                        setRowFilter('solicitacoes');
+                      } else {
+                        handleSwitchSubTab('historico');
+                        const firstId = Array.from(archivedPendingByHistoryId.keys())[0];
+                        if (firstId) setExpandedHistoryId(firstId);
+                      }
+                    }}
+                    title="Ver solicitações de separação pendentes"
+                    className="w-full h-7 px-2 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-[10px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap hover:bg-amber-200/80 dark:hover:bg-amber-900/60 transition cursor-pointer"
+                  >
+                    <Clock className="w-3 h-3 shrink-0" />
+                    <span className="tabular-nums truncate">
+                      {pendingRequests.length + archivedPendingTotal} pend.
+                    </span>
+                  </button>
+                )}
               </div>
+            )}
 
-              {/* Expandable full admin header content */}
-              {isHeaderExpanded && (
-                <div
-                  id="controle-pedidos-admin-header-details"
-                  className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-3"
-                >
-                  {/* Row 1: Metadata + View Tabs + Refresh */}
-                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums">
-                      <span>{orderData.dateLabel}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>60 linhas</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{filledCount} preenchido(s)</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{withSeparatorCount} com separador</span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <div
-                        role="tablist"
-                        aria-label="Visualização do Controle de Pedidos"
-                        className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
-                      >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={activeSubTab === 'lista'}
-                          onClick={() => handleSwitchSubTab('lista')}
-                          className={`h-8 px-3 rounded-lg text-xs font-bold whitespace-nowrap transition cursor-pointer ${
-                            activeSubTab === 'lista'
-                              ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                          }`}
-                        >
-                          Planilha (60)
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={activeSubTab === 'historico'}
-                          onClick={() => handleSwitchSubTab('historico')}
-                          className={`h-8 px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
-                            activeSubTab === 'historico'
-                              ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                          }`}
-                        >
-                          <History className="w-3.5 h-3.5" />
-                          <span>Histórico</span>
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => loadCurrent(false, true)}
-                        disabled={loading}
-                        title="Atualizar lista"
-                        className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-                        <span>Atualizar</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Row 2: Save Status + Sheet Action Buttons */}
-                  {activeSubTab === 'lista' && (
-                    <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
-                      <div className="inline-flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 font-medium whitespace-nowrap">
-                        <span
-                          className={`w-2 h-2 rounded-full ${
-                            saveState === 'saving'
-                              ? 'bg-blue-500 animate-pulse'
-                              : saveState === 'dirty'
-                              ? 'bg-amber-500'
-                              : saveState === 'error'
-                              ? 'bg-rose-500'
-                              : 'bg-emerald-500'
-                          }`}
-                        />
-                        <span>
-                          {saveState === 'saving'
-                            ? 'Salvando alterações...'
-                            : saveState === 'dirty'
-                            ? 'Alterações não salvas...'
-                            : saveState === 'error'
-                            ? 'Falha ao salvar'
-                            : updatedTimeLabel
-                            ? `Salvo às ${updatedTimeLabel}`
-                            : 'Sincronizado'}
-                        </span>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={togglingCurrentStatus}
-                          onClick={requestToggleCurrentSheetStatus}
-                          title={
-                            orderData.status === 'aberto'
-                              ? 'Planilha de hoje marcada como Em aberto (seguirá visível após 00h). Clique para marcar como Concluída.'
-                              : 'Marcar planilha de hoje como Em aberto (seguirá disponível para os separadores mesmo após 00h).'
-                          }
-                          className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer disabled:opacity-60 ${
-                            orderData.status === 'aberto'
-                              ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50'
-                              : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/45'
-                          }`}
-                        >
-                          {togglingCurrentStatus ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : orderData.status === 'aberto' ? (
-                            <Clock className="w-3.5 h-3.5" />
-                          ) : (
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                          )}
-                          <span>{orderData.status === 'aberto' ? 'Em aberto' : 'Concluída'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setShowQrModal(true)}
-                          className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
-                        >
-                          <QrCode className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                          <span>QR / Link</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => printSheet(orderData)}
-                          className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
-                        >
-                          <Printer className="w-3.5 h-3.5" />
-                          <span>Imprimir</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => setConfirmArchive(true)}
-                          disabled={archiving}
-                          className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:border-rose-200 dark:hover:border-rose-800 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Arquivar e Limpar</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            pendingOpsRef.current = [];
-                            void persistNow(orderData, true);
-                          }}
-                          disabled={saving}
-                          className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shadow-sm shadow-blue-500/20 transition cursor-pointer"
-                        >
-                          <Save className="w-3.5 h-3.5" />
-                          <span>{saving ? 'Salvando...' : 'Salvar'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Notices */}
-          {isAdmin && rolloverNotice && (
-            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-800 dark:text-blue-200">
-              <span>{rolloverNotice}</span>
-              <button
-                type="button"
-                onClick={() => setRolloverNotice(null)}
-                aria-label="Fechar aviso"
-                className="p-1 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60 cursor-pointer shrink-0"
+            {/* View Switcher (Planilha / Histórico) */}
+            <div className="pt-1.5 border-t border-slate-100 dark:border-slate-800 space-y-1">
+              <div className="px-1 text-[9px] font-extrabold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                Visualizar
+              </div>
+              <div
+                role="tablist"
+                aria-label="Visualização do Controle de Pedidos"
+                className="flex flex-row md:flex-col gap-1"
               >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          {errorMessage && (
-            <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
-              {errorMessage}
-            </div>
-          )}
-
-          {/* Inline Archive Confirmation (no window.confirm) */}
-          {confirmArchive && isAdmin && (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
-              <span>
-                {hasDailyOrderContent(orderData)
-                  ? 'Deseja salvar esta lista atual no Histórico e limpar todas as 60 linhas agora?'
-                  : 'Limpar os campos e reiniciar a planilha de hoje?'}
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setConfirmArchive(false)}
-                  className="h-8 px-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                  role="tab"
+                  aria-selected={activeSubTab === 'lista'}
+                  onClick={() => handleSwitchSubTab('lista')}
+                  className={`flex-1 md:flex-initial w-full h-7 px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
+                    activeSubTab === 'lista'
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent'
+                  }`}
                 >
-                  Cancelar
+                  <ClipboardList className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Planilha (60)</span>
                 </button>
                 <button
                   type="button"
-                  onClick={handleArchiveAndClear}
-                  disabled={archiving}
-                  className="h-8 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                  role="tab"
+                  aria-selected={activeSubTab === 'historico'}
+                  onClick={() => handleSwitchSubTab('historico')}
+                  className={`flex-1 md:flex-initial w-full h-7 px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
+                    activeSubTab === 'historico'
+                      ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent'
+                  }`}
                 >
-                  {archiving ? 'Arquivando...' : 'Confirmar'}
+                  <History className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Histórico</span>
                 </button>
               </div>
             </div>
-          )}
 
-          {/* Search & Filter Row (when viewing Lista) */}
-          {activeSubTab === 'lista' && (
-            <div
-              className={`flex flex-col md:flex-row md:items-center justify-between gap-2.5 sm:gap-3 min-w-0 ${
-                isAdmin ? 'pt-3 border-t border-slate-100 dark:border-slate-800' : ''
-              }`}
-            >
+            {/* Smart Search inside Left Tower (results open in a centered window) */}
+            {activeSubTab === 'lista' && (
               <div
                 ref={smartSearchWrapRef}
-                className={`relative w-full md:flex-1 min-w-0 ${
-                  smartSearchEnabled ? 'md:max-w-xl z-30' : 'md:max-w-md'
-                }`}
+                className="relative w-full min-w-0 pt-1.5 border-t border-slate-100 dark:border-slate-800"
               >
-                <div className="relative">
+                <div className={`relative ${smartDropdownOpen ? 'z-50' : ''}`}>
                   <Search
-                    className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none ${
+                    className={`w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none ${
                       smartSearchEnabled
                         ? 'text-blue-600 dark:text-blue-400'
                         : 'text-slate-400'
@@ -2896,66 +2722,88 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         setSmartDropdownOpen(true);
                       }
                     }}
+                    title={
+                      smartSearchEnabled
+                        ? 'Pesquisar cliente (imprimir/registrar), código, CNPJ, pedido ou separador'
+                        : 'Buscar pedido, cliente, separador'
+                    }
                     placeholder={
                       smartSearchEnabled
-                        ? 'Pesquisar cliente (imprimir/registrar), código, CNPJ, pedido ou separador...'
+                        ? 'Buscar cliente, código, pedido...'
                         : 'Buscar pedido, cliente, separador...'
                     }
-                    className={`w-full pl-9 outline-none transition ${
+                    className={`w-full pl-8 outline-none transition ${
                       smartSearchEnabled
-                        ? 'h-10 pr-20 rounded-xl border border-blue-300 dark:border-blue-500/60 bg-white dark:bg-slate-900 text-xs sm:text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 shadow-xs shadow-blue-500/10 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15'
+                        ? 'h-8.5 pr-7 rounded-lg border border-blue-300 dark:border-blue-500/60 bg-white dark:bg-slate-900 text-[11.5px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 shadow-xs shadow-blue-500/10 focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15'
                         : 'h-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500'
                     }`}
                   />
                   {searchTerm && (
-                    smartSearchEnabled ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSearchTerm('');
-                          setSmartFocusedIndex(-1);
-                          setSmartDropdownOpen(false);
-                          smartSearchInputRef.current?.focus();
-                        }}
-                        aria-label="Limpar busca"
-                        className="absolute right-1.5 top-1/2 -translate-y-1/2 h-7 px-2.5 rounded-lg border border-blue-200 dark:border-slate-600 bg-blue-50 dark:bg-slate-800 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-slate-700 text-[11px] font-bold cursor-pointer transition"
-                      >
-                        Limpar
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setSearchTerm('')}
-                        aria-label="Limpar busca"
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchTerm('');
+                        setSmartFocusedIndex(-1);
+                        setSmartDropdownOpen(false);
+                        smartSearchInputRef.current?.focus();
+                      }}
+                      aria-label="Limpar busca"
+                      title="Limpar busca"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer transition"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
                   )}
                 </div>
 
-                {/* Smart Search Dropdown: Últimas 5 Pesquisas de Clientes */}
+                {/* Backdrop for Centered Smart Search Window */}
+                {smartSearchEnabled &&
+                  smartClientSearch &&
+                  smartDropdownOpen &&
+                  (searchTerm.trim() || smartClientSearch.recentClients.length > 0) && (
+                    <div
+                      aria-hidden="true"
+                      onClick={() => setSmartDropdownOpen(false)}
+                      className="fixed inset-0 z-40 bg-slate-950/30 backdrop-blur-[1px]"
+                    />
+                  )}
+
+                {/* Smart Search Centered Window: Últimas 5 Pesquisas de Clientes */}
                 {smartSearchEnabled &&
                   smartClientSearch &&
                   smartDropdownOpen &&
                   !searchTerm.trim() &&
                   smartClientSearch.recentClients.length > 0 && (
-                    <div className="dropdown min-[651px]:!top-full max-[650px]:!top-auto !mt-1.5 md:!right-auto md:!w-[min(700px,calc(100vw-3rem))]">
-                      <div className="dropdown-head">
+                    <div
+                      role="dialog"
+                      aria-label="Últimas 5 pesquisas de clientes"
+                      className="dropdown !fixed !left-1/2 !top-1/2 !-translate-x-1/2 !-translate-y-1/2 !right-auto !mt-0 !w-[min(760px,calc(100vw-2rem))] !max-h-[82vh] !flex !flex-col !z-50 !shadow-2xl"
+                    >
+                      <div className="dropdown-head items-center gap-2 shrink-0">
                         <span>Últimas 5 Pesquisas de Clientes</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            smartClientSearch.onClearRecent();
-                            setSmartDropdownOpen(false);
-                          }}
-                          className="text-[10px] font-extrabold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer uppercase tracking-wider"
-                        >
-                          Limpar Histórico
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              smartClientSearch.onClearRecent();
+                              setSmartDropdownOpen(false);
+                            }}
+                            className="text-[10px] font-extrabold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer uppercase tracking-wider"
+                          >
+                            Limpar Histórico
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSmartDropdownOpen(false)}
+                            aria-label="Fechar janela de busca"
+                            title="Fechar (Esc)"
+                            className="h-6 w-6 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-300 inline-flex items-center justify-center cursor-pointer transition"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <div className="suggestions">
+                      <div className="suggestions !max-h-none flex-1 min-h-0">
                         {smartClientSearch.recentClients.map((rc, i) => {
                           const liveRecord =
                             smartClientSearch.clients.find(
@@ -3103,17 +2951,34 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     </div>
                   )}
 
-                {/* Smart Search Dropdown: Sugestões Inteligentes de Clientes */}
+                {/* Smart Search Centered Window: Sugestões Inteligentes de Clientes */}
                 {smartSearchEnabled &&
                   smartClientSearch &&
                   smartDropdownOpen &&
                   searchTerm.trim() && (
-                    <div className="dropdown min-[651px]:!top-full max-[650px]:!top-auto !mt-1.5 md:!right-auto md:!w-[min(700px,calc(100vw-3rem))]">
-                      <div className="dropdown-head">
-                        <span>Sugestões Inteligentes (Clientes)</span>
-                        <span>↑ ↓ + Enter</span>
+                    <div
+                      role="dialog"
+                      aria-label="Sugestões inteligentes de clientes"
+                      className="dropdown !fixed !left-1/2 !top-1/2 !-translate-x-1/2 !-translate-y-1/2 !right-auto !mt-0 !w-[min(760px,calc(100vw-2rem))] !max-h-[82vh] !flex !flex-col !z-50 !shadow-2xl"
+                    >
+                      <div className="dropdown-head items-center gap-2 shrink-0">
+                        <span className="truncate">
+                          Sugestões Inteligentes (Clientes) — “{searchTerm.trim()}”
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="hidden sm:inline">↑ ↓ + Enter</span>
+                          <button
+                            type="button"
+                            onClick={() => setSmartDropdownOpen(false)}
+                            aria-label="Fechar janela de busca"
+                            title="Fechar (Esc)"
+                            className="h-6 w-6 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-300 inline-flex items-center justify-center cursor-pointer transition"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <div className="suggestions">
+                      <div className="suggestions !max-h-none flex-1 min-h-0">
                         {smartClientResults.length === 0 ? (
                           <div className="empty" style={{ width: '100%', border: 0, margin: 0 }}>
                             Nenhum cliente encontrado para este termo.
@@ -3307,12 +3172,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     </div>
                   )}
               </div>
+            )}
 
-              <div className="flex flex-col sm:flex-row sm:items-center md:justify-end gap-2 sm:gap-3 w-full md:w-auto min-w-0">
+            {/* Vertical Row Filters (when viewing Lista) */}
+            {activeSubTab === 'lista' && (
+              <div className="pt-1.5 border-t border-slate-100 dark:border-slate-800 space-y-1">
+                <div className="px-1 text-[9px] font-extrabold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                  Filtros
+                </div>
                 <div
                   role="tablist"
                   aria-label="Filtros da lista de pedidos"
-                  className="flex w-full sm:inline-flex sm:w-auto items-center justify-between sm:justify-start gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 min-w-0"
+                  className="grid grid-cols-2 sm:grid-cols-4 md:flex md:flex-col gap-1"
                 >
                   <button
                     type="button"
@@ -3321,14 +3192,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     title="Todas (60)"
                     aria-label="Todas as 60 linhas"
                     onClick={() => setRowFilter('all')}
-                    className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                    className={`w-full h-7 px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                       rowFilter === 'all'
-                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent'
                     }`}
                   >
-                    <List className="w-4 h-4 sm:hidden shrink-0" />
-                    <span className="hidden sm:inline">Todas (60)</span>
+                    <List className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Todas (60)</span>
                   </button>
                   <button
                     type="button"
@@ -3337,17 +3208,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     title={`Preenchidos (${filledCount})`}
                     aria-label={`Preenchidos (${filledCount})`}
                     onClick={() => setRowFilter('filled')}
-                    className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                    className={`w-full h-7 px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                       rowFilter === 'filled'
-                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent'
                     }`}
                   >
-                    <ListChecks className="w-4 h-4 sm:hidden shrink-0" />
-                    <span className="sm:hidden text-[10px] font-['JetBrains_Mono',monospace] tabular-nums">
-                      {filledCount}
-                    </span>
-                    <span className="hidden sm:inline">Preenchidos ({filledCount})</span>
+                    <ListChecks className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Preenchidos ({filledCount})</span>
                   </button>
                   <button
                     type="button"
@@ -3356,14 +3224,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     title="Sem separador"
                     aria-label="Filtrar pedidos sem separador"
                     onClick={() => setRowFilter('pending_sep')}
-                    className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                    className={`w-full h-7 px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                       rowFilter === 'pending_sep'
-                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent'
                     }`}
                   >
-                    <UserMinus className="w-4 h-4 sm:hidden shrink-0" />
-                    <span className="hidden sm:inline">Sem separador</span>
+                    <UserMinus className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Sem separador</span>
                   </button>
                   {(pendingRequests.length > 0 || rowFilter === 'solicitacoes') && (
                     <button
@@ -3373,17 +3241,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       onClick={() => setRowFilter('solicitacoes')}
                       title={`Solicitações pendentes (${pendingRequests.length})`}
                       aria-label={`Filtrar pedidos com solicitação pendente (${pendingRequests.length})`}
-                      className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                      className={`w-full h-7 px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                         rowFilter === 'solicitacoes'
                           ? 'bg-amber-500 text-white shadow-sm'
-                          : 'text-amber-700 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                          : 'text-amber-700 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 border border-amber-200/80 dark:border-amber-800'
                       }`}
                     >
-                      <Clock className="w-4 h-4 sm:w-3 sm:h-3 shrink-0" />
-                      <span className="sm:hidden text-[10px] font-['JetBrains_Mono',monospace] tabular-nums">
-                        {pendingRequests.length}
-                      </span>
-                      <span className="hidden sm:inline">Solicitações ({pendingRequests.length})</span>
+                      <Clock className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Solicitações ({pendingRequests.length})</span>
                     </button>
                   )}
                   <button
@@ -3393,101 +3258,393 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     onClick={() => setRowFilter('dados')}
                     title="Exibir dados e estatísticas de separação"
                     aria-label="Exibir dados e estatísticas de separação"
-                    className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                    className={`w-full h-7 px-2 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                       rowFilter === 'dados'
-                        ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent'
                     }`}
                   >
-                    <BarChart3 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
-                    <span className="hidden sm:inline">Dados</span>
+                    <BarChart3 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Dados</span>
                   </button>
-                  {!isAdmin && (
+                </div>
+              </div>
+            )}
+
+            {/* Collapsible Actions Section */}
+            <div className="pt-1.5 border-t border-slate-100 dark:border-slate-800 space-y-1">
+              <button
+                type="button"
+                onClick={toggleHeaderExpanded}
+                aria-expanded={isHeaderExpanded}
+                aria-controls="controle-pedidos-admin-header-details"
+                className="w-full px-1 py-0.5 flex items-center justify-between text-[9px] font-extrabold uppercase tracking-wider text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300 transition cursor-pointer"
+              >
+                <span>Ações</span>
+                {isHeaderExpanded ? (
+                  <ChevronUp className="w-3 h-3" />
+                ) : (
+                  <ChevronDown className="w-3 h-3" />
+                )}
+              </button>
+
+              {isHeaderExpanded && (
+                <div
+                  id="controle-pedidos-admin-header-details"
+                  className="grid grid-cols-2 sm:grid-cols-3 md:flex md:flex-col gap-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => loadCurrent(false, true)}
+                    disabled={loading}
+                    title="Atualizar lista"
+                    className="w-full h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 shrink-0 ${loading ? 'animate-spin' : ''}`} />
+                    <span className="truncate">Atualizar</span>
+                  </button>
+
+                  {activeSubTab === 'lista' && (
                     <>
-                      <span
-                        aria-hidden="true"
-                        className="w-px h-4 bg-slate-300/80 dark:bg-slate-700 mx-0.5 shrink-0"
-                      />
                       <button
                         type="button"
-                        onClick={onToggleTheme}
-                        title={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
-                        aria-label={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
-                        aria-pressed={isDark}
-                        className="flex-1 sm:flex-initial h-8 sm:h-7 sm:w-7 px-1.5 sm:px-0 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center transition cursor-pointer text-slate-600 dark:text-amber-400 hover:bg-white dark:hover:bg-slate-900 hover:text-blue-600 dark:hover:text-amber-300 shrink-0"
+                        disabled={togglingCurrentStatus}
+                        onClick={requestToggleCurrentSheetStatus}
+                        title={
+                          orderData.status === 'aberto'
+                            ? 'Planilha de hoje marcada como Em aberto (seguirá visível após 00h). Clique para marcar como Concluída.'
+                            : 'Marcar planilha de hoje como Em aberto (seguirá disponível para os separadores mesmo após 00h).'
+                        }
+                        className={`w-full h-7 px-2 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer disabled:opacity-60 ${
+                          orderData.status === 'aberto'
+                            ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                            : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/45'
+                        }`}
                       >
-                        {isDark ? (
-                          <Sun className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                        {togglingCurrentStatus ? (
+                          <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                        ) : orderData.status === 'aberto' ? (
+                          <Clock className="w-3 h-3 shrink-0" />
                         ) : (
-                          <Moon className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                          <CheckCircle2 className="w-3 h-3 shrink-0" />
                         )}
+                        <span className="truncate">
+                          {orderData.status === 'aberto' ? 'Em aberto' : 'Concluída'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowQrModal(true)}
+                        title="QR Code / Link público"
+                        className="w-full h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                      >
+                        <QrCode className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
+                        <span className="truncate">QR / Link</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => printSheet(orderData)}
+                        title="Imprimir planilha"
+                        className="w-full h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                      >
+                        <Printer className="w-3 h-3 shrink-0" />
+                        <span className="truncate">Imprimir</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setConfirmArchive(true)}
+                        disabled={archiving}
+                        title="Arquivar e Limpar"
+                        className="w-full h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:border-rose-200 dark:hover:border-rose-800 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 text-[11px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3 shrink-0" />
+                        <span className="truncate">Arquivar</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          pendingOpsRef.current = [];
+                          void persistNow(orderData, true);
+                        }}
+                        disabled={saving}
+                        title="Salvar planilha"
+                        className="w-full h-8 px-2.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shadow-sm shadow-blue-500/20 transition cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{saving ? 'Salvando...' : 'Salvar'}</span>
                       </button>
                     </>
                   )}
                 </div>
+              )}
+            </div>
+          </aside>
+        ) : (
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl px-3 py-2.5 sm:px-5 sm:py-3.5 space-y-2.5 sm:space-y-3">
+            {errorMessage && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                {errorMessage}
+              </div>
+            )}
 
-                {!isAdmin && (activeOpenHistory || latestArchived || updatedTimeLabel) && (
-                  <div className="flex items-center justify-end gap-2 w-full sm:w-auto shrink-0">
-                    {activeOpenHistory ? (
+            {/* Public Search & Filter Row (unchanged) */}
+            {activeSubTab === 'lista' && (
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 sm:gap-3 min-w-0">
+                <div className="relative w-full md:flex-1 min-w-0 md:max-w-md">
+                  <div className="relative">
+                    <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none text-slate-400" />
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={searchTerm}
+                      onChange={e => setSearchTerm(e.target.value)}
+                      placeholder="Buscar pedido, cliente, separador..."
+                      className="w-full h-9 pl-9 pr-8 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/70 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition"
+                    />
+                    {searchTerm && (
                       <button
                         type="button"
-                        onClick={() =>
-                          onToast?.(
-                            `Planilha de ${activeOpenHistory.dateLabel} ainda está em aberto pelo ADM. A nova planilha só será liberada quando esta for concluída.`
-                          )
-                        }
-                        title={`Planilha arquivada de ${activeOpenHistory.dateLabel} está Em aberto para continuar a separação`}
-                        aria-label={`Planilha de ${activeOpenHistory.dateLabel} em aberto`}
-                        className="h-8 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer shrink-0"
+                        onClick={() => setSearchTerm('')}
+                        aria-label="Limpar busca"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                       >
-                        <History className="w-3.5 h-3.5 shrink-0" />
-                        <span className="font-['JetBrains_Mono',monospace] tabular-nums">
-                          {activeOpenHistory.dateLabel}
-                        </span>
-                        <span className="hidden sm:inline">· Em aberto</span>
+                        <X className="w-3.5 h-3.5" />
                       </button>
-                    ) : latestArchived ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpenSepPicker(null);
-                          setPublicViewArchived(prev => !prev);
-                        }}
-                        aria-pressed={publicViewArchived}
-                        title={
-                          publicViewArchived
-                            ? `Voltar para a planilha de hoje (${orderData.dateLabel})`
-                            : `Visualizar última planilha arquivada (${latestArchived.dateLabel}) para continuar separação`
-                        }
-                        aria-label={
-                          publicViewArchived
-                            ? `Voltar para planilha atual de ${orderData.dateLabel}`
-                            : `Ver última planilha arquivada de ${latestArchived.dateLabel}`
-                        }
-                        className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer shrink-0 ${
-                          publicViewArchived
-                            ? 'border-blue-500 bg-blue-600 text-white hover:bg-blue-700 shadow-xs'
-                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-blue-700'
-                        }`}
-                      >
-                        <History className="w-3.5 h-3.5 shrink-0" />
-                        <span className="font-['JetBrains_Mono',monospace] tabular-nums">
-                          {publicViewArchived ? `Hoje (${orderData.dateLabel})` : latestArchived.dateLabel}
-                        </span>
-                      </button>
-                    ) : null}
-
-                    {updatedTimeLabel && (
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums whitespace-nowrap shrink-0">
-                        Atualizado às {updatedTimeLabel}
-                      </span>
                     )}
                   </div>
-                )}
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center md:justify-end gap-2 sm:gap-3 w-full md:w-auto min-w-0">
+                  <div
+                    role="tablist"
+                    aria-label="Filtros da lista de pedidos"
+                    className="flex w-full sm:inline-flex sm:w-auto items-center justify-between sm:justify-start gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 min-w-0"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={rowFilter === 'all'}
+                      title="Todas (60)"
+                      aria-label="Todas as 60 linhas"
+                      onClick={() => setRowFilter('all')}
+                      className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                        rowFilter === 'all'
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <List className="w-4 h-4 sm:hidden shrink-0" />
+                      <span className="hidden sm:inline">Todas (60)</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={rowFilter === 'filled'}
+                      title={`Preenchidos (${filledCount})`}
+                      aria-label={`Preenchidos (${filledCount})`}
+                      onClick={() => setRowFilter('filled')}
+                      className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                        rowFilter === 'filled'
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <ListChecks className="w-4 h-4 sm:hidden shrink-0" />
+                      <span className="sm:hidden text-[10px] font-['JetBrains_Mono',monospace] tabular-nums">
+                        {filledCount}
+                      </span>
+                      <span className="hidden sm:inline">Preenchidos ({filledCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={rowFilter === 'pending_sep'}
+                      title="Sem separador"
+                      aria-label="Filtrar pedidos sem separador"
+                      onClick={() => setRowFilter('pending_sep')}
+                      className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                        rowFilter === 'pending_sep'
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <UserMinus className="w-4 h-4 sm:hidden shrink-0" />
+                      <span className="hidden sm:inline">Sem separador</span>
+                    </button>
+                    {(pendingRequests.length > 0 || rowFilter === 'solicitacoes') && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={rowFilter === 'solicitacoes'}
+                        onClick={() => setRowFilter('solicitacoes')}
+                        title={`Solicitações pendentes (${pendingRequests.length})`}
+                        aria-label={`Filtrar pedidos com solicitação pendente (${pendingRequests.length})`}
+                        className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                          rowFilter === 'solicitacoes'
+                            ? 'bg-amber-500 text-white shadow-sm'
+                            : 'text-amber-700 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50'
+                        }`}
+                      >
+                        <Clock className="w-4 h-4 sm:w-3 sm:h-3 shrink-0" />
+                        <span className="sm:hidden text-[10px] font-['JetBrains_Mono',monospace] tabular-nums">
+                          {pendingRequests.length}
+                        </span>
+                        <span className="hidden sm:inline">Solicitações ({pendingRequests.length})</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={rowFilter === 'dados'}
+                      onClick={() => setRowFilter('dados')}
+                      title="Exibir dados e estatísticas de separação"
+                      aria-label="Exibir dados e estatísticas de separação"
+                      className={`flex-1 sm:flex-initial h-8 sm:h-7 px-1.5 sm:px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center gap-1 transition cursor-pointer ${
+                        rowFilter === 'dados'
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <BarChart3 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                      <span className="hidden sm:inline">Dados</span>
+                    </button>
+                    <span
+                      aria-hidden="true"
+                      className="w-px h-4 bg-slate-300/80 dark:bg-slate-700 mx-0.5 shrink-0"
+                    />
+                    <button
+                      type="button"
+                      onClick={onToggleTheme}
+                      title={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+                      aria-label={isDark ? 'Alternar para modo claro' : 'Alternar para modo noturno'}
+                      aria-pressed={isDark}
+                      className="flex-1 sm:flex-initial h-8 sm:h-7 sm:w-7 px-1.5 sm:px-0 rounded-lg text-[11px] font-bold whitespace-nowrap inline-flex items-center justify-center transition cursor-pointer text-slate-600 dark:text-amber-400 hover:bg-white dark:hover:bg-slate-900 hover:text-blue-600 dark:hover:text-amber-300 shrink-0"
+                    >
+                      {isDark ? (
+                        <Sun className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                      ) : (
+                        <Moon className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                      )}
+                    </button>
+                  </div>
+
+                  {(activeOpenHistory || latestArchived || updatedTimeLabel) && (
+                    <div className="flex items-center justify-end gap-2 w-full sm:w-auto shrink-0">
+                      {activeOpenHistory ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToast?.(
+                              `Planilha de ${activeOpenHistory.dateLabel} ainda está em aberto pelo ADM. A nova planilha só será liberada quando esta for concluída.`
+                            )
+                          }
+                          title={`Planilha arquivada de ${activeOpenHistory.dateLabel} está Em aberto para continuar a separação`}
+                          aria-label={`Planilha de ${activeOpenHistory.dateLabel} em aberto`}
+                          className="h-8 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer shrink-0"
+                        >
+                          <History className="w-3.5 h-3.5 shrink-0" />
+                          <span className="font-['JetBrains_Mono',monospace] tabular-nums">
+                            {activeOpenHistory.dateLabel}
+                          </span>
+                          <span className="hidden sm:inline">· Em aberto</span>
+                        </button>
+                      ) : latestArchived ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenSepPicker(null);
+                            setPublicViewArchived(prev => !prev);
+                          }}
+                          aria-pressed={publicViewArchived}
+                          title={
+                            publicViewArchived
+                              ? `Voltar para a planilha de hoje (${orderData.dateLabel})`
+                              : `Visualizar última planilha arquivada (${latestArchived.dateLabel}) para continuar separação`
+                          }
+                          aria-label={
+                            publicViewArchived
+                              ? `Voltar para planilha atual de ${orderData.dateLabel}`
+                              : `Ver última planilha arquivada de ${latestArchived.dateLabel}`
+                          }
+                          className={`h-8 px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer shrink-0 ${
+                            publicViewArchived
+                              ? 'border-blue-500 bg-blue-600 text-white hover:bg-blue-700 shadow-xs'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 hover:border-blue-300 dark:hover:border-blue-700'
+                          }`}
+                        >
+                          <History className="w-3.5 h-3.5 shrink-0" />
+                          <span className="font-['JetBrains_Mono',monospace] tabular-nums">
+                            {publicViewArchived ? `Hoje (${orderData.dateLabel})` : latestArchived.dateLabel}
+                          </span>
+                        </button>
+                      ) : null}
+
+                      {updatedTimeLabel && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 font-['JetBrains_Mono',monospace] tabular-nums whitespace-nowrap shrink-0">
+                          Atualizado às {updatedTimeLabel}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Right Content Column (~90% width in Admin mode; identical stacking in Public mode) */}
+        <div className={isAdmin ? 'flex-1 min-w-0 space-y-2' : 'space-y-3 sm:space-y-4'}>
+          {/* Admin Notices & Confirmations */}
+          {isAdmin && rolloverNotice && (
+            <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-800 dark:text-blue-200">
+              <span>{rolloverNotice}</span>
+              <button
+                type="button"
+                onClick={() => setRolloverNotice(null)}
+                aria-label="Fechar aviso"
+                className="p-1 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {isAdmin && errorMessage && (
+            <div className="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+              {errorMessage}
+            </div>
+          )}
+
+          {confirmArchive && isAdmin && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+              <span>
+                {hasDailyOrderContent(orderData)
+                  ? 'Deseja salvar esta lista atual no Histórico e limpar todas as 60 linhas agora?'
+                  : 'Limpar os campos e reiniciar a planilha de hoje?'}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmArchive(false)}
+                  className="h-7 px-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleArchiveAndClear}
+                  disabled={archiving}
+                  className="h-7 px-3 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                >
+                  {archiving ? 'Arquivando...' : 'Confirmar'}
+                </button>
               </div>
             </div>
           )}
-        </section>
 
         {/* SUBTAB 1: 60-ROW ORDER SHEET (MATCHING ATTACHED IMAGE STRUCTURE) */}
         {isAdmin && (
@@ -3508,7 +3665,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         {activeSubTab === 'lista' && (
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
             {/* Sheet Banner mirroring image header (+ 15 DE ONTEM | CONTROLE DE PEDIDOS | 18/12/2026) */}
-            <div className="px-3 sm:px-6 py-3 sm:py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center gap-1.5 sm:gap-2.5">
+            <div
+              className={`border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center ${
+                isAdmin
+                  ? 'px-2.5 sm:px-3.5 py-1.5 gap-1.5'
+                  : 'px-3 sm:px-6 py-3 sm:py-3.5 gap-1.5 sm:gap-2.5'
+              }`}
+            >
               <div className={`min-w-0 ${!isAdmin && !displayedOrderData.notaAnterior ? 'hidden sm:block' : 'text-center sm:text-left'}`}>
                 {isAdmin ? (
                   <input
@@ -3526,7 +3689,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       }
                     }}
                     maxLength={80}
-                    className="w-full sm:max-w-[240px] h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold uppercase text-slate-800 dark:text-slate-100 placeholder:text-slate-400 placeholder:font-normal outline-none focus:border-blue-500 transition"
+                    className="w-full sm:max-w-[220px] h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold uppercase text-slate-800 dark:text-slate-100 placeholder:text-slate-400 placeholder:font-normal outline-none focus:border-blue-500 transition"
                   />
                 ) : (
                   <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wide text-slate-700 dark:text-slate-300 break-words">
@@ -3536,12 +3699,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
               </div>
 
               <div className="text-center">
-                <span className="text-sm sm:text-base font-black tracking-wider uppercase text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif]">
+                <span
+                  className={`font-black tracking-wider uppercase text-slate-900 dark:text-white font-['Plus_Jakarta_Sans',sans-serif] ${
+                    isAdmin ? 'text-xs sm:text-sm' : 'text-sm sm:text-base'
+                  }`}
+                >
                   CONTROLE DE PEDIDOS
                 </span>
               </div>
 
-              <div className="flex flex-wrap items-center justify-center sm:justify-end gap-1.5 sm:gap-2 text-[11px] sm:text-xs font-bold text-slate-700 dark:text-slate-200 font-['JetBrains_Mono',monospace] tabular-nums">
+              <div
+                className={`flex flex-wrap items-center justify-center sm:justify-end gap-1.5 font-bold text-slate-700 dark:text-slate-200 font-['JetBrains_Mono',monospace] tabular-nums ${
+                  isAdmin ? 'text-[10.5px] sm:text-[11px]' : 'sm:gap-2 text-[11px] sm:text-xs'
+                }`}
+              >
                 {isViewingArchivedPublic && (
                   <span
                     className={`text-[10px] font-sans font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border ${
@@ -3554,11 +3725,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   </span>
                 )}
                 {isAdmin && orderData.status === 'aberto' && (
-                  <span className="text-[10px] font-sans font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700">
+                  <span className="text-[9.5px] font-sans font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700">
                     Em aberto
                   </span>
                 )}
-                <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <Calendar className={`${isAdmin ? 'w-3 h-3' : 'w-3.5 h-3.5'} text-blue-600 dark:text-blue-400 shrink-0`} />
                 <span>{displayedOrderData.dateLabel}</span>
               </div>
             </div>
@@ -4172,32 +4343,58 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 <div className={isAdmin ? 'w-full overflow-x-auto' : 'hidden md:block w-full overflow-x-auto'}>
                 <table className="w-full min-w-[740px] table-fixed border-collapse text-left">
                   <colgroup>
-                    <col className="w-[52px] sm:w-[64px]" />
-                    <col className="w-[98px] sm:w-[108px]" />
+                    <col className={isAdmin ? 'w-[42px] sm:w-[48px]' : 'w-[52px] sm:w-[64px]'} />
+                    <col className={isAdmin ? 'w-[80px] sm:w-[90px]' : 'w-[98px] sm:w-[108px]'} />
                     <col />
-                    <col className="w-[38px] sm:w-[42px]" />
-                    <col className="w-[22%] sm:w-[20%]" />
-                    <col className="w-[23%] sm:w-[22%]" />
+                    <col className={isAdmin ? 'w-[28px] sm:w-[32px]' : 'w-[38px] sm:w-[42px]'} />
+                    <col className={isAdmin ? 'w-[19%] sm:w-[18%]' : 'w-[22%] sm:w-[20%]'} />
+                    <col className={isAdmin ? 'w-[22%] sm:w-[21%]' : 'w-[23%] sm:w-[22%]'} />
                   </colgroup>
                   <thead>
-                    <tr className="bg-slate-50 dark:bg-slate-950 border-b-2 border-slate-300 dark:border-slate-700 text-[11px] font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200">
-                      <th className="py-2.5 px-2 text-center border-r border-slate-200 dark:border-slate-800">
-                        PEDIDO
+                    <tr
+                      className={`bg-slate-50 dark:bg-slate-950 border-b-2 border-slate-300 dark:border-slate-700 font-extrabold uppercase tracking-wider text-slate-700 dark:text-slate-200 ${
+                        isAdmin ? 'text-[10px]' : 'text-[11px]'
+                      }`}
+                    >
+                      <th
+                        className={`${
+                          isAdmin ? 'py-1.5 px-1' : 'py-2.5 px-2'
+                        } text-center border-r border-slate-200 dark:border-slate-800`}
+                      >
+                        {isAdmin ? 'PED.' : 'PEDIDO'}
                       </th>
-                      <th className="py-2.5 px-2 text-center border-r border-slate-200 dark:border-slate-800">
+                      <th
+                        className={`${
+                          isAdmin ? 'py-1.5 px-1' : 'py-2.5 px-2'
+                        } text-center border-r border-slate-200 dark:border-slate-800`}
+                      >
                         CÓDIGO
                       </th>
-                      <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                      <th
+                        className={`${
+                          isAdmin ? 'py-1.5 px-2' : 'py-2.5 px-3'
+                        } border-r border-slate-200 dark:border-slate-800`}
+                      >
                         CLIENTE:
                       </th>
                       <th
-                        className="py-2.5 px-1 text-center border-r border-slate-200 dark:border-slate-800"
+                        className={`${
+                          isAdmin ? 'py-1.5 px-0.5' : 'py-2.5 px-1'
+                        } text-center border-r border-slate-200 dark:border-slate-800`}
                         title="Status de separação"
                         aria-label="Status de separação"
                       >
-                        <Check className="w-3.5 h-3.5 mx-auto text-slate-400 dark:text-slate-500 stroke-[2.5]" />
+                        <Check
+                          className={`${
+                            isAdmin ? 'w-3 h-3' : 'w-3.5 h-3.5'
+                          } mx-auto text-slate-400 dark:text-slate-500 stroke-[2.5]`}
+                        />
                       </th>
-                      <th className="py-2.5 px-3 border-r border-slate-200 dark:border-slate-800">
+                      <th
+                        className={`${
+                          isAdmin ? 'py-1.5 px-2' : 'py-2.5 px-3'
+                        } border-r border-slate-200 dark:border-slate-800`}
+                      >
                         <div className="flex items-center justify-between gap-2">
                           <span>SEPARADOR:</span>
                           {isAdmin && (
@@ -4206,15 +4403,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               onClick={() => handleOpenSeparatorsModal(null)}
                               title="Criar ou gerenciar nomes de separadores"
                               aria-label="Criar ou gerenciar separadores"
-                              className="h-6 px-1.5 rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-[10px] font-bold normal-case tracking-normal inline-flex items-center gap-0.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+                              className="h-5 px-1.5 rounded border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-[9.5px] font-bold normal-case tracking-normal inline-flex items-center gap-0.5 whitespace-nowrap shrink-0 transition cursor-pointer"
                             >
-                              <Plus className="w-3 h-3 stroke-[2.5]" />
+                              <Plus className="w-2.5 h-2.5 stroke-[2.5]" />
                               <span className="hidden sm:inline">Novo</span>
                             </button>
                           )}
                         </div>
                       </th>
-                      <th className="py-2.5 px-3">
+                      <th className={isAdmin ? 'py-1.5 px-2' : 'py-2.5 px-3'}>
                         <div className="flex items-center justify-between gap-2">
                           <span>OBS:</span>
                           <span
@@ -4251,7 +4448,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           }`}
                         >
                           <td
-                            className={`h-10 px-2 text-center border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums font-bold text-xs select-none ${
+                            className={`${
+                              isAdmin ? 'h-[26px] px-1 text-[10.5px] leading-none' : 'h-10 px-2 text-xs'
+                            } text-center border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums font-bold select-none ${
                               isPriority
                                 ? 'text-red-600 dark:text-red-400 border-l-4 border-l-red-600'
                                 : pendingReq
@@ -4295,7 +4494,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       ? 'Clique para digitar o código e preencher cliente automaticamente'
                                       : undefined
                                   }
-                                  className={`h-10 p-0 text-center align-middle border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold ${
+                                  className={`${
+                                    isAdmin ? 'h-[26px] text-[10.5px] leading-none' : 'h-10 text-xs'
+                                  } p-0 text-center align-middle border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums font-bold ${
                                     isAdmin &&
                                     focusedCodeRowIndex !== index &&
                                     !(hasCliente && shortageNote)
@@ -4323,7 +4524,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       onBlur={() => handleCodeInputBlur(index)}
                                       onKeyDown={e => handleCodeInputKeyDown(e, index)}
                                       placeholder="Código..."
-                                      className={`w-full h-10 px-1.5 text-center font-['JetBrains_Mono',monospace] tabular-nums text-xs font-bold uppercase bg-blue-50/80 dark:bg-blue-950/50 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none ring-1 ring-inset ring-blue-500/70 ${
+                                      className={`w-full h-[26px] px-1 text-center font-['JetBrains_Mono',monospace] tabular-nums text-[10.5px] font-bold uppercase bg-blue-50/80 dark:bg-blue-950/50 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none ring-1 ring-inset ring-blue-500/70 leading-none ${
                                         isPriority
                                           ? 'text-red-600 dark:text-red-400'
                                           : 'text-slate-900 dark:text-slate-100'
@@ -4341,11 +4542,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           }}
                                           title={`Observação dos separadores disponível: ${shortageNote.note}`}
                                           aria-label={`Ver observação do pedido ${row.pedido}`}
-                                          className="inline-flex items-center justify-center gap-1 rounded px-1.5 py-0.5 max-w-full transition cursor-pointer bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 dark:hover:bg-amber-900/70"
+                                          className="inline-flex items-center justify-center gap-0.5 rounded px-1 py-0 max-w-full transition cursor-pointer bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 dark:hover:bg-amber-900/70 leading-tight"
                                         >
                                           <span className="truncate">{splitCliente.code}</span>
                                           <span className="relative inline-flex items-center justify-center shrink-0">
-                                            <MessageSquareWarning className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                                            <MessageSquareWarning className="w-3 h-3 text-amber-600 dark:text-amber-400" />
                                             <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
                                           </span>
                                         </button>
@@ -4359,7 +4560,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           }}
                                           title="Clique para editar ou buscar cliente pelo código"
                                           aria-label={`Editar código do pedido ${row.pedido}`}
-                                          className="inline-flex items-center justify-center rounded px-1.5 py-0.5 max-w-full transition cursor-text hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300"
+                                          className="inline-flex items-center justify-center rounded px-1 py-0 max-w-full transition cursor-text hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300 leading-tight"
                                         >
                                           <span className="truncate">{splitCliente.code}</span>
                                         </button>
@@ -4374,13 +4575,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         }}
                                         title={`Observação dos separadores disponível: ${shortageNote.note}`}
                                         aria-label={`Ver observação do pedido ${row.pedido}`}
-                                        className="relative inline-flex items-center justify-center w-6 h-6 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 cursor-pointer"
+                                        className="relative inline-flex items-center justify-center w-5 h-5 rounded bg-amber-100 dark:bg-amber-950/80 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 hover:bg-amber-200/80 cursor-pointer"
                                       >
-                                        <MessageSquareWarning className="w-3.5 h-3.5" />
+                                        <MessageSquareWarning className="w-3 h-3" />
                                         <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-rose-500" />
                                       </button>
                                     ) : (
-                                      <span className="text-[10px] font-sans font-semibold text-slate-400 dark:text-slate-500 opacity-0 group-hover:opacity-75 transition-opacity select-none">
+                                      <span className="text-[9.5px] font-sans font-semibold text-slate-400 dark:text-slate-500 opacity-0 group-hover:opacity-75 transition-opacity select-none">
                                         + Código
                                       </span>
                                     )
@@ -4422,9 +4623,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   ) : null}
                                 </td>
 
-                                <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
+                                <td className={`${isAdmin ? 'h-[26px]' : 'h-10'} p-0 border-r border-slate-200/90 dark:border-slate-800`}>
                                   {isAdmin && focusedClientRowIndex === index ? (
-                                    <div className="relative flex items-center h-10 w-full">
+                                    <div className="relative flex items-center h-[26px] w-full">
                                       <input
                                         ref={el => {
                                           clientInputRefs.current[index] = el;
@@ -4447,9 +4648,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         }
                                         onKeyDown={e => handleCellKeyDown(e, index, 'cliente')}
                                         placeholder="Código - Nome do cliente"
-                                        className={`w-full h-10 pl-3 ${
-                                          hasRowContent ? 'pr-10' : 'pr-3'
-                                        } bg-transparent text-xs sm:text-[13px] ${
+                                        className={`w-full h-[26px] pl-2 ${
+                                          hasRowContent ? 'pr-8' : 'pr-2'
+                                        } bg-transparent text-[11px] leading-none ${
                                           isPriority
                                             ? 'font-extrabold text-red-600 dark:text-red-400'
                                             : 'font-bold text-slate-900 dark:text-slate-100'
@@ -4463,9 +4664,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           onClick={() => handleClearRow(index)}
                                           title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
                                           aria-label={`Limpar linha ${row.pedido}`}
-                                          className="absolute right-1.5 h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                          className="absolute right-1 h-5 w-5 rounded inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
                                         >
-                                          <Trash2 className="w-3.5 h-3.5" />
+                                          <Trash2 className="w-3 h-3" />
                                         </button>
                                       )}
                                     </div>
@@ -4479,9 +4680,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           ? row.cliente
                                           : undefined
                                       }
-                                      className={`relative flex items-center h-10 w-full pl-3 ${
-                                        hasRowContent ? 'pr-16' : 'pr-3'
-                                      } min-w-0 text-xs sm:text-[13px] uppercase cursor-text ${
+                                      className={`relative flex items-center h-[26px] w-full pl-2 ${
+                                        hasRowContent ? 'pr-12' : 'pr-2'
+                                      } min-w-0 text-[11px] leading-none uppercase cursor-text ${
                                         isPriority
                                           ? 'font-extrabold text-red-600 dark:text-red-400'
                                           : 'font-bold text-slate-900 dark:text-slate-100'
@@ -4495,7 +4696,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           : ''}
                                       </span>
                                       {hasRowContent && (
-                                        <div className="absolute right-1.5 flex items-center gap-0.5 z-10">
+                                        <div className="absolute right-1 flex items-center gap-0.5 z-10">
                                           <button
                                             type="button"
                                             tabIndex={-1}
@@ -4505,9 +4706,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                             }}
                                             title={`Editar cliente da linha ${row.pedido}`}
                                             aria-label={`Editar cliente da linha ${row.pedido}`}
-                                            className="h-6 w-6 rounded-md inline-flex items-center justify-center text-slate-400 opacity-60 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer"
+                                            className="h-5 w-5 rounded inline-flex items-center justify-center text-slate-400 opacity-60 hover:opacity-100 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer"
                                           >
-                                            <Pencil className="w-3 h-3" />
+                                            <Pencil className="w-2.5 h-2.5" />
                                           </button>
                                           <button
                                             type="button"
@@ -4517,9 +4718,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                             }}
                                             title={`Excluir/limpar linha ${row.pedido} para adicionar outro manual`}
                                             aria-label={`Limpar linha ${row.pedido}`}
-                                            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
+                                            className="h-5 w-5 rounded inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer"
                                           >
-                                            <Trash2 className="w-3.5 h-3.5" />
+                                            <Trash2 className="w-3 h-3" />
                                           </button>
                                         </div>
                                       )}
@@ -4566,14 +4767,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             );
                           })()}
 
-                          <td className="h-10 px-1 text-center align-middle border-r border-slate-200/90 dark:border-slate-800">
+                          <td
+                            className={`${
+                              isAdmin ? 'h-[26px] px-0.5' : 'h-10 px-1'
+                            } text-center align-middle border-r border-slate-200/90 dark:border-slate-800`}
+                          >
                             {hasVerifiedSeparator ? (
                               <span
                                 title={`Separador: ${row.separador}`}
                                 aria-label="Separador verificado"
-                                className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500 text-white shadow-xs"
+                                className={`inline-flex items-center justify-center rounded-full bg-emerald-500 text-white shadow-xs ${
+                                  isAdmin ? 'w-4 h-4' : 'w-5 h-5'
+                                }`}
                               >
-                                <Check className="w-3 h-3 stroke-[3]" />
+                                <Check className={`${isAdmin ? 'w-2.5 h-2.5' : 'w-3 h-3'} stroke-[3]`} />
                               </span>
                             ) : pendingReq ? (
                               <span
@@ -4583,14 +4790,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     : `Pedido de separação pendente: ${pendingReq.separador} (aguardando ADM)`
                                 }
                                 aria-label="Solicitação de separação pendente"
-                                className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-amber-500 text-white shadow-xs"
+                                className={`inline-flex items-center justify-center rounded-full bg-amber-500 text-white shadow-xs ${
+                                  isAdmin ? 'w-4 h-4' : 'w-5 h-5'
+                                }`}
                               >
-                                <Clock className="w-3 h-3 stroke-[2.5]" />
+                                <Clock className={`${isAdmin ? 'w-2.5 h-2.5' : 'w-3 h-3'} stroke-[2.5]`} />
                               </span>
                             ) : null}
                           </td>
 
-                          <td className="h-10 p-0 border-r border-slate-200/90 dark:border-slate-800">
+                          <td className={`${isAdmin ? 'h-[26px]' : 'h-10'} p-0 border-r border-slate-200/90 dark:border-slate-800`}>
                             {(() => {
                               const sepColor = getSeparatorColor(row.separador);
                               const sepTextClass = sepColor
@@ -4602,9 +4811,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               const isRequestingRow = requestingPedido === row.pedido;
 
                               return isAdmin ? (
-                                <div className="relative flex items-center h-10 w-full group/sep">
+                                <div className="relative flex items-center h-[26px] w-full group/sep">
                                   {pendingReq && !row.separador.trim() ? (
-                                    <div className="flex items-center justify-between gap-1 h-10 w-full px-2 bg-amber-50/90 dark:bg-amber-950/40">
+                                    <div className="flex items-center justify-between gap-1 h-[26px] w-full px-1.5 bg-amber-50/90 dark:bg-amber-950/40">
                                       <button
                                         ref={el => {
                                           publicSepButtonRefs.current[index] = el;
@@ -4623,26 +4832,26 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       >
                                         <Clock className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
                                         <span
-                                          className={`text-[11px] sm:text-xs font-extrabold uppercase truncate ${
+                                          className={`text-[10.5px] font-extrabold uppercase truncate leading-none ${
                                             reqColor?.text || 'text-amber-800 dark:text-amber-200'
                                           }`}
                                         >
                                           {pendingReq.separador}
                                         </span>
                                       </button>
-                                      <div className="flex items-center gap-1 shrink-0">
+                                      <div className="flex items-center gap-0.5 shrink-0">
                                         <button
                                           type="button"
                                           disabled={isResolvingRow}
                                           onClick={() => handleAdminResolveRequest('accept', row.pedido)}
                                           title={`Aceitar ${pendingReq.separador}`}
                                           aria-label={`Aceitar separação pedido ${row.pedido}`}
-                                          className="h-6 w-6 rounded-md bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white inline-flex items-center justify-center cursor-pointer transition"
+                                          className="h-5 w-5 rounded bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white inline-flex items-center justify-center cursor-pointer transition"
                                         >
                                           {isResolvingRow ? (
-                                            <Loader2 className="w-3 h-3 animate-spin" />
+                                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
                                           ) : (
-                                            <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                            <Check className="w-3 h-3 stroke-[3]" />
                                           )}
                                         </button>
                                         <button
@@ -4651,9 +4860,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           onClick={() => handleAdminResolveRequest('reject', row.pedido)}
                                           title={`Recusar solicitação de ${pendingReq.separador}`}
                                           aria-label={`Recusar separação pedido ${row.pedido}`}
-                                          className="h-6 w-6 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/60 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-50 inline-flex items-center justify-center cursor-pointer transition"
+                                          className="h-5 w-5 rounded border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/60 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 disabled:opacity-50 inline-flex items-center justify-center cursor-pointer transition"
                                         >
-                                          <X className="w-3 h-3 stroke-[2.5]" />
+                                          <X className="w-2.5 h-2.5 stroke-[2.5]" />
                                         </button>
                                       </div>
                                     </div>
@@ -4682,7 +4891,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         }}
                                         onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
                                         placeholder=""
-                                        className={`w-full h-10 pl-3 pr-7 bg-transparent text-xs sm:text-[13px] uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition ${sepTextClass}`}
+                                        className={`w-full h-[26px] pl-2 pr-6 bg-transparent text-[11px] leading-none uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition ${sepTextClass}`}
                                       />
                                       <button
                                         type="button"
@@ -4702,14 +4911,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                             }
                                           }
                                         }}
-                                        className={`absolute right-1 h-7 w-6 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
+                                        className={`absolute right-0.5 h-5 w-5 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
                                           openSepPicker?.index === index
                                             ? 'opacity-100 text-blue-600 dark:text-blue-400'
                                             : 'opacity-45 group-hover/sep:opacity-100 focus:opacity-100'
                                         }`}
                                       >
                                         <ChevronDown
-                                          className={`w-3.5 h-3.5 transition-transform ${
+                                          className={`w-3 h-3 transition-transform ${
                                             openSepPicker?.index === index ? 'rotate-180' : ''
                                           }`}
                                         />
@@ -4789,8 +4998,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             })()}
                           </td>
 
-                          <td className="h-10 p-0">
-                            <div className="flex items-center h-10 w-full">
+                          <td className={`${isAdmin ? 'h-[26px]' : 'h-10'} p-0`}>
+                            <div className={`flex items-center ${isAdmin ? 'h-[26px]' : 'h-10'} w-full`}>
                               <div className="flex-1 min-w-0 h-full">
                                 {isAdmin ? (
                                   <input
@@ -4807,7 +5016,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     onKeyDown={e => handleCellKeyDown(e, index, 'obs')}
                                     maxLength={120}
                                     placeholder=""
-                                    className="w-full h-10 px-3 bg-transparent text-xs sm:text-[13px] font-medium uppercase text-slate-700 dark:text-slate-300 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
+                                    className="w-full h-[26px] px-2 bg-transparent text-[11px] leading-none font-medium uppercase text-slate-700 dark:text-slate-300 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition"
                                   />
                                 ) : (
                                   <div className="h-10 px-3 flex items-center text-xs sm:text-[13px] font-medium uppercase text-slate-600 dark:text-slate-300 truncate">
@@ -4821,7 +5030,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     ? 'Pedido marcado como prioridade'
                                     : 'Marcar cliente como prioridade (vermelho)'
                                 }
-                                className={`h-10 w-10 shrink-0 border-l border-slate-200/90 dark:border-slate-800 inline-flex items-center justify-center ${
+                                className={`${
+                                  isAdmin ? 'h-[26px] w-7' : 'h-10 w-10'
+                                } shrink-0 border-l border-slate-200/90 dark:border-slate-800 inline-flex items-center justify-center ${
                                   isAdmin ? 'cursor-pointer hover:bg-red-50/70 dark:hover:bg-red-950/40' : ''
                                 }`}
                               >
@@ -4831,7 +5042,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   disabled={!isAdmin}
                                   onChange={e => handleRowPriorityToggle(index, e.target.checked)}
                                   aria-label={`Marcar pedido ${row.pedido} como prioridade`}
-                                  className="w-4 h-4 accent-red-600 cursor-pointer disabled:cursor-default"
+                                  className={`${
+                                    isAdmin ? 'w-3 h-3' : 'w-4 h-4'
+                                  } accent-red-600 cursor-pointer disabled:cursor-default`}
                                 />
                               </label>
                             </div>
@@ -5879,6 +6092,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
             )}
           </section>
         )}
+        </div>
       </div>
 
       {/* QR Code & Public Link Modal (ADM) */}
