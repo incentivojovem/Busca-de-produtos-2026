@@ -652,11 +652,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     const handleResize = () => setOpenSepPicker(null);
 
     document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
     window.addEventListener('resize', handleResize);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('scroll', handleScroll, { capture: true });
       window.removeEventListener('resize', handleResize);
     };
   }, [openSepPicker]);
@@ -683,11 +683,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     const handleResize = () => setCodePickerPos(null);
 
     document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
     window.addEventListener('resize', handleResize);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('scroll', handleScroll, { capture: true });
       window.removeEventListener('resize', handleResize);
     };
   }, [codePickerPos]);
@@ -2453,9 +2453,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   return (
     <div
-      className={`min-h-screen w-full transition-colors ${
-        isAdmin ? 'overflow-x-clip' : 'overflow-x-hidden'
-      } ${
+      className={`min-h-screen w-full transition-colors overflow-x-clip ${
         isPublicRoute
           ? 'bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100'
           : ''
@@ -3663,7 +3661,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         )}
 
         {activeSubTab === 'lista' && (
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-clip">
             {/* Sheet Banner mirroring image header (+ 15 DE ONTEM | CONTROLE DE PEDIDOS | 18/12/2026) */}
             <div
               className={`border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center ${
@@ -4340,7 +4338,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   </div>
                 )}
 
-                <div className={isAdmin ? 'w-full overflow-x-auto' : 'hidden md:block w-full overflow-x-auto'}>
+                <div
+                  className={
+                    isAdmin
+                      ? 'w-full overflow-x-auto overflow-y-hidden no-scrollbar overscroll-y-auto'
+                      : 'hidden md:block w-full overflow-x-auto overflow-y-hidden no-scrollbar overscroll-y-auto'
+                  }
+                >
                 <table className="w-full min-w-[740px] table-fixed border-collapse text-left">
                   <colgroup>
                     <col className={isAdmin ? 'w-[42px] sm:w-[48px]' : 'w-[52px] sm:w-[64px]'} />
@@ -4437,7 +4441,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       return (
                         <tr
                           key={row.pedido}
-                          className={`group border-b border-slate-200/90 dark:border-slate-800 last:border-b-0 transition-colors ${
+                          className={`group border-b border-slate-200/90 dark:border-slate-800 last:border-b-0 ${
                             isPriority
                               ? 'bg-red-50/85 dark:bg-red-950/35 hover:bg-red-50 dark:hover:bg-red-950/50'
                               : pendingReq
@@ -5742,7 +5746,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             </div>
                           )}
 
-                          <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto bg-white dark:bg-slate-900">
+                          <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto overflow-y-hidden no-scrollbar overscroll-y-auto bg-white dark:bg-slate-900">
                             <table className="w-full min-w-[690px] table-fixed border-collapse text-left">
                               <colgroup>
                                 <col className="w-[56px]" />

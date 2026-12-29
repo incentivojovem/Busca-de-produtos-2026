@@ -263,3 +263,8 @@ html.dark,html.dark body{background:#0b1120;color:#f1f5f9;letter-spacing:.005em}
 .dark .leaflet-container .leaflet-control-attribution{background:rgba(15,23,42,.82);color:#cbd5e1}
 .leaflet-container .leaflet-control-attribution a{color:#2563eb}
 .dark .leaflet-container .leaflet-control-attribution a{color:#60a5fa}
+
+/* Hide scrollbars visually while preserving scroll behavior */
+.no-scrollbar{-ms-overflow-style:none;scrollbar-width:none}
+.no-scrollbar::-webkit-scrollbar{display:none;width:0;height:0}
+
