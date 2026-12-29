@@ -4121,14 +4121,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       const reqColor = pendingReq ? getSeparatorColor(pendingReq.separador) : null;
                       const isRequestingRow = requestingPedido === row.pedido;
                       const shortageNote = hasCliente ? shortageNoteByPedido.get(row.pedido) || null : null;
-                      const displayCliente = hasCliente
+                      const maxClienteLen = isAdmin
+                        ? MAX_CLIENTE_DISPLAY_LENGTH_ADMIN
+                        : MAX_CLIENTE_DISPLAY_LENGTH;
+                      const splitCliente = hasCliente ? splitClienteCodeAndName(row.cliente) : null;
+                      const clienteNameRaw = splitCliente?.hasCode ? splitCliente.name : row.cliente;
+                      const displayClienteName = hasCliente
                         ? formatClienteDisplay(
-                            row.cliente,
-                            MAX_CLIENTE_DISPLAY_LENGTH,
+                            clienteNameRaw,
+                            maxClienteLen,
                             clientDuplicateSeqs[index] || 0
                           )
                         : '';
-                      const splitCliente = hasCliente ? splitClienteCodeAndName(displayCliente) : null;
 
                       return (
                         <div
@@ -4201,7 +4205,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               <span
                                 title={
                                   hasCliente &&
-                                  (row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                  (clienteNameRaw.length > maxClienteLen ||
                                     (clientDuplicateSeqs[index] || 0) > 0)
                                     ? row.cliente
                                     : undefined
@@ -4216,7 +4220,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               >
                                 {hasCliente && splitCliente ? (
                                   splitCliente.hasCode ? (
-                                    <span className="block truncate">{splitCliente.name}</span>
+                                    <span className="block truncate">{displayClienteName}</span>
                                   ) : (
                                     <button
                                       type="button"
@@ -4228,7 +4232,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       }
                                       className="inline-flex items-center gap-1 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer max-w-full"
                                     >
-                                      <span className="truncate">{displayCliente}</span>
+                                      <span className="truncate">{displayClienteName}</span>
                                     </button>
                                   )
                                 ) : (
@@ -4470,16 +4474,22 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             const shortageNote = hasCliente
                               ? shortageNoteByPedido.get(row.pedido) || null
                               : null;
-                            const displayCliente = hasCliente
+                            const maxClienteLen = isAdmin
+                              ? MAX_CLIENTE_DISPLAY_LENGTH_ADMIN
+                              : MAX_CLIENTE_DISPLAY_LENGTH;
+                            const splitCliente = hasCliente
+                              ? splitClienteCodeAndName(row.cliente)
+                              : null;
+                            const clienteNameRaw = splitCliente?.hasCode
+                              ? splitCliente.name
+                              : row.cliente;
+                            const displayClienteName = hasCliente
                               ? formatClienteDisplay(
-                                  row.cliente,
-                                  MAX_CLIENTE_DISPLAY_LENGTH,
+                                  clienteNameRaw,
+                                  maxClienteLen,
                                   clientDuplicateSeqs[index] || 0
                                 )
                               : '';
-                            const splitCliente = hasCliente
-                              ? splitClienteCodeAndName(displayCliente)
-                              : null;
 
                             return (
                               <>
@@ -4679,7 +4689,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       onClick={() => focusClientRow(index)}
                                       title={
                                         hasCliente &&
-                                        (row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                        (clienteNameRaw.length > maxClienteLen ||
                                           (clientDuplicateSeqs[index] || 0) > 0)
                                           ? row.cliente
                                           : undefined
@@ -4693,11 +4703,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       }`}
                                     >
                                       <span className="truncate">
-                                        {hasCliente && splitCliente
-                                          ? splitCliente.hasCode
-                                            ? splitCliente.name
-                                            : displayCliente
-                                          : ''}
+                                        {hasCliente ? displayClienteName : ''}
                                       </span>
                                       {hasRowContent && (
                                         <div className="absolute right-1 flex items-center gap-0.5 z-10">
@@ -4738,7 +4744,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       }`}
                                       title={
                                         hasCliente &&
-                                        (row.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                        (clienteNameRaw.length > maxClienteLen ||
                                           (clientDuplicateSeqs[index] || 0) > 0)
                                           ? row.cliente
                                           : undefined
@@ -4746,7 +4752,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     >
                                       {hasCliente && splitCliente ? (
                                         splitCliente.hasCode ? (
-                                          <span className="truncate">{splitCliente.name}</span>
+                                          <span className="truncate">{displayClienteName}</span>
                                         ) : (
                                           <button
                                             type="button"
@@ -4760,7 +4766,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                             }
                                             className="inline-flex items-center gap-1 min-w-0 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer"
                                           >
-                                            <span className="truncate">{displayCliente}</span>
+                                            <span className="truncate">{displayClienteName}</span>
                                           </button>
                                         )
                                       ) : null}
@@ -5902,12 +5908,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           const archivedNote = r.cliente.trim()
                                             ? archivedShortageNoteByHistoryPedido.get(`${item.id}:${r.pedido}`) || null
                                             : null;
-                                          const displayHistoryCliente = formatClienteDisplay(
-                                            r.cliente,
-                                            MAX_CLIENTE_DISPLAY_LENGTH,
+                                          const maxHistoryClienteLen = isAdmin
+                                            ? MAX_CLIENTE_DISPLAY_LENGTH_ADMIN
+                                            : MAX_CLIENTE_DISPLAY_LENGTH;
+                                          const splitHistory = splitClienteCodeAndName(r.cliente);
+                                          const historyClienteNameRaw = splitHistory.hasCode
+                                            ? splitHistory.name
+                                            : r.cliente;
+                                          const displayHistoryClienteName = formatClienteDisplay(
+                                            historyClienteNameRaw,
+                                            maxHistoryClienteLen,
                                             historyDuplicateSeqs[idx] || 0
                                           );
-                                          const splitHistory = splitClienteCodeAndName(displayHistoryCliente);
                                           return (
                                             <>
                                               <td
@@ -5968,15 +5980,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                 <span
                                                   className="block truncate"
                                                   title={
-                                                    r.cliente.length > MAX_CLIENTE_DISPLAY_LENGTH ||
+                                                    historyClienteNameRaw.length > maxHistoryClienteLen ||
                                                     (historyDuplicateSeqs[idx] || 0) > 0
                                                       ? r.cliente
                                                       : undefined
                                                   }
                                                 >
-                                                  {splitHistory.hasCode
-                                                    ? splitHistory.name
-                                                    : displayHistoryCliente}
+                                                  {displayHistoryClienteName}
                                                 </span>
                                               </td>
                                             </>
@@ -6941,6 +6951,7 @@ function escapeHtml(text: string): string {
 }
 
 const MAX_CLIENTE_DISPLAY_LENGTH = 25;
+const MAX_CLIENTE_DISPLAY_LENGTH_ADMIN = 40;
 
 function stripTrailingDuplicateTag(value: string): string {
   return value.replace(/\s*\(\d+\)\s*$/, '').trimEnd();
