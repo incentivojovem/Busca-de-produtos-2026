@@ -1296,6 +1296,8 @@ interface ServerOrderRow {
   separador: string;
   obs: string;
   prioridade?: boolean;
+  separado?: boolean;
+  digitando?: boolean;
 }
 
 type ServerOrderSheetStatus = 'aberto' | 'concluido';
@@ -1350,6 +1352,7 @@ interface OrderControlStore {
   current: ServerOrderDay;
   history: ServerOrderHistoryEntry[];
   separators: string[];
+  separatorDepartures: Record<string, string>;
   requests: ServerOrderSeparatorRequest[];
   shortageNotes: ServerOrderShortageNote[];
 }
@@ -1379,7 +1382,9 @@ function createEmptyOrderRows(count = 60): ServerOrderRow[] {
     cliente: '',
     separador: '',
     obs: '',
-    prioridade: false
+    prioridade: false,
+    separado: false,
+    digitando: false
   }));
 }
 
@@ -1402,7 +1407,9 @@ function sanitizeOrderRows(rawRows: any): ServerOrderRow[] {
         .slice(0, 120)
         .toUpperCase()
         .trimStart(),
-      prioridade: Boolean(incoming.prioridade)
+      prioridade: Boolean(incoming.prioridade),
+      separado: Boolean(incoming.separado),
+      digitando: Boolean(incoming.digitando)
     };
   });
 }
@@ -1413,6 +1420,31 @@ function normalizeSeparatorName(raw: unknown): string {
     .trim()
     .slice(0, 80)
     .toUpperCase();
+}
+
+function parseSeparatorQueueOrder(raw: string): { orderNumber: number | null; displayName: string } {
+  const clean = normalizeSeparatorName(raw);
+  const match = clean.match(/^(\d+)\s*(?:[-–—.)]\s*|\s+)(.+)$/);
+  if (match) {
+    const num = Number.parseInt(match[1], 10);
+    const namePart = match[2].trim();
+    if (Number.isFinite(num) && num >= 0 && namePart) {
+      return { orderNumber: num, displayName: namePart };
+    }
+  }
+  return { orderNumber: null, displayName: clean };
+}
+
+function compareSeparatorsByQueueOrder(a: string, b: string): number {
+  const pa = parseSeparatorQueueOrder(a);
+  const pb = parseSeparatorQueueOrder(b);
+  if (pa.orderNumber !== null && pb.orderNumber !== null) {
+    if (pa.orderNumber !== pb.orderNumber) return pa.orderNumber - pb.orderNumber;
+    return pa.displayName.localeCompare(pb.displayName, 'pt-BR', { numeric: true });
+  }
+  if (pa.orderNumber !== null) return -1;
+  if (pb.orderNumber !== null) return 1;
+  return a.localeCompare(b, 'pt-BR', { numeric: true });
 }
 
 function sanitizeSeparatorsList(raw: unknown): string[] {
@@ -1426,7 +1458,36 @@ function sanitizeSeparatorsList(raw: unknown): string[] {
     result.push(clean);
     if (result.length >= 200) break;
   }
-  return result.sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  return result.sort(compareSeparatorsByQueueOrder);
+}
+
+function sanitizeSeparatorDepartureTime(raw: unknown): string | null {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  const m = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = Number.parseInt(m[1], 10);
+  const min = Number.parseInt(m[2], 10);
+  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return null;
+  }
+  return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+}
+
+function sanitizeSeparatorDepartures(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const result: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const parsedKey = parseSeparatorQueueOrder(k);
+    const key = normalizeSeparatorName(parsedKey.displayName || k);
+    const time = sanitizeSeparatorDepartureTime(v);
+    if (!key || !time) continue;
+    result[key] = time;
+    count++;
+    if (count >= 200) break;
+  }
+  return result;
 }
 
 function makeOrderRequestId(dateKey: string, pedido: number): string {
@@ -1637,6 +1698,7 @@ function buildOrderControlPayload(store: OrderControlStore, rolledOverFrom: stri
   return {
     data: store.current,
     separators: store.separators,
+    separatorDepartures: store.separatorDepartures || {},
     requests: reqSplit.currentItems,
     shortageNotes: noteSplit.currentItems,
     latestArchived,
@@ -1721,11 +1783,26 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
         })
       : [];
     const separators = sanitizeSeparatorsList(parsed?.separators);
-    const tempStore: OrderControlStore = { current, history, separators, requests: [], shortageNotes: [] };
+    const separatorDepartures = sanitizeSeparatorDepartures(parsed?.separatorDepartures);
+    const tempStore: OrderControlStore = {
+      current,
+      history,
+      separators,
+      separatorDepartures,
+      requests: [],
+      shortageNotes: []
+    };
     const allowedKeys = getAllowedOrderDateKeys(tempStore);
     const requests = sanitizeOrderRequests(parsed?.requests, allowedKeys, currentDateKey);
     const shortageNotes = sanitizeOrderShortageNotes(parsed?.shortageNotes, allowedKeys, currentDateKey);
-    const store: OrderControlStore = { current, history, separators, requests, shortageNotes };
+    const store: OrderControlStore = {
+      current,
+      history,
+      separators,
+      separatorDepartures,
+      requests,
+      shortageNotes
+    };
     orderStoreMemCache = { store, loadedAt: Date.now() };
     return store;
   } catch {
@@ -1739,6 +1816,7 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
       },
       history: [],
       separators: [],
+      separatorDepartures: {},
       requests: [],
       shortageNotes: []
     };
@@ -2066,13 +2144,14 @@ app.get('/api/order-control/stream', async (req: Request, res: Response) => {
   });
 });
 
-// Read saved separator names
+// Read saved separator names & fixed departure times
 app.get('/api/order-control/separators', async (_req: Request, res: Response) => {
   try {
     const result = await runWithOrderControlLock(() => ensureOrderRollover());
     return res.json({
       success: true,
-      separators: result.store.separators
+      separators: result.store.separators,
+      separatorDepartures: result.store.separatorDepartures || {}
     });
   } catch {
     return res.status(500).json({ error: 'Falha ao carregar separadores.' });
@@ -2090,21 +2169,33 @@ app.post('/api/order-control/separators', async (req: Request, res: Response) =>
   if (!cleanName) {
     return res.status(400).json({ error: 'Informe o nome do separador.' });
   }
+  const departureTime = sanitizeSeparatorDepartureTime(req.body?.departureTime);
 
   try {
-    const separators = await runWithOrderControlLock(async () => {
+    const result = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
       store.separators = sanitizeSeparatorsList([...store.separators, cleanName]);
+      const nextDeps = sanitizeSeparatorDepartures(store.separatorDepartures);
+      if (departureTime) {
+        const key = parseSeparatorQueueOrder(cleanName).displayName || cleanName;
+        nextDeps[key] = departureTime;
+      }
+      store.separatorDepartures = nextDeps;
       await writeOrderStore(store);
-      return store.separators;
+      return { separators: store.separators, separatorDepartures: store.separatorDepartures };
     });
-    return res.json({ success: true, separators, added: cleanName });
+    return res.json({
+      success: true,
+      separators: result.separators,
+      separatorDepartures: result.separatorDepartures,
+      added: cleanName
+    });
   } catch {
     return res.status(500).json({ error: 'Falha ao salvar separador.' });
   }
 });
 
-// ADM-only replace saved separators list
+// ADM-only replace saved separators list and/or fixed departure times
 app.put('/api/order-control/separators', async (req: Request, res: Response) => {
   const authCheck = await verifyAdminRequest(req);
   if (!authCheck.ok) {
@@ -2112,13 +2203,24 @@ app.put('/api/order-control/separators', async (req: Request, res: Response) => 
   }
 
   try {
-    const separators = await runWithOrderControlLock(async () => {
+    const result = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
-      store.separators = sanitizeSeparatorsList(req.body?.separators);
+      if (Array.isArray(req.body?.separators)) {
+        store.separators = sanitizeSeparatorsList(req.body.separators);
+      }
+      if (req.body?.separatorDepartures && typeof req.body.separatorDepartures === 'object') {
+        store.separatorDepartures = sanitizeSeparatorDepartures(req.body.separatorDepartures);
+      } else {
+        store.separatorDepartures = sanitizeSeparatorDepartures(store.separatorDepartures);
+      }
       await writeOrderStore(store);
-      return store.separators;
+      return { separators: store.separators, separatorDepartures: store.separatorDepartures };
     });
-    return res.json({ success: true, separators });
+    return res.json({
+      success: true,
+      separators: result.separators,
+      separatorDepartures: result.separatorDepartures
+    });
   } catch {
     return res.status(500).json({ error: 'Falha ao atualizar lista de separadores.' });
   }
@@ -2138,13 +2240,26 @@ app.delete('/api/order-control/separators', async (req: Request, res: Response) 
   }
 
   try {
-    const separators = await runWithOrderControlLock(async () => {
+    const result = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
       store.separators = store.separators.filter(s => normalizeSeparatorName(s) !== cleanName);
+      const removedKey = parseSeparatorQueueOrder(cleanName).displayName || cleanName;
+      const stillExists = store.separators.some(
+        s => (parseSeparatorQueueOrder(s).displayName || s) === removedKey
+      );
+      const nextDeps = sanitizeSeparatorDepartures(store.separatorDepartures);
+      if (!stillExists && removedKey in nextDeps) {
+        delete nextDeps[removedKey];
+      }
+      store.separatorDepartures = nextDeps;
       await writeOrderStore(store);
-      return store.separators;
+      return { separators: store.separators, separatorDepartures: store.separatorDepartures };
     });
-    return res.json({ success: true, separators });
+    return res.json({
+      success: true,
+      separators: result.separators,
+      separatorDepartures: result.separatorDepartures
+    });
   } catch {
     return res.status(500).json({ error: 'Falha ao remover separador.' });
   }
@@ -2215,6 +2330,12 @@ app.post('/api/order-control/separator-request', async (req: Request, res: Respo
       }
       if (row.separador.trim()) {
         return { errorStatus: 409 as const, error: `Este pedido já foi separado por ${row.separador}.` };
+      }
+      if (row.digitando && !row.separado) {
+        return {
+          errorStatus: 409 as const,
+          error: 'Este pedido está em digitação e ainda não foi liberado para separação.'
+        };
       }
 
       const id = makeOrderRequestId(targetDateKey, pedido);
@@ -2374,7 +2495,8 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
           if (action === 'accept' && row && row.cliente.trim()) {
             nextRows[rowIdx] = {
               ...row,
-              separador: normalizeSeparatorName(reqItem.separador)
+              separador: normalizeSeparatorName(reqItem.separador),
+              separado: false
             };
             changedData = true;
             updatedMap.set(k, {
@@ -2448,7 +2570,8 @@ app.post('/api/order-control/separator-request/resolve', async (req: Request, re
         if (action === 'accept' && row && row.cliente.trim()) {
           nextRows[rowIdx] = {
             ...row,
-            separador: normalizeSeparatorName(reqItem.separador)
+            separador: normalizeSeparatorName(reqItem.separador),
+            separado: false
           };
           changedData = true;
           updatedMap.set(reqItem.id, {
@@ -2673,13 +2796,23 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
             target.cliente = String(patch.fields.cliente ?? '').slice(0, 140).toUpperCase();
           }
           if ('separador' in patch.fields) {
-            target.separador = String(patch.fields.separador ?? '').slice(0, 80).toUpperCase();
+            const nextSep = String(patch.fields.separador ?? '').slice(0, 80).toUpperCase();
+            target.separador = nextSep;
+            if (!nextSep.trim() && !('separado' in patch.fields)) {
+              target.separado = false;
+            }
           }
           if ('obs' in patch.fields) {
             target.obs = String(patch.fields.obs ?? '').slice(0, 120).toUpperCase();
           }
           if ('prioridade' in patch.fields) {
             target.prioridade = Boolean(patch.fields.prioridade);
+          }
+          if ('separado' in patch.fields) {
+            target.separado = Boolean(patch.fields.separado);
+          }
+          if ('digitando' in patch.fields) {
+            target.digitando = Boolean(patch.fields.digitando);
           }
           nextRows[patch.index] = target;
         } else if (patch.type === 'clear_row' && Number.isInteger(patch.index) && patch.index >= 0 && patch.index < nextRows.length) {
@@ -2688,7 +2821,9 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
             cliente: '',
             separador: '',
             obs: '',
-            prioridade: false
+            prioridade: false,
+            separado: false,
+            digitando: false
           };
         } else if (patch.type === 'nota') {
           nextNota = String(patch.notaAnterior ?? '').slice(0, 120).toUpperCase();
@@ -2703,13 +2838,23 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
                 target.cliente = String(op.fields.cliente ?? '').slice(0, 140).toUpperCase();
               }
               if ('separador' in op.fields) {
-                target.separador = String(op.fields.separador ?? '').slice(0, 80).toUpperCase();
+                const nextSep = String(op.fields.separador ?? '').slice(0, 80).toUpperCase();
+                target.separador = nextSep;
+                if (!nextSep.trim() && !('separado' in op.fields)) {
+                  target.separado = false;
+                }
               }
               if ('obs' in op.fields) {
                 target.obs = String(op.fields.obs ?? '').slice(0, 120).toUpperCase();
               }
               if ('prioridade' in op.fields) {
                 target.prioridade = Boolean(op.fields.prioridade);
+              }
+              if ('separado' in op.fields) {
+                target.separado = Boolean(op.fields.separado);
+              }
+              if ('digitando' in op.fields) {
+                target.digitando = Boolean(op.fields.digitando);
               }
               nextRows[op.index] = target;
             } else if (op.type === 'clear_row' && Number.isInteger(op.index) && op.index >= 0 && op.index < nextRows.length) {
@@ -2718,7 +2863,9 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
                 cliente: '',
                 separador: '',
                 obs: '',
-                prioridade: false
+                prioridade: false,
+                separado: false,
+                digitando: false
               };
             } else if (op.type === 'nota') {
               nextNota = String(op.notaAnterior ?? '').slice(0, 120).toUpperCase();
@@ -2928,6 +3075,7 @@ app.post('/api/order-control/register', async (req: Request, res: Response) => {
   const rawName = String(req.body?.name ?? '').trim().toUpperCase();
   const rawSeparador = String(req.body?.separador ?? '').trim().toUpperCase();
   const rawPrioridade = Boolean(req.body?.prioridade);
+  const rawDigitando = Boolean(req.body?.digitando);
   const rawObs = String(req.body?.obs ?? '').trim().toUpperCase();
 
   if (!rawName) {
@@ -2935,7 +3083,8 @@ app.post('/api/order-control/register', async (req: Request, res: Response) => {
   }
 
   const clienteText = (rawCode ? `${rawCode} - ${rawName}` : rawName).slice(0, 140);
-  const separadorText = rawSeparador.slice(0, 80);
+  // While marked as "em digitação", keep separator empty so the queue order remains intact
+  const separadorText = rawDigitando ? '' : rawSeparador.slice(0, 80);
   const obsText = rawObs.slice(0, 120);
 
   try {
@@ -2958,7 +3107,9 @@ app.post('/api/order-control/register', async (req: Request, res: Response) => {
         cliente: clienteText,
         separador: separadorText,
         obs: obsText,
-        prioridade: rawPrioridade
+        prioridade: rawPrioridade,
+        separado: false,
+        digitando: rawDigitando
       };
 
       store.current = {

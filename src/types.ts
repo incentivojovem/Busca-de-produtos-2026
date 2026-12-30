@@ -135,6 +135,8 @@ export interface DailyOrderRow {
   separador: string;
   obs: string;
   prioridade?: boolean;
+  separado?: boolean;
+  digitando?: boolean;
 }
 
 export type OrderSheetStatus = 'aberto' | 'concluido';

@@ -31,6 +31,7 @@ import {
   UserMinus,
   MessageSquareWarning,
   CheckCircle2,
+  Keyboard,
   Route as RouteIcon
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
@@ -67,8 +68,18 @@ import {
   countFilledDailyOrderRows,
   hasDailyOrderContent,
   fetchSavedSeparators,
+  fetchSavedSeparatorDepartures,
   addSavedSeparator,
   removeSavedSeparator,
+  replaceSavedSeparators,
+  saveSeparatorDepartures,
+  parseSeparatorQueueEntry,
+  formatSeparatorWithNumber,
+  compareSeparatorsByQueueOrder,
+  computePreSeparatorQueue,
+  getSaoPauloCurrentMinutes,
+  isSeparatorPastDeparture,
+  sanitizeSeparatorDepartureTime,
   requestOrderSeparation,
   cancelOrderSeparationRequest,
   resolveOrderSeparationRequest,
@@ -247,6 +258,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   // Saved separators (ADM manages list; shown on click in SEPARADOR column for ADM & public requests)
   const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
+  const [separatorDepartures, setSeparatorDepartures] = useState<Record<string, string>>({});
+  const [nowSaoPauloMinutes, setNowSaoPauloMinutes] = useState<number>(() =>
+    getSaoPauloCurrentMinutes()
+  );
   const [separatorRequests, setSeparatorRequests] = useState<OrderSeparatorRequest[]>([]);
   const [shortageNotes, setShortageNotes] = useState<OrderShortageNote[]>([]);
   const [shortageModalRow, setShortageModalRow] = useState<{
@@ -264,8 +279,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [resolvingPedido, setResolvingPedido] = useState<number | 'all' | null>(null);
   const [showSeparatorsModal, setShowSeparatorsModal] = useState(false);
   const [targetRowForModal, setTargetRowForModal] = useState<number | null>(null);
+  const [newSeparatorNumber, setNewSeparatorNumber] = useState('');
   const [newSeparatorInput, setNewSeparatorInput] = useState('');
+  const [newSeparatorDeparture, setNewSeparatorDeparture] = useState('');
+  const [editingSeparatorOrig, setEditingSeparatorOrig] = useState<string | null>(null);
+  const [editingSeparatorNum, setEditingSeparatorNum] = useState('');
+  const [editingSeparatorName, setEditingSeparatorName] = useState('');
+  const [editingSeparatorDeparture, setEditingSeparatorDeparture] = useState('');
   const [separatorBusy, setSeparatorBusy] = useState(false);
+  const [savingDepartureKey, setSavingDepartureKey] = useState<string | null>(null);
   const [removingSeparator, setRemovingSeparator] = useState<string | null>(null);
   const [separatorModalError, setSeparatorModalError] = useState<string | null>(null);
   const [openSepPicker, setOpenSepPicker] = useState<{
@@ -276,6 +298,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     width: number;
   } | null>(null);
   const [sepFilterActive, setSepFilterActive] = useState(false);
+  const [dropdownOrderDrafts, setDropdownOrderDrafts] = useState<Record<string, string>>({});
+  const [savingOrderName, setSavingOrderName] = useState<string | null>(null);
+  const skipBlurOrderSaveRef = useRef<Record<string, boolean>>({});
   const [focusedClientRowIndex, setFocusedClientRowIndex] = useState<number | null>(null);
   const [focusedCodeRowIndex, setFocusedCodeRowIndex] = useState<number | null>(null);
   const [codeDraft, setCodeDraft] = useState('');
@@ -356,6 +381,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         } else {
           fetchSavedSeparators({ forceRefresh })
             .then(list => setSavedSeparators(list))
+            .catch(() => undefined);
+        }
+        if (res.separatorDepartures && typeof res.separatorDepartures === 'object') {
+          setSeparatorDepartures(res.separatorDepartures);
+        } else {
+          fetchSavedSeparatorDepartures({ forceRefresh })
+            .then(deps => setSeparatorDepartures(deps))
             .catch(() => undefined);
         }
         if (Array.isArray(res.requests)) {
@@ -472,6 +504,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       onUpdate: ({
         data,
         separators,
+        separatorDepartures: nextSeparatorDepartures,
         requests,
         shortageNotes: nextNotes,
         latestArchived: nextLatestArchived,
@@ -486,6 +519,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         }
         if (Array.isArray(separators)) {
           setSavedSeparators(separators);
+        }
+        if (nextSeparatorDepartures && typeof nextSeparatorDepartures === 'object') {
+          setSeparatorDepartures(nextSeparatorDepartures);
         }
         if (Array.isArray(requests)) {
           setSeparatorRequests(requests);
@@ -640,6 +676,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       if (activePublicBtn?.contains(target)) return;
       const toggleBtn = (target as HTMLElement)?.closest?.(`[data-sep-toggle="${openSepPicker.index}"]`);
       if (toggleBtn) return;
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLInputElement && sepDropdownRef.current?.contains(activeEl)) {
+        activeEl.blur();
+      }
       setOpenSepPicker(null);
     };
 
@@ -660,6 +700,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       window.removeEventListener('resize', handleResize);
     };
   }, [openSepPicker]);
+
+  useEffect(() => {
+    if (!openSepPicker) {
+      setDropdownOrderDrafts({});
+    }
+  }, [openSepPicker]);
+
+  // Keep São Paulo clock live so fixed departure times auto-adjust the queue in real time
+  useEffect(() => {
+    const updateClock = () => setNowSaoPauloMinutes(getSaoPauloCurrentMinutes());
+    updateClock();
+    const timer = window.setInterval(updateClock, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Close inline code lookup dropdown on outside click, scroll or resize
   useEffect(() => {
@@ -860,16 +914,27 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     const upper = value.toUpperCase();
     const nextRows = [...latestDataRef.current.rows];
     if (!nextRows[index]) return;
+    const shouldResetSeparado = field === 'separador' && !upper.trim();
     nextRows[index] = {
       ...nextRows[index],
-      [field]: upper
+      [field]: upper,
+      ...(shouldResetSeparado ? { separado: false } : {})
     };
     const updated: DailyOrderControlData = {
       ...latestDataRef.current,
       rows: nextRows
     };
     setOrderData(updated);
-    schedulePatchSave({ type: 'row', index, fields: { [field]: upper } }, false);
+    schedulePatchSave(
+      {
+        type: 'row',
+        index,
+        fields: shouldResetSeparado
+          ? { [field]: upper, separado: false }
+          : { [field]: upper }
+      },
+      false
+    );
   };
 
   const handleRowPriorityToggle = (index: number, checked: boolean) => {
@@ -888,6 +953,46 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     schedulePatchSave({ type: 'row', index, fields: { prioridade: checked } }, true);
   };
 
+  const handleRowSeparadoToggle = (index: number, checked: boolean) => {
+    if (!isAdmin) return;
+    const nextRows = [...latestDataRef.current.rows];
+    const targetRow = nextRows[index];
+    if (!targetRow) return;
+    if (checked && !targetRow.cliente.trim() && !targetRow.separador.trim()) {
+      return;
+    }
+    nextRows[index] = {
+      ...targetRow,
+      separado: checked
+    };
+    const updated: DailyOrderControlData = {
+      ...latestDataRef.current,
+      rows: nextRows
+    };
+    setOrderData(updated);
+    schedulePatchSave({ type: 'row', index, fields: { separado: checked } }, true);
+  };
+
+  const handleRowDigitandoToggle = (index: number, checked: boolean) => {
+    if (!isAdmin) return;
+    const nextRows = [...latestDataRef.current.rows];
+    const targetRow = nextRows[index];
+    if (!targetRow) return;
+    nextRows[index] = {
+      ...targetRow,
+      digitando: checked
+    };
+    const updated: DailyOrderControlData = {
+      ...latestDataRef.current,
+      rows: nextRows
+    };
+    setOrderData(updated);
+    schedulePatchSave({ type: 'row', index, fields: { digitando: checked } }, true);
+    if (!checked) {
+      onToast?.(`Pedido Nº ${targetRow.pedido} liberado para separação.`);
+    }
+  };
+
   const handleClearRow = (index: number) => {
     if (!isAdmin) return;
     const nextRows = [...latestDataRef.current.rows];
@@ -898,7 +1003,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       cliente: '',
       separador: '',
       obs: '',
-      prioridade: false
+      prioridade: false,
+      separado: false,
+      digitando: false
     };
     const updated: DailyOrderControlData = {
       ...latestDataRef.current,
@@ -1272,12 +1379,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     if (!isAdmin) {
       const targetRow = displayedDataRef.current.rows[index];
       if (!targetRow || !targetRow.cliente.trim() || targetRow.separador.trim()) return;
+      if (targetRow.digitando && !targetRow.separado) return;
     }
     const rect = el.getBoundingClientRect();
     const isNarrow = window.innerWidth < 640;
     const width = isNarrow
-      ? Math.min(window.innerWidth - 16, Math.max(rect.width, 256))
-      : Math.max(rect.width, 232);
+      ? Math.min(window.innerWidth - 16, Math.max(rect.width, 320))
+      : Math.min(window.innerWidth - 16, Math.max(rect.width, 356));
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
     const spaceBelow = window.innerHeight - rect.bottom;
     const spaceAbove = rect.top;
@@ -1305,9 +1413,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       const upper = value.toUpperCase();
       const nextRows = [...latestDataRef.current.rows];
       if (!nextRows[index]) return;
+      const prevSep = normalizeSeparatorName(nextRows[index].separador);
+      const nextSep = normalizeSeparatorName(upper);
+      const resetSeparado = !nextSep || nextSep !== prevSep;
       nextRows[index] = {
         ...nextRows[index],
-        separador: upper
+        separador: upper,
+        ...(resetSeparado ? { separado: false } : {})
       };
       const updated: DailyOrderControlData = {
         ...latestDataRef.current,
@@ -1320,7 +1432,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           prev.filter(r => !(r.status === 'pendente' && r.pedido === pedidoNum))
         );
       }
-      schedulePatchSave({ type: 'row', index, fields: { separador: upper } }, true);
+      schedulePatchSave(
+        {
+          type: 'row',
+          index,
+          fields: resetSeparado ? { separador: upper, separado: false } : { separador: upper }
+        },
+        true
+      );
       setOpenSepPicker(null);
       setSepFilterActive(false);
     },
@@ -1338,7 +1457,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         return;
       }
       if (targetRow.separador.trim()) {
-        onToast?.(`Este pedido já foi separado por ${targetRow.separador}.`);
+        onToast?.(
+          targetRow.separado
+            ? `Este pedido já foi separado por ${targetRow.separador}.`
+            : `Este pedido já está em separação por ${targetRow.separador}.`
+        );
+        setOpenSepPicker(null);
+        return;
+      }
+      if (targetRow.digitando && !targetRow.separado) {
+        onToast?.('Este pedido está em digitação e ainda não foi liberado para separação.');
         setOpenSepPicker(null);
         return;
       }
@@ -1417,9 +1545,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         setOrderData(res.data);
         setSeparatorRequests(res.requests);
         if (acceptAll) {
-          onToast?.(`${res.resolvedCount} solicitação(ões) aceita(s) e marcada(s) como separada(s).`);
+          onToast?.(`${res.resolvedCount} solicitação(ões) aceita(s) e colocada(s) em separação.`);
         } else if (action === 'accept') {
-          onToast?.(`Pedido ${pedido} confirmado como separado.`);
+          onToast?.(`Pedido ${pedido} atribuído em separação.`);
         } else {
           onToast?.(`Solicitação do Pedido ${pedido} recusada.`);
         }
@@ -1436,29 +1564,167 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     setOpenSepPicker(null);
     setTargetRowForModal(rowIdx);
     setSeparatorModalError(null);
+    setNewSeparatorNumber('');
     setNewSeparatorInput('');
+    setNewSeparatorDeparture('');
+    setEditingSeparatorOrig(null);
+    setEditingSeparatorNum('');
+    setEditingSeparatorName('');
+    setEditingSeparatorDeparture('');
     setShowSeparatorsModal(true);
   }, []);
 
   const handleCreateSeparator = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAdmin || separatorBusy) return;
-    const clean = normalizeSeparatorName(newSeparatorInput);
-    if (!clean) {
+    const rawNum = newSeparatorNumber.trim();
+    const parsedNum = rawNum ? Number.parseInt(rawNum, 10) : null;
+    if (rawNum && (!Number.isFinite(parsedNum) || (parsedNum ?? 0) < 1)) {
+      setSeparatorModalError('Use um número inteiro maior ou igual a 1 para a ordem da fila.');
+      return;
+    }
+    const cleanInput = normalizeSeparatorName(newSeparatorInput);
+    if (!cleanInput) {
       setSeparatorModalError('Digite o nome do separador.');
       return;
     }
+    const parsedTyped = parseSeparatorQueueEntry(cleanInput);
+    const formatted =
+      parsedNum !== null
+        ? formatSeparatorWithNumber(parsedNum, parsedTyped.displayName || cleanInput)
+        : cleanInput;
+    const depTime = sanitizeSeparatorDepartureTime(newSeparatorDeparture);
     setSeparatorBusy(true);
     setSeparatorModalError(null);
     try {
-      const res = await addSavedSeparator(clean);
+      const res = await addSavedSeparator(formatted, depTime);
       setSavedSeparators(res.separators);
+      setSeparatorDepartures(res.separatorDepartures);
+      setNewSeparatorNumber('');
       setNewSeparatorInput('');
-      onToast?.(`Separador "${res.added}" salvo!`);
+      setNewSeparatorDeparture('');
+      onToast?.(
+        depTime
+          ? `Separador "${res.added}" salvo (saída fixa ${depTime})!`
+          : `Separador "${res.added}" salvo!`
+      );
     } catch (err: any) {
       setSeparatorModalError(err?.message || 'Não foi possível salvar o separador.');
     } finally {
       setSeparatorBusy(false);
+    }
+  };
+
+  const handleStartEditSeparator = (rawName: string) => {
+    const parsed = parseSeparatorQueueEntry(rawName);
+    const key = parsed.displayName || rawName;
+    setEditingSeparatorOrig(rawName);
+    setEditingSeparatorNum(parsed.orderNumber !== null ? String(parsed.orderNumber) : '');
+    setEditingSeparatorName(parsed.displayName);
+    setEditingSeparatorDeparture(separatorDepartures[key] || '');
+    setSeparatorModalError(null);
+  };
+
+  const handleCancelEditSeparator = () => {
+    setEditingSeparatorOrig(null);
+    setEditingSeparatorNum('');
+    setEditingSeparatorName('');
+    setEditingSeparatorDeparture('');
+  };
+
+  const handleSaveEditSeparator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin || separatorBusy || !editingSeparatorOrig) return;
+    const rawNum = editingSeparatorNum.trim();
+    const parsedNum = rawNum ? Number.parseInt(rawNum, 10) : null;
+    if (rawNum && (!Number.isFinite(parsedNum) || (parsedNum ?? 0) < 1)) {
+      setSeparatorModalError('Use um número inteiro maior ou igual a 1 para a ordem da fila.');
+      return;
+    }
+    const cleanName = normalizeSeparatorName(editingSeparatorName);
+    if (!cleanName) {
+      setSeparatorModalError('O nome do separador não pode ficar vazio.');
+      return;
+    }
+    const parsedTyped = parseSeparatorQueueEntry(cleanName);
+    const nextValue =
+      parsedNum !== null
+        ? formatSeparatorWithNumber(parsedNum, parsedTyped.displayName || cleanName)
+        : cleanName;
+
+    const origParsed = parseSeparatorQueueEntry(editingSeparatorOrig);
+    const origKey = origParsed.displayName || editingSeparatorOrig;
+    const nextKey = parseSeparatorQueueEntry(nextValue).displayName || nextValue;
+    const cleanDep = sanitizeSeparatorDepartureTime(editingSeparatorDeparture);
+    const nextDepartures = { ...separatorDepartures };
+    if (origKey !== nextKey && origKey in nextDepartures) {
+      const stillShared = savedSeparators.some(
+        item =>
+          item !== editingSeparatorOrig &&
+          (parseSeparatorQueueEntry(item).displayName || item) === origKey
+      );
+      if (!stillShared) delete nextDepartures[origKey];
+    }
+    if (cleanDep) {
+      nextDepartures[nextKey] = cleanDep;
+    } else {
+      delete nextDepartures[nextKey];
+    }
+
+    setSeparatorBusy(true);
+    setSeparatorModalError(null);
+    try {
+      const updatedList = savedSeparators.map(item =>
+        item === editingSeparatorOrig ? nextValue : item
+      );
+      const nextSaved = await replaceSavedSeparators(updatedList, nextDepartures);
+      setSavedSeparators(nextSaved);
+      setSeparatorDepartures(nextDepartures);
+      setEditingSeparatorOrig(null);
+      setEditingSeparatorNum('');
+      setEditingSeparatorName('');
+      setEditingSeparatorDeparture('');
+      onToast?.(
+        cleanDep
+          ? `Separador atualizado para "${nextValue}" (saída ${cleanDep}).`
+          : `Separador atualizado para "${nextValue}".`
+      );
+    } catch (err: any) {
+      setSeparatorModalError(err?.message || 'Não foi possível atualizar o separador.');
+    } finally {
+      setSeparatorBusy(false);
+    }
+  };
+
+  const handleUpdateSeparatorDeparture = async (rawName: string, rawTime: string) => {
+    if (!isAdmin || savingDepartureKey !== null || separatorBusy) return;
+    const parsed = parseSeparatorQueueEntry(rawName);
+    const key = parsed.displayName || normalizeSeparatorName(rawName);
+    if (!key) return;
+    const cleanTime = sanitizeSeparatorDepartureTime(rawTime);
+    const prevTime = separatorDepartures[key] || null;
+    if (cleanTime === prevTime) return;
+
+    const nextDepartures = { ...separatorDepartures };
+    if (cleanTime) {
+      nextDepartures[key] = cleanTime;
+    } else {
+      delete nextDepartures[key];
+    }
+
+    setSavingDepartureKey(key);
+    try {
+      const saved = await saveSeparatorDepartures(nextDepartures);
+      setSeparatorDepartures(saved);
+      onToast?.(
+        cleanTime
+          ? `Horário de saída fixo de "${parsed.displayName}" definido para ${cleanTime}.`
+          : `Horário de saída fixo removido de "${parsed.displayName}".`
+      );
+    } catch (err: any) {
+      onToast?.(err?.message || 'Não foi possível salvar o horário de saída.');
+    } finally {
+      setSavingDepartureKey(null);
     }
   };
 
@@ -1486,6 +1752,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     try {
       const next = await removeSavedSeparator(name);
       setSavedSeparators(next);
+      if (editingSeparatorOrig === name) {
+        handleCancelEditSeparator();
+      }
       onToast?.(`Separador "${name}" removido.`);
     } catch (err: any) {
       const msg = err?.message || 'Não foi possível remover o separador.';
@@ -1493,6 +1762,75 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       onToast?.(msg);
     } finally {
       setRemovingSeparator(null);
+    }
+  };
+
+  const handleUpdateSeparatorOrder = async (rawName: string, rawOrderValue: string) => {
+    if (!isAdmin || savingOrderName !== null || separatorBusy) return;
+    const parsed = parseSeparatorQueueEntry(rawName);
+    if (!parsed.displayName) return;
+
+    const trimmed = rawOrderValue.replace(/\D/g, '').trim();
+    const currentNumStr = parsed.orderNumber !== null ? String(parsed.orderNumber) : '';
+    if (trimmed === currentNumStr) {
+      setDropdownOrderDrafts(prev => {
+        if (!(rawName in prev)) return prev;
+        const next = { ...prev };
+        delete next[rawName];
+        return next;
+      });
+      return;
+    }
+
+    const parsedNum = trimmed ? Number.parseInt(trimmed, 10) : null;
+    if (trimmed && (!Number.isFinite(parsedNum) || (parsedNum ?? 0) < 1)) {
+      setDropdownOrderDrafts(prev => {
+        const next = { ...prev };
+        delete next[rawName];
+        return next;
+      });
+      onToast?.('Use um número inteiro maior ou igual a 1 para a ordem da fila.');
+      return;
+    }
+
+    const nextValue =
+      parsedNum !== null
+        ? formatSeparatorWithNumber(parsedNum, parsed.displayName)
+        : parsed.displayName;
+
+    if (nextValue === rawName) {
+      setDropdownOrderDrafts(prev => {
+        const next = { ...prev };
+        delete next[rawName];
+        return next;
+      });
+      return;
+    }
+
+    setSavingOrderName(rawName);
+    try {
+      const updatedList = savedSeparators.map(item => (item === rawName ? nextValue : item));
+      const nextSaved = await replaceSavedSeparators(updatedList);
+      setSavedSeparators(nextSaved);
+      setDropdownOrderDrafts(prev => {
+        const next = { ...prev };
+        delete next[rawName];
+        return next;
+      });
+      onToast?.(
+        parsedNum !== null
+          ? `Ordem de "${parsed.displayName}" ajustada para ${parsedNum}º.`
+          : `Numeração removida de "${parsed.displayName}".`
+      );
+    } catch (err: any) {
+      setDropdownOrderDrafts(prev => {
+        const next = { ...prev };
+        delete next[rawName];
+        return next;
+      });
+      onToast?.(err?.message || 'Não foi possível atualizar a ordem do separador.');
+    } finally {
+      setSavingOrderName(null);
     }
   };
 
@@ -1760,7 +2098,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         cliente: r.cliente || '',
         separador: r.separador || '',
         obs: r.obs || '',
-        prioridade: Boolean(r.prioridade)
+        prioridade: Boolean(r.prioridade),
+        separado: Boolean(r.separado),
+        digitando: Boolean(r.digitando)
       }))
     });
     setHistoryEditShowAll(false);
@@ -1786,9 +2126,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     setHistoryEditDraft(prev => {
       if (!prev) return prev;
       const nextRows = [...prev.rows];
+      const shouldResetSeparado = field === 'separador' && !upper.trim();
       nextRows[rowIndex] = {
         ...nextRows[rowIndex],
-        [field]: upper
+        [field]: upper,
+        ...(shouldResetSeparado ? { separado: false } : {})
       };
       return {
         ...prev,
@@ -1812,6 +2154,26 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     });
   };
 
+  const handleHistoryDraftSeparadoToggle = (rowIndex: number, checked: boolean) => {
+    setHistoryEditDraft(prev => {
+      if (!prev) return prev;
+      const nextRows = [...prev.rows];
+      const targetRow = nextRows[rowIndex];
+      if (!targetRow) return prev;
+      if (checked && !targetRow.cliente.trim() && !targetRow.separador.trim()) {
+        return prev;
+      }
+      nextRows[rowIndex] = {
+        ...targetRow,
+        separado: checked
+      };
+      return {
+        ...prev,
+        rows: nextRows
+      };
+    });
+  };
+
   const handleHistoryDraftClearRow = (rowIndex: number) => {
     setHistoryEditDraft(prev => {
       if (!prev) return prev;
@@ -1821,7 +2183,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         cliente: '',
         separador: '',
         obs: '',
-        prioridade: false
+        prioridade: false,
+        separado: false,
+        digitando: false
       };
       return {
         ...prev,
@@ -1924,7 +2288,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     const map = new Map<string, SeparatorColorStyle>();
     const ordered = Array.from(
       new Set(savedSeparators.map(s => normalizeSeparatorName(s)).filter(Boolean))
-    ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    ).sort(compareSeparatorsByQueueOrder);
     ordered.forEach((name, idx) => {
       map.set(name, SEPARATOR_COLOR_PALETTE[idx % SEPARATOR_COLOR_PALETTE.length]);
     });
@@ -1952,14 +2316,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         (r, idx) => {
           const sepColor = getSeparatorColor(r.separador);
           const dupSeq = printDupSeqs[idx] || 0;
+          const isSeparado = Boolean((r.cliente.trim() || r.separador.trim()) && r.separado);
+          const isInSep = Boolean(r.separador.trim() && !r.separado);
           return `
           <tr class="${idx % 2 === 0 ? 'zebra' : ''}${r.prioridade ? ' prio' : ''}">
             <td class="col-num">${r.pedido}</td>
             <td class="col-cli">${escapeHtml(formatClienteDisplay(r.cliente, MAX_CLIENTE_DISPLAY_LENGTH, dupSeq))}</td>
-            <td class="col-sep"${sepColor ? ` style="color:${sepColor.printHex}"` : ''}>${escapeHtml(r.separador)}</td>
+            <td class="col-sep"${sepColor ? ` style="color:${sepColor.printHex}"` : ''}>${isSeparado ? '<span class="st-dot st-ok">✓</span>' : isInSep ? '<span class="st-dot st-proc">…</span>' : ''}${escapeHtml(r.separador)}</td>
             <td class="col-obs">
               <div class="obs-wrap">
                 <span class="obs-text">${escapeHtml(r.obs || '')}</span>
+                <span class="sep-box${isSeparado ? ' checked' : ''}">${isSeparado ? '✓' : ''}</span>
                 <span class="prio-box${r.prioridade ? ' checked' : ''}">${r.prioridade ? '✓' : ''}</span>
               </div>
             </td>
@@ -2020,6 +2387,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     td.col-obs { font-weight: 500; padding-right: 3px; }
     .obs-wrap { display: flex; align-items: center; justify-content: space-between; gap: 4px; width: 100%; }
     .obs-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .st-dot { display: inline-flex; align-items: center; justify-content: center; width: 10px; height: 10px; border-radius: 999px; font-size: 7px; font-weight: 900; color: #fff; margin-right: 3px; vertical-align: middle; }
+    .st-dot.st-ok { background: #10b981; }
+    .st-dot.st-proc { background: #f59e0b; }
+    .sep-box { display: inline-flex; align-items: center; justify-content: center; width: 10px; height: 10px; border: 1px solid #059669; flex-shrink: 0; font-size: 8px; line-height: 1; font-weight: 900; }
+    .sep-box.checked { background: #059669; border-color: #059669; color: #fff; }
     .prio-box { display: inline-flex; align-items: center; justify-content: center; width: 10px; height: 10px; border: 1px solid #333; flex-shrink: 0; font-size: 8px; line-height: 1; font-weight: 900; }
     .prio-box.checked { background: #dc2626; border-color: #dc2626; color: #fff; }
   </style>
@@ -2114,6 +2486,23 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     }
     return map;
   }, [pendingRequests]);
+
+  const preSeparatorQueueData = useMemo(
+    () =>
+      computePreSeparatorQueue(displayedOrderData.rows, savedSeparators, pendingRequests, {
+        separatorDepartures,
+        nowMinutes: nowSaoPauloMinutes
+      }),
+    [displayedOrderData.rows, savedSeparators, pendingRequests, separatorDepartures, nowSaoPauloMinutes]
+  );
+
+  const preSeparatorQueueByRowIndex = useMemo(() => {
+    const map = new Map<number, (typeof preSeparatorQueueData.queueEntries)[number]>();
+    for (const entry of preSeparatorQueueData.queueEntries) {
+      map.set(entry.rowIndex, entry);
+    }
+    return map;
+  }, [preSeparatorQueueData.queueEntries]);
 
   const archivedPendingByHistoryId = useMemo(() => {
     const map = new Map<string, OrderSeparatorRequest[]>();
@@ -4113,11 +4502,19 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       const isZebra = index % 2 === 0;
                       const isPriority = Boolean(row.prioridade);
                       const hasCliente = Boolean(row.cliente.trim());
-                      const hasVerifiedSeparator = Boolean(hasCliente && row.separador.trim());
-                      const pendingReq = !hasVerifiedSeparator ? pendingRequestByPedido.get(row.pedido) || null : null;
-                      const canPublicRequest = Boolean(hasCliente && !row.separador.trim());
+                      const hasSeparador = Boolean(row.separador.trim());
+                      const isSeparado = Boolean((hasCliente || hasSeparador) && row.separado);
+                      const isDigitando = Boolean(hasCliente && row.digitando && !isSeparado);
+                      const isInSeparation = Boolean(hasSeparador && !row.separado);
+                      const pendingReq = !hasSeparador ? pendingRequestByPedido.get(row.pedido) || null : null;
+                      const queueSlot =
+                        !hasSeparador && !pendingReq && !isDigitando
+                          ? preSeparatorQueueByRowIndex.get(index) || null
+                          : null;
+                      const canPublicRequest = Boolean(hasCliente && !row.separador.trim() && !isDigitando);
                       const obsText = String(row.obs ?? '').trim();
                       const sepColor = getSeparatorColor(row.separador);
+                      const queueColor = queueSlot ? getSeparatorColor(queueSlot.separador) : null;
                       const reqColor = pendingReq ? getSeparatorColor(pendingReq.separador) : null;
                       const isRequestingRow = requestingPedido === row.pedido;
                       const shortageNote = hasCliente ? shortageNoteByPedido.get(row.pedido) || null : null;
@@ -4137,19 +4534,23 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       return (
                         <div
                           key={`mobile-${row.pedido}`}
-                          className={`flex items-start gap-2.5 px-2.5 py-2 transition-colors ${
-                            isPriority
-                              ? 'bg-red-50/85 dark:bg-red-950/35 border-l-4 border-l-red-600'
+                          className={`flex items-start gap-1.5 px-1.5 py-1.5 transition-colors ${
+                            isDigitando
+                              ? 'bg-orange-50/70 dark:bg-orange-950/20 border-l-3 border-l-orange-500/80'
+                              : isPriority
+                              ? 'bg-red-50/85 dark:bg-red-950/35 border-l-3 border-l-red-600'
                               : pendingReq
-                              ? 'bg-amber-50/60 dark:bg-amber-950/20 border-l-4 border-l-amber-400'
+                              ? 'bg-amber-50/60 dark:bg-amber-950/20 border-l-3 border-l-amber-400'
                               : isZebra
                               ? 'bg-slate-50/90 dark:bg-slate-800/40'
                               : 'bg-white dark:bg-slate-900'
                           }`}
                         >
                           <div
-                            className={`w-7 pt-0.5 text-center font-['JetBrains_Mono',monospace] tabular-nums font-bold text-xs shrink-0 select-none ${
-                              isPriority
+                            className={`w-5 pt-0.5 text-center font-['JetBrains_Mono',monospace] tabular-nums font-bold text-[10px] shrink-0 select-none ${
+                              isDigitando
+                                ? 'text-orange-600 dark:text-orange-400 opacity-70'
+                                : isPriority
                                 ? 'text-red-600 dark:text-red-400'
                                 : pendingReq
                                 ? 'text-amber-700 dark:text-amber-300'
@@ -4161,7 +4562,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex items-stretch min-w-0">
-                              <div className="w-[82px] pr-1.5 mr-2 border-r border-slate-200/90 dark:border-slate-700/90 flex items-center justify-center text-center shrink-0">
+                              <div className="w-[58px] pr-1 mr-1.5 border-r border-slate-200/90 dark:border-slate-700/90 flex items-center justify-center text-center shrink-0">
                                 {hasCliente && splitCliente?.hasCode ? (
                                   <button
                                     type="button"
@@ -4172,9 +4573,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         : 'Clique no código para informar falta de itens'
                                     }
                                     aria-label={`Informar falta de itens no pedido ${row.pedido}`}
-                                    className={`inline-flex items-center justify-center gap-0.5 rounded px-1 py-0.5 font-['JetBrains_Mono',monospace] tabular-nums text-[11px] font-bold underline decoration-dotted underline-offset-2 transition cursor-pointer ${
+                                    className={`inline-flex items-center justify-center gap-0.5 rounded px-0.5 py-0.5 font-['JetBrains_Mono',monospace] tabular-nums text-[9.5px] font-bold underline decoration-dotted underline-offset-2 transition cursor-pointer ${
                                       shortageNote
                                         ? 'bg-amber-100/90 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 decoration-amber-500'
+                                        : isDigitando
+                                        ? 'text-orange-600 dark:text-orange-400 opacity-70 decoration-orange-400 hover:bg-orange-100/70 dark:hover:bg-orange-950/50'
                                         : isPriority
                                         ? 'text-red-600 dark:text-red-400 decoration-red-400 hover:bg-red-100/70 dark:hover:bg-red-950/60'
                                         : 'text-slate-800 dark:text-slate-100 decoration-slate-400 hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300'
@@ -4182,7 +4585,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   >
                                     <span className="truncate">{splitCliente.code}</span>
                                     {shortageNote && (
-                                      <MessageSquareWarning className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                      <MessageSquareWarning className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
                                     )}
                                   </button>
                                 ) : hasCliente && shortageNote ? (
@@ -4191,12 +4594,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
                                     title="Observação de falta registrada — clique para editar"
                                     aria-label={`Editar observação de falta do pedido ${row.pedido}`}
-                                    className="inline-flex items-center justify-center w-5 h-5 rounded bg-amber-100/90 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 cursor-pointer"
+                                    className="inline-flex items-center justify-center w-4 h-4 rounded bg-amber-100/90 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 cursor-pointer"
                                   >
-                                    <MessageSquareWarning className="w-3 h-3" />
+                                    <MessageSquareWarning className="w-2.5 h-2.5" />
                                   </button>
                                 ) : (
-                                  <span className="text-[11px] text-slate-300 dark:text-slate-700 select-none">
+                                  <span className="text-[9.5px] text-slate-300 dark:text-slate-700 select-none">
                                     —
                                   </span>
                                 )}
@@ -4210,9 +4613,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     ? row.cliente
                                     : undefined
                                 }
-                                className={`flex-1 text-xs uppercase leading-snug break-words min-w-0 self-center ${
+                                className={`flex-1 text-[10px] uppercase leading-tight break-words min-w-0 self-center ${
                                   !hasCliente
                                     ? 'text-slate-300 dark:text-slate-700 font-medium'
+                                    : isDigitando
+                                    ? 'font-bold text-orange-600 dark:text-orange-400 opacity-70'
                                     : isPriority
                                     ? 'font-extrabold text-red-600 dark:text-red-400'
                                     : 'font-bold text-slate-900 dark:text-slate-100'
@@ -4220,7 +4625,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               >
                                 {hasCliente && splitCliente ? (
                                   splitCliente.hasCode ? (
-                                    <span className="block truncate">{displayClienteName}</span>
+                                    <span className="block break-words">{displayClienteName}</span>
                                   ) : (
                                     <button
                                       type="button"
@@ -4232,36 +4637,52 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       }
                                       className="inline-flex items-center gap-1 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer max-w-full"
                                     >
-                                      <span className="truncate">{displayClienteName}</span>
+                                      <span className="break-words">{displayClienteName}</span>
                                     </button>
                                   )
                                 ) : (
                                   '—'
                                 )}
                               </span>
-                              <div className="w-7 pl-2 border-l border-slate-200/90 dark:border-slate-700/90 flex items-center justify-center shrink-0">
-                                {hasVerifiedSeparator ? (
+                              <div className="w-5 pl-1 border-l border-slate-200/90 dark:border-slate-700/90 flex items-center justify-center shrink-0">
+                                {isSeparado ? (
                                   <span
-                                    title={`Separador: ${row.separador}`}
-                                    aria-label="Separador verificado"
-                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-emerald-500 text-white shrink-0"
+                                    title={row.separador ? `Separado: ${row.separador}` : 'Pedido separado'}
+                                    aria-label="Pedido separado"
+                                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-emerald-500 text-white shrink-0"
                                   >
-                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                    <Check className="w-2 h-2 stroke-[3]" />
+                                  </span>
+                                ) : isInSeparation ? (
+                                  <span
+                                    title={`Em separação: ${row.separador}`}
+                                    aria-label="Pedido em separação"
+                                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-amber-500 text-white shrink-0"
+                                  >
+                                    <Loader2 className="w-2 h-2 motion-safe:animate-spin stroke-[2.75]" />
                                   </span>
                                 ) : pendingReq ? (
                                   <span
                                     title={`Pendente: ${pendingReq.separador} (aguardando ADM)`}
                                     aria-label="Solicitação de separação pendente"
-                                    className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-white shrink-0"
+                                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-amber-500 text-white shrink-0"
                                   >
-                                    <Clock className="w-2.5 h-2.5 stroke-[2.5]" />
+                                    <Clock className="w-2 h-2 stroke-[2.5]" />
+                                  </span>
+                                ) : isDigitando ? (
+                                  <span
+                                    title="Pedido em digitação (aguardando ADM liberar)"
+                                    aria-label="Pedido em digitação"
+                                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-orange-500/80 text-white shrink-0"
+                                  >
+                                    <Keyboard className="w-2 h-2 stroke-[2.5]" />
                                   </span>
                                 ) : null}
                               </div>
                             </div>
 
                             {(obsText || isPriority) && (
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] leading-tight">
+                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[9px] leading-tight">
                                 {isPriority && (
                                   <span className="font-black uppercase tracking-wider text-red-600 dark:text-red-400 shrink-0">
                                     PRIO.
@@ -4276,8 +4697,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             )}
                           </div>
 
-                          <div className="shrink-0 max-w-[132px]">
-                            {canPublicRequest ? (
+                          <div className="shrink-0 max-w-[106px]">
+                            {isDigitando && !row.separador.trim() ? (
+                              <span
+                                title="Pedido em digitação — bloqueado para separação até o ADM liberar"
+                                className="h-7 max-w-full px-1.5 rounded-lg border border-dashed border-orange-300 dark:border-orange-700/80 bg-orange-50/80 dark:bg-orange-950/35 text-[8.5px] font-bold uppercase text-orange-600 dark:text-orange-400 opacity-75 inline-flex items-center gap-1 select-none"
+                              >
+                                <Keyboard className="w-2.5 h-2.5 shrink-0" />
+                                <span className="truncate">Em digitação</span>
+                              </span>
+                            ) : canPublicRequest ? (
                               <button
                                 type="button"
                                 data-sep-toggle={index}
@@ -4292,33 +4721,53 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 aria-label={
                                   pendingReq
                                     ? `Solicitação pendente para pedido ${row.pedido}: ${pendingReq.separador}`
+                                    : queueSlot
+                                    ? `Pré-separador da fila (${queueSlot.position}º livre): ${queueSlot.separador}. Clique para solicitar separação para pedido ${row.pedido}`
                                     : `Solicitar separação para pedido ${row.pedido}`
                                 }
-                                className={`h-8 max-w-full px-2 rounded-lg border text-[11px] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-70 ${
+                                title={
+                                  queueSlot && !pendingReq
+                                    ? `Pré-separador da fila (${queueSlot.position}º livre): ${queueSlot.separador}`
+                                    : undefined
+                                }
+                                className={`h-7 max-w-full px-1.5 rounded-lg border text-[9.5px] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-70 ${
                                   pendingReq
                                     ? 'border-amber-300 dark:border-amber-700 bg-amber-100/80 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 font-extrabold uppercase'
                                     : openSepPicker?.index === index
                                     ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-semibold'
+                                    : queueSlot
+                                    ? 'border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold uppercase'
                                     : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold hover:border-blue-300'
                                 }`}
                               >
                                 {pendingReq ? (
                                   <>
-                                    <Clock className="w-3 h-3 text-amber-600 dark:text-amber-400 shrink-0" />
+                                    <Clock className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
                                     <span className={`truncate ${reqColor?.text || ''}`}>
                                       {pendingReq.separador}
                                     </span>
                                   </>
+                                ) : queueSlot ? (
+                                  <span
+                                    className={`inline-flex items-center gap-0.5 min-w-0 opacity-70 ${
+                                      queueColor?.text || 'text-slate-600 dark:text-slate-400'
+                                    }`}
+                                  >
+                                    <span className="font-['JetBrains_Mono',monospace] text-[8.5px] font-black shrink-0">
+                                      {queueSlot.position}º
+                                    </span>
+                                    <span className="truncate">{queueSlot.separador}</span>
+                                  </span>
                                 ) : (
                                   <span className="truncate">
                                     {isRequestingRow ? 'Enviando...' : 'Solicitar'}
                                   </span>
                                 )}
                                 {isRequestingRow ? (
-                                  <Loader2 className="w-3 h-3 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+                                  <Loader2 className="w-2.5 h-2.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
                                 ) : (
                                   <ChevronDown
-                                    className={`w-3 h-3 shrink-0 transition-transform ${
+                                    className={`w-2.5 h-2.5 shrink-0 transition-transform ${
                                       pendingReq ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'
                                     } ${openSepPicker?.index === index ? 'rotate-180' : ''}`}
                                   />
@@ -4326,13 +4775,25 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               </button>
                             ) : row.separador.trim() ? (
                               <span
-                                className={`inline-block max-w-[120px] truncate text-[11px] uppercase pt-1 ${
+                                className={`inline-block max-w-[104px] truncate text-[9.5px] uppercase pt-0.5 ${
                                   sepColor
                                     ? `${sepColor.text} font-extrabold`
                                     : 'text-slate-800 dark:text-slate-200 font-bold'
                                 }`}
                               >
                                 {row.separador}
+                              </span>
+                            ) : queueSlot ? (
+                              <span
+                                title={`Pré-separador da fila (${queueSlot.position}º livre): ${queueSlot.separador}`}
+                                className={`inline-flex items-center gap-0.5 max-w-[106px] px-1 py-0.5 rounded border border-dashed border-current/35 text-[9px] font-extrabold uppercase opacity-70 ${
+                                  queueColor?.text || 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                <span className="font-['JetBrains_Mono',monospace] text-[8.5px] font-black shrink-0">
+                                  {queueSlot.position}º
+                                </span>
+                                <span className="truncate">{queueSlot.separador}</span>
                               </span>
                             ) : null}
                           </div>
@@ -4356,7 +4817,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     <col />
                     <col className={isAdmin ? 'w-[28px] sm:w-[32px]' : 'w-[38px] sm:w-[42px]'} />
                     <col className={isAdmin ? 'w-[19%] sm:w-[18%]' : 'w-[22%] sm:w-[20%]'} />
-                    <col className={isAdmin ? 'w-[22%] sm:w-[21%]' : 'w-[23%] sm:w-[22%]'} />
+                    <col className={isAdmin ? 'w-[25%] sm:w-[24%]' : 'w-[26%] sm:w-[25%]'} />
                   </colgroup>
                   <thead>
                     <tr
@@ -4419,15 +4880,27 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           )}
                         </div>
                       </th>
-                      <th className={isAdmin ? 'py-1.5 px-2' : 'py-2.5 px-3'}>
-                        <div className="flex items-center justify-between gap-2">
-                          <span>OBS:</span>
-                          <span
-                            className="text-[9px] font-black text-red-600 dark:text-red-400 tracking-wider"
-                            title="Marque a caixa para destacar o cliente em vermelho como prioridade"
-                          >
-                            PRIO.
-                          </span>
+                      <th className={isAdmin ? 'py-1.5 pl-2 pr-0' : 'py-2.5 pl-3 pr-0'}>
+                        <div className="flex items-center justify-between gap-1 h-full">
+                          <span className="truncate">OBS:</span>
+                          <div className="flex items-center shrink-0">
+                            <span
+                              className={`${
+                                isAdmin ? 'w-7' : 'w-10'
+                              } text-center text-[9px] font-black text-emerald-600 dark:text-emerald-400 tracking-wider border-l border-slate-200 dark:border-slate-800`}
+                              title="Marque a caixa para confirmar o pedido como separado (exibe ícone verde)"
+                            >
+                              SEP.
+                            </span>
+                            <span
+                              className={`${
+                                isAdmin ? 'w-7' : 'w-10'
+                              } text-center text-[9px] font-black text-red-600 dark:text-red-400 tracking-wider border-l border-slate-200 dark:border-slate-800`}
+                              title="Marque a caixa para destacar o cliente em vermelho como prioridade"
+                            >
+                              PRIO.
+                            </span>
+                          </div>
                         </div>
                       </th>
                     </tr>
@@ -4439,14 +4912,25 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       const hasRowContent = Boolean(
                         row.cliente.trim() || row.separador.trim() || String(row.obs ?? '').trim()
                       );
-                      const hasVerifiedSeparator = Boolean(row.cliente.trim() && row.separador.trim());
-                      const pendingReq = !hasVerifiedSeparator ? pendingRequestByPedido.get(row.pedido) || null : null;
-                      const canPublicRequest = Boolean(!isAdmin && row.cliente.trim() && !row.separador.trim());
+                      const hasSeparador = Boolean(row.separador.trim());
+                      const isSeparado = Boolean((row.cliente.trim() || hasSeparador) && row.separado);
+                      const isDigitando = Boolean(row.cliente.trim() && row.digitando && !isSeparado);
+                      const isInSeparation = Boolean(hasSeparador && !row.separado);
+                      const pendingReq = !hasSeparador ? pendingRequestByPedido.get(row.pedido) || null : null;
+                      const queueSlot =
+                        !hasSeparador && !pendingReq && !isDigitando
+                          ? preSeparatorQueueByRowIndex.get(index) || null
+                          : null;
+                      const canPublicRequest = Boolean(
+                        !isAdmin && row.cliente.trim() && !row.separador.trim() && !isDigitando
+                      );
                       return (
                         <tr
                           key={row.pedido}
                           className={`group border-b border-slate-200/90 dark:border-slate-800 last:border-b-0 ${
-                            isPriority
+                            isDigitando
+                              ? 'bg-orange-50/70 dark:bg-orange-950/20 hover:bg-orange-50 dark:hover:bg-orange-950/35'
+                              : isPriority
                               ? 'bg-red-50/85 dark:bg-red-950/35 hover:bg-red-50 dark:hover:bg-red-950/50'
                               : pendingReq
                               ? 'bg-amber-50/55 dark:bg-amber-950/20 hover:bg-amber-50/90 dark:hover:bg-amber-950/35'
@@ -4459,7 +4943,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             className={`${
                               isAdmin ? 'h-[26px] px-1 text-[10.5px] leading-none' : 'h-10 px-2 text-xs'
                             } text-center border-r border-slate-200/90 dark:border-slate-800 font-['JetBrains_Mono',monospace] tabular-nums font-bold select-none ${
-                              isPriority
+                              isDigitando
+                                ? 'text-orange-600 dark:text-orange-400 opacity-70 border-l-4 border-l-orange-500/80'
+                                : isPriority
                                 ? 'text-red-600 dark:text-red-400 border-l-4 border-l-red-600'
                                 : pendingReq
                                 ? 'text-amber-700 dark:text-amber-300 border-l-4 border-l-amber-400'
@@ -4517,7 +5003,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       ? 'cursor-text hover:bg-blue-50/80 dark:hover:bg-blue-950/35 transition-colors'
                                       : ''
                                   } ${
-                                    isPriority
+                                    isDigitando
+                                      ? 'text-orange-600 dark:text-orange-400 opacity-70'
+                                      : isPriority
                                       ? 'text-red-600 dark:text-red-400'
                                       : 'text-slate-800 dark:text-slate-200'
                                   }`}
@@ -4665,7 +5153,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         className={`w-full h-[26px] pl-2 ${
                                           hasRowContent ? 'pr-8' : 'pr-2'
                                         } bg-transparent text-[11px] leading-none ${
-                                          isPriority
+                                          isDigitando
+                                            ? 'font-bold text-orange-600 dark:text-orange-400 opacity-70'
+                                            : isPriority
                                             ? 'font-extrabold text-red-600 dark:text-red-400'
                                             : 'font-bold text-slate-900 dark:text-slate-100'
                                         } uppercase placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition`}
@@ -4697,7 +5187,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       className={`relative flex items-center h-[26px] w-full pl-2 ${
                                         hasRowContent ? 'pr-12' : 'pr-2'
                                       } min-w-0 text-[11px] leading-none uppercase cursor-text ${
-                                        isPriority
+                                        isDigitando
+                                          ? 'font-bold text-orange-600 dark:text-orange-400 opacity-70'
+                                          : isPriority
                                           ? 'font-extrabold text-red-600 dark:text-red-400'
                                           : 'font-bold text-slate-900 dark:text-slate-100'
                                       }`}
@@ -4737,8 +5229,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     </div>
                                   ) : (
                                     <div
-                                      className={`h-10 px-3 flex items-center min-w-0 text-xs sm:text-[13px] uppercase ${
-                                        isPriority
+                                      className={`h-10 px-2.5 flex items-center min-w-0 text-[11px] sm:text-xs uppercase ${
+                                        isDigitando
+                                          ? 'font-bold text-orange-600 dark:text-orange-400 opacity-70'
+                                          : isPriority
                                           ? 'font-extrabold text-red-600 dark:text-red-400'
                                           : 'font-bold text-slate-900 dark:text-slate-100'
                                       }`}
@@ -4782,15 +5276,25 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               isAdmin ? 'h-[26px] px-0.5' : 'h-10 px-1'
                             } text-center align-middle border-r border-slate-200/90 dark:border-slate-800`}
                           >
-                            {hasVerifiedSeparator ? (
+                            {isSeparado ? (
                               <span
-                                title={`Separador: ${row.separador}`}
-                                aria-label="Separador verificado"
+                                title={row.separador ? `Separado: ${row.separador}` : 'Pedido separado'}
+                                aria-label="Pedido separado"
                                 className={`inline-flex items-center justify-center rounded-full bg-emerald-500 text-white shadow-xs ${
                                   isAdmin ? 'w-4 h-4' : 'w-5 h-5'
                                 }`}
                               >
                                 <Check className={`${isAdmin ? 'w-2.5 h-2.5' : 'w-3 h-3'} stroke-[3]`} />
+                              </span>
+                            ) : isInSeparation ? (
+                              <span
+                                title={`Em separação: ${row.separador} (aguardando confirmação do ADM)`}
+                                aria-label="Pedido em separação"
+                                className={`inline-flex items-center justify-center rounded-full bg-amber-500 text-white shadow-xs ${
+                                  isAdmin ? 'w-4 h-4' : 'w-5 h-5'
+                                }`}
+                              >
+                                <Loader2 className={`${isAdmin ? 'w-2.5 h-2.5' : 'w-3 h-3'} motion-safe:animate-spin stroke-[2.75]`} />
                               </span>
                             ) : pendingReq ? (
                               <span
@@ -4806,6 +5310,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               >
                                 <Clock className={`${isAdmin ? 'w-2.5 h-2.5' : 'w-3 h-3'} stroke-[2.5]`} />
                               </span>
+                            ) : isDigitando ? (
+                              <span
+                                title="Pedido em digitação (aguardando ADM liberar)"
+                                aria-label="Pedido em digitação"
+                                className={`inline-flex items-center justify-center rounded-full bg-orange-500/80 text-white shadow-xs ${
+                                  isAdmin ? 'w-4 h-4' : 'w-5 h-5'
+                                }`}
+                              >
+                                <Keyboard className={`${isAdmin ? 'w-2.5 h-2.5' : 'w-3 h-3'} stroke-[2.5]`} />
+                              </span>
                             ) : null}
                           </td>
 
@@ -4815,6 +5329,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               const sepTextClass = sepColor
                                 ? `${sepColor.text} font-bold`
                                 : 'text-slate-800 dark:text-slate-200 font-semibold';
+                              const queueColor = queueSlot ? getSeparatorColor(queueSlot.separador) : null;
                               const reqColor = pendingReq ? getSeparatorColor(pendingReq.separador) : null;
                               const isResolvingRow =
                                 resolvingPedido === row.pedido || resolvingPedido === 'all';
@@ -4876,8 +5391,40 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         </button>
                                       </div>
                                     </div>
+                                  ) : isDigitando && !row.separador.trim() ? (
+                                    <div className="flex items-center justify-between gap-1 h-[26px] w-full px-1.5 bg-orange-50/85 dark:bg-orange-950/35">
+                                      <span className="flex items-center gap-1 min-w-0 text-[10px] font-bold uppercase text-orange-600 dark:text-orange-400 opacity-75 truncate">
+                                        <Keyboard className="w-3 h-3 shrink-0" />
+                                        <span className="truncate">Em digitação</span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRowDigitandoToggle(index, false)}
+                                        title={`Liberar pedido Nº ${row.pedido} para separação`}
+                                        aria-label={`Liberar pedido ${row.pedido} para separação`}
+                                        className="shrink-0 h-5 px-2 rounded bg-orange-500 hover:bg-orange-600 text-white text-[9.5px] font-extrabold uppercase tracking-tight cursor-pointer transition shadow-xs"
+                                      >
+                                        Liberar
+                                      </button>
+                                    </div>
                                   ) : (
                                     <>
+                                      {!row.separador.trim() && queueSlot && (
+                                        <div
+                                          className={`pointer-events-none absolute inset-y-0 left-2 ${
+                                            queueSlot.isFilledWaiting ? 'right-14' : 'right-6'
+                                          } flex items-center gap-1 min-w-0 overflow-hidden opacity-70 ${
+                                            queueColor?.text || 'text-slate-600 dark:text-slate-400'
+                                          }`}
+                                        >
+                                          <span className="text-[9.5px] font-['JetBrains_Mono',monospace] font-black shrink-0">
+                                            {queueSlot.position}º
+                                          </span>
+                                          <span className="text-[11px] font-bold uppercase truncate leading-none">
+                                            {queueSlot.separador}
+                                          </span>
+                                        </div>
+                                      )}
                                       <input
                                         ref={el => {
                                           sepInputRefs.current[index] = el;
@@ -4901,8 +5448,45 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         }}
                                         onKeyDown={e => handleCellKeyDown(e, index, 'separador')}
                                         placeholder=""
-                                        className={`w-full h-[26px] pl-2 pr-6 bg-transparent text-[11px] leading-none uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition ${sepTextClass}`}
+                                        title={
+                                          queueSlot
+                                            ? `Pré-separador da fila (${queueSlot.position}º livre): ${queueSlot.separador}`
+                                            : undefined
+                                        }
+                                        className={`relative z-[1] w-full h-[26px] pl-2 pr-6 bg-transparent text-[11px] leading-none uppercase outline-none focus:bg-blue-50/70 dark:focus:bg-blue-950/40 focus:ring-1 focus:ring-inset focus:ring-blue-500/60 transition ${sepTextClass}`}
                                       />
+                                      {isDigitando && row.separador.trim() && (
+                                        <button
+                                          type="button"
+                                          tabIndex={-1}
+                                          onMouseDown={e => e.preventDefault()}
+                                          onClick={e => {
+                                            e.stopPropagation();
+                                            handleRowDigitandoToggle(index, false);
+                                          }}
+                                          title={`Liberar pedido Nº ${row.pedido} para separação`}
+                                          aria-label={`Liberar pedido ${row.pedido} para separação`}
+                                          className="absolute right-5 z-[2] h-4 px-1.5 rounded bg-orange-500 hover:bg-orange-600 text-white text-[8.5px] font-black uppercase tracking-tight cursor-pointer transition"
+                                        >
+                                          Liberar
+                                        </button>
+                                      )}
+                                      {!isDigitando && !row.separador.trim() && queueSlot && queueSlot.isFilledWaiting && (
+                                        <button
+                                          type="button"
+                                          tabIndex={-1}
+                                          onMouseDown={e => e.preventDefault()}
+                                          onClick={e => {
+                                            e.stopPropagation();
+                                            handleSelectSavedSeparator(index, queueSlot.separador);
+                                          }}
+                                          title={`Aplicar próximo da fila: ${queueSlot.separador}`}
+                                          aria-label={`Aplicar ${queueSlot.separador} no pedido ${row.pedido}`}
+                                          className="absolute right-5 z-[2] h-4 px-1 rounded bg-blue-600 hover:bg-blue-700 text-white text-[8.5px] font-black uppercase tracking-tight cursor-pointer transition"
+                                        >
+                                          Usar
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         tabIndex={-1}
@@ -4921,7 +5505,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                             }
                                           }
                                         }}
-                                        className={`absolute right-0.5 h-5 w-5 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
+                                        className={`absolute right-0.5 z-[2] h-5 w-5 rounded inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50/80 dark:hover:bg-blue-950/60 transition cursor-pointer ${
                                           openSepPicker?.index === index
                                             ? 'opacity-100 text-blue-600 dark:text-blue-400'
                                             : 'opacity-45 group-hover/sep:opacity-100 focus:opacity-100'
@@ -4935,6 +5519,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                       </button>
                                     </>
                                   )}
+                                </div>
+                              ) : isDigitando && !row.separador.trim() ? (
+                                <div
+                                  title="Pedido em digitação — bloqueado para separação até o ADM liberar"
+                                  className="h-10 px-2.5 flex items-center gap-1.5 text-[11px] font-bold uppercase text-orange-600 dark:text-orange-400 opacity-75 select-none"
+                                >
+                                  <Keyboard className="w-3.5 h-3.5 shrink-0" />
+                                  <span className="truncate">Em digitação</span>
                                 </div>
                               ) : canPublicRequest ? (
                                 <button
@@ -4983,6 +5575,19 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         · pend.
                                       </span>
                                     </span>
+                                  ) : queueSlot ? (
+                                    <span
+                                      className={`inline-flex items-center gap-1.5 min-w-0 opacity-70 ${
+                                        queueColor?.text || 'text-slate-600 dark:text-slate-400'
+                                      }`}
+                                    >
+                                      <span className="font-['JetBrains_Mono',monospace] text-[10px] font-black shrink-0">
+                                        {queueSlot.position}º
+                                      </span>
+                                      <span className="text-xs font-extrabold uppercase truncate">
+                                        {queueSlot.separador}
+                                      </span>
+                                    </span>
                                   ) : (
                                     <span className="text-[11px] font-medium text-slate-400 dark:text-slate-500 truncate">
                                       {isRequestingRow ? 'Enviando...' : 'Solicitar...'}
@@ -5000,10 +5605,26 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     />
                                   )}
                                 </button>
-                              ) : (
-                                <div className={`h-10 px-3 flex items-center text-xs sm:text-[13px] uppercase truncate ${sepTextClass}`}>
+                              ) : row.separador.trim() ? (
+                                <div className={`h-10 px-2.5 flex items-center text-[11px] sm:text-xs uppercase truncate ${sepTextClass}`}>
                                   {row.separador}
                                 </div>
+                              ) : queueSlot ? (
+                                <div
+                                  title={`Pré-separador da fila (${queueSlot.position}º livre): ${queueSlot.separador}`}
+                                  className={`h-10 px-2.5 flex items-center gap-1.5 min-w-0 opacity-70 ${
+                                    queueColor?.text || 'text-slate-600 dark:text-slate-400'
+                                  }`}
+                                >
+                                  <span className="font-['JetBrains_Mono',monospace] text-[10px] font-black shrink-0">
+                                    {queueSlot.position}º
+                                  </span>
+                                  <span className="text-[11px] sm:text-xs font-bold uppercase truncate">
+                                    {queueSlot.separador}
+                                  </span>
+                                </div>
+                              ) : (
+                                <div className={`h-10 px-2.5 flex items-center text-[11px] sm:text-xs uppercase truncate ${sepTextClass}`} />
                               );
                             })()}
                           </td>
@@ -5034,6 +5655,33 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   </div>
                                 )}
                               </div>
+                              <label
+                                title={
+                                  isSeparado
+                                    ? 'Pedido confirmado como separado (ícone verde)'
+                                    : row.cliente.trim() || row.separador.trim()
+                                    ? 'Marcar pedido como separado (exibe ícone verde)'
+                                    : 'Adicione um cliente ou separador primeiro'
+                                }
+                                className={`${
+                                  isAdmin ? 'h-[26px] w-7' : 'h-10 w-10'
+                                } shrink-0 border-l border-slate-200/90 dark:border-slate-800 inline-flex items-center justify-center ${
+                                  isAdmin && (row.cliente.trim() || row.separador.trim())
+                                    ? 'cursor-pointer hover:bg-emerald-50/80 dark:hover:bg-emerald-950/40'
+                                    : ''
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isSeparado}
+                                  disabled={!isAdmin || (!row.cliente.trim() && !row.separador.trim())}
+                                  onChange={e => handleRowSeparadoToggle(index, e.target.checked)}
+                                  aria-label={`Marcar pedido ${row.pedido} como separado`}
+                                  className={`${
+                                    isAdmin ? 'w-3 h-3' : 'w-4 h-4'
+                                  } accent-emerald-600 cursor-pointer disabled:cursor-default disabled:opacity-45`}
+                                />
+                              </label>
                               <label
                                 title={
                                   isPriority
@@ -5760,7 +6408,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 <col />
                                 <col className="w-[38px]" />
                                 <col className="w-[21%]" />
-                                <col className="w-[22%]" />
+                                <col className="w-[25%]" />
                               </colgroup>
                               <thead>
                                 <tr className="bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300">
@@ -5783,12 +6431,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   <th className="py-2 px-3 border-r border-slate-200 dark:border-slate-700">
                                     SEPARADOR:
                                   </th>
-                                  <th className="py-2 px-3">
-                                    <div className="flex items-center justify-between gap-2">
+                                  <th className="py-2 pl-3 pr-0">
+                                    <div className="flex items-center justify-between gap-1">
                                       <span>OBS:</span>
-                                      <span className="text-[9px] font-black text-red-600 dark:text-red-400">
-                                        PRIO.
-                                      </span>
+                                      <div className="flex items-center shrink-0">
+                                        <span className="w-9 text-center text-[9px] font-black text-emerald-600 dark:text-emerald-400 border-l border-slate-200 dark:border-slate-700">
+                                          SEP.
+                                        </span>
+                                        <span className="w-9 text-center text-[9px] font-black text-red-600 dark:text-red-400 border-l border-slate-200 dark:border-slate-700">
+                                          PRIO.
+                                        </span>
+                                      </div>
                                     </div>
                                   </th>
                                 </tr>
@@ -5810,8 +6463,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     const hasRowContent = Boolean(
                                       r.cliente.trim() || r.separador.trim() || String(r.obs ?? '').trim()
                                     );
-                                    const hasVerifiedSeparator = Boolean(
-                                      r.cliente.trim() && r.separador.trim()
+                                    const isRowSeparado = Boolean(
+                                      (r.cliente.trim() || r.separador.trim()) && r.separado
+                                    );
+                                    const isRowInSeparation = Boolean(
+                                      r.separador.trim() && !r.separado
                                     );
                                     const isRowPriority = Boolean(r.prioridade);
                                     return (
@@ -5994,13 +6650,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         })()}
 
                                         <td className="px-1 text-center align-middle border-r border-slate-200/80 dark:border-slate-800">
-                                          {hasVerifiedSeparator ? (
+                                          {isRowSeparado ? (
                                             <span
-                                              title={`Separador: ${r.separador}`}
-                                              aria-label="Separador verificado"
+                                              title={r.separador ? `Separado: ${r.separador}` : 'Pedido separado'}
+                                              aria-label="Pedido separado"
                                               className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500 text-white shadow-xs"
                                             >
                                               <Check className="w-3 h-3 stroke-[3]" />
+                                            </span>
+                                          ) : isRowInSeparation ? (
+                                            <span
+                                              title={`Em separação: ${r.separador}`}
+                                              aria-label="Pedido em separação"
+                                              className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-amber-500 text-white shadow-xs"
+                                            >
+                                              <Loader2 className="w-3 h-3 motion-safe:animate-spin stroke-[2.75]" />
                                             </span>
                                           ) : null}
                                         </td>
@@ -6065,6 +6729,29 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                                 </div>
                                               )}
                                             </div>
+                                            <label
+                                              title={
+                                                isRowSeparado
+                                                  ? 'Pedido confirmado como separado'
+                                                  : 'Marcar pedido como separado (exibe ícone verde)'
+                                              }
+                                              className={`w-9 shrink-0 self-stretch border-l border-slate-200/80 dark:border-slate-800 inline-flex items-center justify-center ${
+                                                isEditingThis && (r.cliente.trim() || r.separador.trim())
+                                                  ? 'cursor-pointer hover:bg-emerald-50/70 dark:hover:bg-emerald-950/40'
+                                                  : ''
+                                              }`}
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                checked={isRowSeparado}
+                                                disabled={!isEditingThis || (!r.cliente.trim() && !r.separador.trim())}
+                                                onChange={e =>
+                                                  handleHistoryDraftSeparadoToggle(idx, e.target.checked)
+                                                }
+                                                aria-label={`Separado pedido ${r.pedido}`}
+                                                className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer disabled:cursor-default disabled:opacity-45"
+                                              />
+                                            </label>
                                             <label
                                               title={
                                                 isRowPriority
@@ -6329,6 +7016,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
             </button>
           )}
 
+          {isAdmin && savedSeparators.length > 0 && (
+            <div className="px-3 py-1.5 bg-slate-50/50 dark:bg-slate-950/30 border-b border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2 text-[9.5px] font-semibold text-slate-500 dark:text-slate-400">
+              <span>Nº ordem · Saída fixa (auto-ajuste da fila)</span>
+              {(savingOrderName !== null || savingDepartureKey !== null) && (
+                <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 shrink-0">
+                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                  Salvando...
+                </span>
+              )}
+            </div>
+          )}
+
           <div className="overflow-y-auto py-1 flex-1">
             {pickerOptions.length === 0 ? (
               <div className="px-3 py-4 text-xs text-slate-500 dark:text-slate-400 text-center">
@@ -6345,6 +7044,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   : activePickerPendingRequest?.separador === name;
                 const sepColor = getSeparatorColor(name);
                 const isRemovingThis = removingSeparator === name;
+                const parsedEntry = parseSeparatorQueueEntry(name);
+                const depKey = parsedEntry.displayName || name;
+                const depInfo = isSeparatorPastDeparture(
+                  name,
+                  separatorDepartures,
+                  nowSaoPauloMinutes
+                );
+                const isSavingThisDep = savingDepartureKey === depKey;
+                const savedNumStr =
+                  parsedEntry.orderNumber !== null ? String(parsedEntry.orderNumber) : '';
+                const draftOrderValue =
+                  name in dropdownOrderDrafts ? dropdownOrderDrafts[name] : savedNumStr;
+                const isOrderDirty =
+                  draftOrderValue.replace(/\D/g, '').trim() !== savedNumStr;
+                const isSavingThisOrder = savingOrderName === name;
                 return (
                   <div
                     key={name}
@@ -6356,11 +7070,92 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         : 'hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
+                    {isAdmin && (
+                      <div
+                        className="pl-2 pr-0.5 flex items-center gap-0.5 shrink-0"
+                        onClick={e => e.stopPropagation()}
+                      >
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          maxLength={3}
+                          value={draftOrderValue}
+                          disabled={isSavingThisOrder || isRemovingThis || savingOrderName !== null}
+                          onChange={e => {
+                            const digits = e.target.value.replace(/\D/g, '').slice(0, 3);
+                            setDropdownOrderDrafts(prev => ({ ...prev, [name]: digits }));
+                          }}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              skipBlurOrderSaveRef.current[name] = true;
+                              void handleUpdateSeparatorOrder(name, draftOrderValue);
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              skipBlurOrderSaveRef.current[name] = true;
+                              setDropdownOrderDrafts(prev => {
+                                const next = { ...prev };
+                                delete next[name];
+                                return next;
+                              });
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          onBlur={() => {
+                            if (skipBlurOrderSaveRef.current[name]) {
+                              delete skipBlurOrderSaveRef.current[name];
+                              return;
+                            }
+                            if (isOrderDirty) {
+                              void handleUpdateSeparatorOrder(name, draftOrderValue);
+                            }
+                          }}
+                          placeholder="Nº"
+                          title={`Ajustar ordem manual de ${parsedEntry.displayName} (1, 2, 3...)`}
+                          aria-label={`Ordem na fila para ${parsedEntry.displayName}`}
+                          className={`w-9 h-7 rounded-md border text-center font-['JetBrains_Mono',monospace] tabular-nums text-[11px] font-bold outline-none transition ${
+                            isOrderDirty
+                              ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-200'
+                              : parsedEntry.orderNumber !== null
+                              ? 'border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                              : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400'
+                          } focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:opacity-60`}
+                        />
+                        {isOrderDirty && (
+                          <button
+                            type="button"
+                            disabled={isSavingThisOrder}
+                            onMouseDown={e => e.preventDefault()}
+                            onClick={e => {
+                              e.stopPropagation();
+                              void handleUpdateSeparatorOrder(name, draftOrderValue);
+                            }}
+                            title={`Salvar ordem ${draftOrderValue || 'sem número'} para ${parsedEntry.displayName}`}
+                            aria-label={`Salvar ordem de ${parsedEntry.displayName}`}
+                            className="h-6 w-6 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white inline-flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-60 transition"
+                          >
+                            {isSavingThisOrder ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Check className="w-3 h-3 stroke-[3]" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <button
                       type="button"
                       role="option"
                       aria-selected={isSelected}
-                      disabled={(!isAdmin && requestingPedido !== null) || isRemovingThis}
+                      disabled={
+                        (!isAdmin && requestingPedido !== null) ||
+                        isRemovingThis ||
+                        isSavingThisOrder
+                      }
                       onMouseDown={e => e.preventDefault()}
                       onClick={() => {
                         if (isAdmin) {
@@ -6369,7 +7164,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           void handlePublicRequestSeparator(openSepPicker.index, name);
                         }
                       }}
-                      className="flex-1 min-w-0 px-3 py-2.5 sm:py-2 text-left text-xs font-bold uppercase flex items-center justify-between gap-2 cursor-pointer disabled:opacity-60"
+                      className={`flex-1 min-w-0 ${
+                        isAdmin ? 'px-2' : 'px-3'
+                      } py-2.5 sm:py-2 text-left text-xs font-bold uppercase flex items-center justify-between gap-2 cursor-pointer disabled:opacity-60`}
                     >
                       <span className="inline-flex items-center gap-2 min-w-0">
                         <span
@@ -6377,8 +7174,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                           aria-hidden="true"
                         />
                         <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
-                          {name}
+                          {isAdmin ? parsedEntry.displayName : name}
                         </span>
+                        {depInfo.past && depInfo.time ? (
+                          <span className="text-[8.5px] font-bold px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 shrink-0 normal-case">
+                            Saiu {depInfo.time}
+                          </span>
+                        ) : preSeparatorQueueData.busySeparators.includes(name) ? (
+                          <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 shrink-0 normal-case">
+                            Em sep.
+                          </span>
+                        ) : preSeparatorQueueData.queue.includes(name) ? (
+                          <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 shrink-0 normal-case">
+                            {preSeparatorQueueData.queue.indexOf(name) + 1}º fila
+                          </span>
+                        ) : null}
                       </span>
                       {isSelected && (
                         isAdmin ? (
@@ -6389,24 +7199,50 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       )}
                     </button>
                     {isAdmin && (
-                      <button
-                        type="button"
-                        disabled={removingSeparator !== null}
-                        onMouseDown={e => e.preventDefault()}
-                        onClick={e => {
-                          e.stopPropagation();
-                          void handleDeleteSeparator(name);
-                        }}
-                        title={`Excluir ${name}`}
-                        aria-label={`Excluir separador ${name}`}
-                        className="mr-1.5 h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 transition cursor-pointer disabled:opacity-50"
+                      <div
+                        className="flex items-center gap-0.5 pr-1 shrink-0"
+                        onClick={e => e.stopPropagation()}
                       >
-                        {isRemovingThis ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Trash2 className="w-3.5 h-3.5" />
-                        )}
-                      </button>
+                        <input
+                          type="time"
+                          value={depInfo.time || ''}
+                          disabled={isSavingThisDep || isRemovingThis || savingDepartureKey !== null}
+                          onChange={e => {
+                            void handleUpdateSeparatorDeparture(name, e.target.value);
+                          }}
+                          title={
+                            depInfo.time
+                              ? `Horário de saída fixo de ${parsedEntry.displayName}: ${depInfo.time} (apague para remover)`
+                              : `Definir horário de saída fixo para ${parsedEntry.displayName}`
+                          }
+                          aria-label={`Horário de saída fixo para ${parsedEntry.displayName}`}
+                          className={`w-[68px] h-7 px-1 rounded-md border text-[10px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold outline-none transition ${
+                            depInfo.past
+                              ? 'border-slate-300 dark:border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                              : depInfo.time
+                              ? 'border-blue-300 dark:border-blue-700 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                              : 'border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-400'
+                          } focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:opacity-60`}
+                        />
+                        <button
+                          type="button"
+                          disabled={removingSeparator !== null || isSavingThisOrder || isSavingThisDep}
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={e => {
+                            e.stopPropagation();
+                            void handleDeleteSeparator(name);
+                          }}
+                          title={`Excluir ${name}`}
+                          aria-label={`Excluir separador ${name}`}
+                          className="h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/60 transition cursor-pointer disabled:opacity-50"
+                        >
+                          {isRemovingThis ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
                     )}
                   </div>
                 );
@@ -6489,31 +7325,59 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
             </div>
 
             <div className="p-5 space-y-4 overflow-y-auto">
-              <form onSubmit={handleCreateSeparator} className="flex items-center gap-2">
-                <input
-                  type="text"
-                  autoFocus
-                  value={newSeparatorInput}
-                  onChange={e => {
-                    setNewSeparatorInput(e.target.value.toUpperCase());
-                    if (separatorModalError) setSeparatorModalError(null);
-                  }}
-                  maxLength={80}
-                  placeholder="Nome do separador (ex: MARCOS)"
-                  className="flex-1 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition"
-                />
-                <button
-                  type="submit"
-                  disabled={separatorBusy}
-                  className="h-10 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition"
-                >
-                  {separatorBusy ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Plus className="w-3.5 h-3.5" />
-                  )}
-                  <span>Salvar</span>
-                </button>
+              <form onSubmit={handleCreateSeparator} className="space-y-2">
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    max={999}
+                    inputMode="numeric"
+                    value={newSeparatorNumber}
+                    onChange={e => {
+                      setNewSeparatorNumber(e.target.value);
+                      if (separatorModalError) setSeparatorModalError(null);
+                    }}
+                    placeholder="Nº"
+                    title="Número de ordem na fila (opcional)"
+                    aria-label="Número de ordem do separador"
+                    className="w-14 h-10 px-1.5 text-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-['JetBrains_Mono',monospace] font-bold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition shrink-0"
+                  />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newSeparatorInput}
+                    onChange={e => {
+                      setNewSeparatorInput(e.target.value.toUpperCase());
+                      if (separatorModalError) setSeparatorModalError(null);
+                    }}
+                    maxLength={80}
+                    placeholder="Nome (ex: MARCOS ou #LOJA)"
+                    className="flex-1 min-w-[120px] h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition"
+                  />
+                  <input
+                    type="time"
+                    value={newSeparatorDeparture}
+                    onChange={e => setNewSeparatorDeparture(e.target.value)}
+                    title="Horário de saída fixo (opcional — sai automaticamente da fila após este horário)"
+                    aria-label="Horário de saída fixo do separador"
+                    className="w-[92px] h-10 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-['JetBrains_Mono',monospace] tabular-nums font-semibold text-slate-900 dark:text-slate-100 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition shrink-0"
+                  />
+                  <button
+                    type="submit"
+                    disabled={separatorBusy}
+                    className="h-10 px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition"
+                  >
+                    {separatorBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" />
+                    )}
+                    <span>Salvar</span>
+                  </button>
+                </div>
+                <p className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                  Use <strong>Nº</strong> (ex: <strong>1 - MARCOS</strong>) para ordenar a pré-fila (máx. 2 exibidos) e o <strong>horário</strong> para saída fixa — após o horário, o separador sai da fila automaticamente.
+                </p>
               </form>
 
               {separatorModalError && (
@@ -6540,69 +7404,153 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                   <ul className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
                     {savedSeparators.map(name => {
                       const sepColor = getSeparatorColor(name);
+                      const parsed = parseSeparatorQueueEntry(name);
+                      const depInfo = isSeparatorPastDeparture(
+                        name,
+                        separatorDepartures,
+                        nowSaoPauloMinutes
+                      );
+                      const isEditingSep = editingSeparatorOrig === name;
                       return (
                       <li
                         key={name}
                         className="px-3 py-2.5 flex items-center justify-between gap-2 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition"
                       >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (targetRowForModal !== null) {
-                              handleSelectSavedSeparator(targetRowForModal, name);
-                              setShowSeparatorsModal(false);
-                              setTargetRowForModal(null);
-                            }
-                          }}
-                          className={`flex-1 min-w-0 text-left text-xs font-bold uppercase inline-flex items-center gap-2 ${
-                            targetRowForModal !== null
-                              ? 'hover:opacity-80 cursor-pointer'
-                              : 'cursor-default'
-                          }`}
-                          title={
-                            targetRowForModal !== null
-                              ? `Usar ${name} no Pedido Nº ${orderData.rows[targetRowForModal]?.pedido}`
-                              : name
-                          }
-                        >
-                          <span
-                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${sepColor?.dot || 'bg-slate-400'}`}
-                            aria-hidden="true"
-                          />
-                          <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
-                            {name}
-                          </span>
-                        </button>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          {targetRowForModal !== null && (
+                        {isEditingSep ? (
+                          <form onSubmit={handleSaveEditSeparator} className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 w-full">
+                            <input
+                              type="number"
+                              min={1}
+                              max={999}
+                              inputMode="numeric"
+                              value={editingSeparatorNum}
+                              onChange={e => setEditingSeparatorNum(e.target.value)}
+                              placeholder="Nº"
+                              aria-label="Editar número do separador"
+                              className="w-12 h-8 px-1 text-center rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-xs font-['JetBrains_Mono',monospace] font-bold text-slate-900 dark:text-slate-100 outline-none shrink-0"
+                            />
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingSeparatorName}
+                              onChange={e => setEditingSeparatorName(e.target.value.toUpperCase())}
+                              maxLength={80}
+                              aria-label="Editar nome do separador"
+                              className="flex-1 min-w-[100px] h-8 px-2 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 outline-none"
+                            />
+                            <input
+                              type="time"
+                              value={editingSeparatorDeparture}
+                              onChange={e => setEditingSeparatorDeparture(e.target.value)}
+                              title="Horário de saída fixo (opcional)"
+                              aria-label="Editar horário de saída fixo"
+                              className="w-[82px] h-8 px-1.5 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-[11px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold text-slate-900 dark:text-slate-100 outline-none shrink-0"
+                            />
+                            <button
+                              type="submit"
+                              disabled={separatorBusy}
+                              className="h-8 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                            >
+                              OK
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleCancelEditSeparator}
+                              className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center cursor-pointer shrink-0"
+                              aria-label="Cancelar edição"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </form>
+                        ) : (
+                          <>
                             <button
                               type="button"
                               onClick={() => {
-                                handleSelectSavedSeparator(targetRowForModal, name);
-                                setShowSeparatorsModal(false);
-                                setTargetRowForModal(null);
+                                if (targetRowForModal !== null) {
+                                  handleSelectSavedSeparator(targetRowForModal, name);
+                                  setShowSeparatorsModal(false);
+                                  setTargetRowForModal(null);
+                                }
                               }}
-                              className="h-7 px-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-[11px] font-bold cursor-pointer"
+                              className={`flex-1 min-w-0 text-left text-xs font-bold uppercase inline-flex items-center gap-1.5 ${
+                                targetRowForModal !== null
+                                  ? 'hover:opacity-80 cursor-pointer'
+                                  : 'cursor-default'
+                              }`}
+                              title={
+                                targetRowForModal !== null
+                                  ? `Usar ${name} no Pedido Nº ${orderData.rows[targetRowForModal]?.pedido}`
+                                  : name
+                              }
                             >
-                              Usar
+                              <span
+                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${sepColor?.dot || 'bg-slate-400'}`}
+                                aria-hidden="true"
+                              />
+                              <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
+                                {name}
+                              </span>
+                              {parsed.orderNumber !== null && (
+                                <span className="text-[9px] font-['JetBrains_Mono',monospace] px-1 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800 shrink-0">
+                                  Fila
+                                </span>
+                              )}
+                              {depInfo.time && (
+                                <span
+                                  className={`inline-flex items-center gap-0.5 text-[9px] font-['JetBrains_Mono',monospace] px-1.5 py-0.5 rounded border shrink-0 normal-case ${
+                                    depInfo.past
+                                      ? 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-700'
+                                      : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                                  }`}
+                                >
+                                  <Clock className="w-2.5 h-2.5 shrink-0" />
+                                  {depInfo.past ? `Saiu ${depInfo.time}` : depInfo.time}
+                                </span>
+                              )}
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSeparator(name)}
-                            disabled={removingSeparator === name}
-                            title={`Remover ${name}`}
-                            aria-label={`Remover separador ${name}`}
-                            className="h-7 w-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer disabled:opacity-50"
-                          >
-                            {removingSeparator === name ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Trash2 className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                        </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              {targetRowForModal !== null && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    handleSelectSavedSeparator(targetRowForModal, name);
+                                    setShowSeparatorsModal(false);
+                                    setTargetRowForModal(null);
+                                  }}
+                                  className="h-7 px-2.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 text-[11px] font-bold cursor-pointer"
+                                >
+                                  Usar
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditSeparator(name)}
+                                disabled={separatorBusy || removingSeparator === name}
+                                title={`Numerar ou editar ${name}`}
+                                aria-label={`Editar separador ${name}`}
+                                className="h-7 w-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 transition cursor-pointer disabled:opacity-50"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSeparator(name)}
+                                disabled={removingSeparator === name}
+                                title={`Remover ${name}`}
+                                aria-label={`Remover separador ${name}`}
+                                className="h-7 w-7 rounded-lg inline-flex items-center justify-center text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition cursor-pointer disabled:opacity-50"
+                              >
+                                {removingSeparator === name ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </>
+                        )}
                       </li>
                       );
                     })}

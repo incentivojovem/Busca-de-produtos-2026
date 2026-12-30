@@ -1,11 +1,24 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { ClipboardList, X, CheckCircle2, AlertCircle, Loader2, ChevronDown, Check, AlertTriangle } from 'lucide-react';
+import {
+  ClipboardList,
+  X,
+  CheckCircle2,
+  AlertCircle,
+  Loader2,
+  ChevronDown,
+  Check,
+  AlertTriangle,
+  Keyboard
+} from 'lucide-react';
 import { DailyOrderControlData } from '../types';
 import {
   fetchCurrentOrderControl,
   fetchSavedSeparators,
+  fetchSavedSeparatorDepartures,
   registerClientInOrderControl,
-  normalizeSeparatorName
+  normalizeSeparatorName,
+  computePreSeparatorQueue,
+  getSaoPauloCurrentMinutes
 } from '../utils/orderControlService';
 
 export interface RegisterClientTarget {
@@ -33,11 +46,23 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
   const [loadingList, setLoadingList] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [currentData, setCurrentData] = useState<DailyOrderControlData | null>(null);
+  const [pendingRequests, setPendingRequests] = useState<Array<{
+    id: string;
+    dateKey: string;
+    pedido: number;
+    cliente: string;
+    separador: string;
+    status: 'pendente' | 'aceito' | 'recusado' | 'cancelado';
+    requestedAt: string;
+    updatedAt: string;
+  }>>([]);
   const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
+  const [separatorDepartures, setSeparatorDepartures] = useState<Record<string, string>>({});
   const [showSepDropdown, setShowSepDropdown] = useState(false);
   const [sepFilterActive, setSepFilterActive] = useState(false);
   const [separador, setSeparador] = useState('');
   const [prioridade, setPrioridade] = useState(false);
+  const [digitando, setDigitando] = useState(false);
   const [obs, setObs] = useState('');
   const [error, setError] = useState<string | null>(null);
   const sepWrapRef = useRef<HTMLDivElement | null>(null);
@@ -48,6 +73,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
     let active = true;
     setSeparador('');
     setPrioridade(false);
+    setDigitando(false);
     setObs('');
     setShowSepDropdown(false);
     setSepFilterActive(false);
@@ -58,14 +84,39 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
       .then(res => {
         if (!active) return;
         setCurrentData(res.data);
+        const reqList = Array.isArray(res.requests) ? res.requests : [];
+        setPendingRequests(reqList);
+        const loadedDeps =
+          res.separatorDepartures && typeof res.separatorDepartures === 'object'
+            ? res.separatorDepartures
+            : {};
+        setSeparatorDepartures(loadedDeps);
+        const nowMins = getSaoPauloCurrentMinutes();
+        const applyLoadedSeparators = (
+          list: string[],
+          deps: Record<string, string> = loadedDeps
+        ) => {
+          setSavedSeparators(list);
+          const qData = computePreSeparatorQueue(res.data.rows, list, reqList, {
+            separatorDepartures: deps,
+            nowMinutes: nowMins
+          });
+          if (qData.queue.length > 0) {
+            setSeparador(prev => (prev.trim() ? prev : qData.queue[0]));
+          }
+        };
         if (Array.isArray(res.separators) && res.separators.length > 0) {
-          setSavedSeparators(res.separators);
+          applyLoadedSeparators(res.separators, loadedDeps);
         } else {
-          fetchSavedSeparators()
-            .then(list => {
-              if (active) setSavedSeparators(list);
-            })
-            .catch(() => undefined);
+          Promise.all([
+            fetchSavedSeparators().catch(() => []),
+            fetchSavedSeparatorDepartures().catch(() => loadedDeps)
+          ]).then(([list, deps]) => {
+            if (active) {
+              setSeparatorDepartures(deps);
+              applyLoadedSeparators(list, deps);
+            }
+          });
         }
       })
       .catch(err => {
@@ -129,6 +180,16 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
     return savedSeparators.filter(s => s.includes(cleanTyped));
   }, [savedSeparators, separador, sepFilterActive]);
 
+  const preSeparatorQueue = useMemo(() => {
+    if (!currentData) {
+      return { numberedSeparators: [], activeSeparators: [], departedSeparators: [], queue: [], busySeparators: [] };
+    }
+    return computePreSeparatorQueue(currentData.rows, savedSeparators, pendingRequests, {
+      separatorDepartures,
+      nowMinutes: getSaoPauloCurrentMinutes()
+    });
+  }, [currentData, savedSeparators, pendingRequests, separatorDepartures]);
+
   if (!target) return null;
 
   const isFull = nextAvailableSlot === -1;
@@ -143,8 +204,9 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
       const res = await registerClientInOrderControl({
         code: target.code,
         name: target.name,
-        separador,
+        separador: digitando ? '' : separador,
         prioridade,
+        digitando,
         obs: prioridade ? obs.trim() : ''
       });
       onSuccess(res.assignedPedido, res.clienteText, res.data);
@@ -194,7 +256,13 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Será registrado como
             </div>
-            <div className="text-sm font-extrabold text-slate-900 dark:text-white break-words">
+            <div
+              className={`text-sm font-extrabold break-words transition-all ${
+                digitando
+                  ? 'text-orange-600 dark:text-orange-400 opacity-70'
+                  : 'text-slate-900 dark:text-white'
+              }`}
+            >
               {formattedEntry}
             </div>
             <div className="pt-1 flex items-center gap-2 text-xs font-['JetBrains_Mono',monospace] tabular-nums">
@@ -226,12 +294,66 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
 
           {/* Optional Separator input with saved options dropdown */}
           <div className="space-y-1.5" ref={sepWrapRef}>
-            <label
-              htmlFor="registerSeparadorInput"
-              className="block text-xs font-bold text-slate-700 dark:text-slate-300"
-            >
-              Separador (opcional)
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="registerSeparadorInput"
+                className="block text-xs font-bold text-slate-700 dark:text-slate-300"
+              >
+                Separador (opcional)
+              </label>
+              {separador.trim() && !digitando && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSeparador('');
+                    setSepFilterActive(false);
+                  }}
+                  className="text-[10.5px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+            {digitando ? (
+              <div className="px-3 py-2.5 rounded-xl border border-orange-200 dark:border-orange-800/80 bg-orange-50/70 dark:bg-orange-950/30 text-[11px] font-semibold text-orange-700 dark:text-orange-300 flex items-center gap-2">
+                <Keyboard className="w-3.5 h-3.5 shrink-0 text-orange-600 dark:text-orange-400" />
+                <span>
+                  Pedido ficará em digitação (sem separador) e a ordem da fila será mantida até o ADM liberar na planilha.
+                </span>
+              </div>
+            ) : (
+              <>
+            {preSeparatorQueue.queue.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                <span className="font-bold text-slate-500 dark:text-slate-400">
+                  Fila livre:
+                </span>
+                {preSeparatorQueue.queue.map((qName, idx) => {
+                  const isPicked = normalizeSeparatorName(separador) === qName;
+                  return (
+                    <button
+                      key={qName}
+                      type="button"
+                      onClick={() => {
+                        setSeparador(qName);
+                        setSepFilterActive(false);
+                        setShowSepDropdown(false);
+                      }}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-bold uppercase cursor-pointer transition ${
+                        isPicked
+                          ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-blue-400'
+                      }`}
+                    >
+                      <span className="font-['JetBrains_Mono',monospace] text-[9.5px] text-blue-600 dark:text-blue-400">
+                        {idx + 1}º
+                      </span>
+                      <span>{qName}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <div className="relative">
               <input
                 id="registerSeparadorInput"
@@ -313,6 +435,8 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
                 </div>
               )}
             </div>
+              </>
+            )}
           </div>
 
           {/* Priority toggle + optional description */}
@@ -390,6 +514,62 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
                 />
               </div>
             )}
+          </div>
+
+          {/* Em digitação toggle */}
+          <div
+            className={`rounded-xl border p-3 transition-colors ${
+              digitando
+                ? 'border-orange-300 dark:border-orange-800/80 bg-orange-50/75 dark:bg-orange-950/30'
+                : 'border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40'
+            }`}
+          >
+            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+              <input
+                id="registerDigitandoCheckbox"
+                type="checkbox"
+                checked={digitando}
+                onChange={e => {
+                  const checked = e.target.checked;
+                  setDigitando(checked);
+                  if (checked) {
+                    setSeparador('');
+                    setSepFilterActive(false);
+                    setShowSepDropdown(false);
+                  } else if (preSeparatorQueue.queue.length > 0) {
+                    setSeparador(prev => (prev.trim() ? prev : preSeparatorQueue.queue[0]));
+                  }
+                }}
+                className="mt-0.5 w-4 h-4 accent-orange-500 rounded cursor-pointer shrink-0"
+              />
+              <div className="min-w-0">
+                <span
+                  className={`text-xs font-bold inline-flex items-center gap-1.5 leading-tight ${
+                    digitando
+                      ? 'text-orange-700 dark:text-orange-300'
+                      : 'text-slate-800 dark:text-slate-200'
+                  }`}
+                >
+                  <Keyboard
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      digitando
+                        ? 'text-orange-600 dark:text-orange-400'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  />
+                  <span>Marcar como em digitação</span>
+                </span>
+                <p
+                  className={`text-[10.5px] mt-0.5 leading-snug ${
+                    digitando
+                      ? 'text-orange-700/80 dark:text-orange-300/80'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  Mantém o cliente em laranja (70%) e evita que o separador pegue o pedido até o ADM liberar. A ordem da fila permanece.
+                </p>
+              </div>
+            </label>
           </div>
 
           {error && (
