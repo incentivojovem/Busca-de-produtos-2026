@@ -37,6 +37,7 @@ const SHORTAGE_NOTES_COLLECTION = 'orderControlNotes';
 const LOCAL_CACHE_KEY = 'sf_order_control_current_v1';
 const LOCAL_HISTORY_KEY = 'sf_order_control_history_v1';
 const LOCAL_SEPARATORS_KEY = 'sf_order_control_separators_v1';
+const LOCAL_ENTRIES_KEY = 'sf_order_control_sep_entries_v1';
 const LOCAL_DEPARTURES_KEY = 'sf_order_control_sep_departures_v1';
 const LOCAL_REQUESTS_KEY = 'sf_order_control_requests_v1';
 const LOCAL_SHORTAGE_NOTES_KEY = 'sf_order_control_shortage_notes_v1';
@@ -44,6 +45,7 @@ const LOCAL_PUBLIC_ARCHIVED_KEY = 'sf_order_control_public_archived_v1';
 const MEM_ORDER_CURRENT_KEY = 'order_control_current_v1';
 const MEM_ORDER_HISTORY_KEY = 'order_control_history_v1';
 const MEM_ORDER_SEPARATORS_KEY = 'order_control_separators_v1';
+const MEM_ORDER_ENTRIES_KEY = 'order_control_sep_entries_v1';
 const MEM_ORDER_DEPARTURES_KEY = 'order_control_sep_departures_v1';
 const MEM_ORDER_REQUESTS_KEY = 'order_control_requests_v1';
 const MEM_ORDER_SHORTAGE_NOTES_KEY = 'order_control_shortage_notes_v1';
@@ -68,6 +70,7 @@ export type OrderControlPatch =
 function notifyOrderControlBroadcast(payload: {
   data?: DailyOrderControlData;
   separators?: string[];
+  separatorEntries?: Record<string, string>;
   separatorDepartures?: Record<string, string>;
   requests?: OrderSeparatorRequest[];
   shortageNotes?: OrderShortageNote[];
@@ -361,6 +364,7 @@ interface OrderCurrentMemCache {
   data: DailyOrderControlData;
   rolledOverFrom: string | null;
   separators?: string[];
+  separatorEntries?: Record<string, string>;
   separatorDepartures?: Record<string, string>;
   requests?: OrderSeparatorRequest[];
   shortageNotes?: OrderShortageNote[];
@@ -379,6 +383,11 @@ function writeMemCurrentPreservingMeta(patch: Partial<OrderCurrentMemCache> & { 
       ...patch,
       rolledOverFrom: patch.rolledOverFrom !== undefined ? patch.rolledOverFrom : prev?.rolledOverFrom ?? null,
       separators: patch.separators ?? prev?.separators ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
+      separatorEntries:
+        patch.separatorEntries ??
+        prev?.separatorEntries ??
+        memGet<Record<string, string>>(MEM_ORDER_ENTRIES_KEY) ??
+        undefined,
       separatorDepartures:
         patch.separatorDepartures ??
         prev?.separatorDepartures ??
@@ -539,9 +548,84 @@ export function isSeparatorPastDeparture(
   return { past: nowMinutes >= depMinutes, time };
 }
 
+export const sanitizeSeparatorEntries = sanitizeSeparatorDepartures;
+
+export interface SeparatorShiftStatus {
+  entryTime: string | null;
+  departureTime: string | null;
+  beforeEntry: boolean;
+  pastDeparture: boolean;
+  offShift: boolean;
+}
+
+export function getSeparatorShiftStatus(
+  rawNameOrDisplayName: string,
+  options?: {
+    entries?: Record<string, string>;
+    departures?: Record<string, string>;
+    nowMinutes?: number | null;
+  }
+): SeparatorShiftStatus {
+  const parsed = parseSeparatorQueueEntry(rawNameOrDisplayName);
+  const key = parsed.displayName || normalizeSeparatorName(rawNameOrDisplayName);
+  const entryTime = options?.entries ? sanitizeSeparatorDepartureTime(options.entries[key]) : null;
+  const departureTime = options?.departures
+    ? sanitizeSeparatorDepartureTime(options.departures[key])
+    : null;
+  const nowMinutes = options?.nowMinutes;
+
+  if (nowMinutes === undefined || nowMinutes === null || !Number.isFinite(nowMinutes)) {
+    return { entryTime, departureTime, beforeEntry: false, pastDeparture: false, offShift: false };
+  }
+
+  const toMins = (t: string) => {
+    const [hh, mm] = t.split(':').map(n => Number.parseInt(n, 10));
+    return hh * 60 + mm;
+  };
+
+  const entryMins = entryTime ? toMins(entryTime) : null;
+  const depMins = departureTime ? toMins(departureTime) : null;
+
+  if (entryMins !== null && depMins !== null) {
+    if (entryMins < depMins) {
+      const beforeEntry = nowMinutes < entryMins;
+      const pastDeparture = nowMinutes >= depMins;
+      return {
+        entryTime,
+        departureTime,
+        beforeEntry,
+        pastDeparture,
+        offShift: beforeEntry || pastDeparture
+      };
+    }
+    if (entryMins > depMins) {
+      // Overnight shift (e.g., 22:00 -> 06:00)
+      const active = nowMinutes >= entryMins || nowMinutes < depMins;
+      return {
+        entryTime,
+        departureTime,
+        beforeEntry: !active,
+        pastDeparture: false,
+        offShift: !active
+      };
+    }
+  }
+
+  const beforeEntry = entryMins !== null ? nowMinutes < entryMins : false;
+  const pastDeparture = depMins !== null ? nowMinutes >= depMins : false;
+  return {
+    entryTime,
+    departureTime,
+    beforeEntry,
+    pastDeparture,
+    offShift: beforeEntry || pastDeparture
+  };
+}
+
 export interface PreSeparatorQueueResult {
   numberedSeparators: string[];
   activeSeparators: string[];
+  notStartedSeparators: string[];
   departedSeparators: string[];
   busySeparators: string[];
   queue: string[];
@@ -556,6 +640,7 @@ export function computePreSeparatorQueue(
   savedSeparators: string[],
   pendingRequests: OrderSeparatorRequest[] = [],
   options?: {
+    separatorEntries?: Record<string, string>;
     separatorDepartures?: Record<string, string>;
     nowMinutes?: number | null;
   }
@@ -569,6 +654,7 @@ export function computePreSeparatorQueue(
     return {
       numberedSeparators: [],
       activeSeparators: [],
+      notStartedSeparators: [],
       departedSeparators: [],
       busySeparators: [],
       queue: [],
@@ -577,19 +663,23 @@ export function computePreSeparatorQueue(
     };
   }
 
+  const entries = options?.separatorEntries;
   const departures = options?.separatorDepartures;
   const nowMinutes = options?.nowMinutes ?? null;
+  const notStartedSeparators: string[] = [];
   const departedSeparators: string[] = [];
   const activeSeparators: string[] = [];
   for (const sep of numberedSeparators) {
-    const depCheck = isSeparatorPastDeparture(sep, departures, nowMinutes);
-    if (depCheck.past) {
+    const shift = getSeparatorShiftStatus(sep, { entries, departures, nowMinutes });
+    if (shift.beforeEntry) {
+      notStartedSeparators.push(sep);
+    } else if (shift.pastDeparture) {
       departedSeparators.push(sep);
     } else {
       activeSeparators.push(sep);
     }
   }
-  const departedSet = new Set(departedSeparators);
+  const offShiftSet = new Set([...notStartedSeparators, ...departedSeparators]);
 
   const numberedSet = new Set(numberedSeparators);
   // Map unique unnumbered displayName -> numbered raw name (for seamless transition after numbering)
@@ -652,10 +742,10 @@ export function computePreSeparatorQueue(
     circularOrder.push(numberedSeparators[(startIdx + i) % numberedSeparators.length]);
   }
 
-  // Only eligible (active within departure schedule & not currently busy) separators enter the queue.
-  // When only 1 separator remains available after departure cutoffs, queue naturally contains just that 1.
+  // Only eligible (within entry/departure shift window & not currently busy) separators enter the queue.
+  // When only 1 separator remains available, queue naturally contains just that 1.
   const queue = circularOrder
-    .filter(sep => !departedSet.has(sep) && !busySet.has(sep))
+    .filter(sep => !offShiftSet.has(sep) && !busySet.has(sep))
     .slice(0, PRE_SEPARATOR_QUEUE_LIMIT);
 
   const queueEntries: PreSeparatorQueueEntry[] = [];
@@ -701,6 +791,7 @@ export function computePreSeparatorQueue(
   return {
     numberedSeparators,
     activeSeparators,
+    notStartedSeparators,
     departedSeparators,
     busySeparators: Array.from(busySet),
     queue,
@@ -738,6 +829,24 @@ function readLocalSeparators(): string[] {
     return sanitizeSeparatorsList(JSON.parse(raw));
   } catch {
     return [];
+  }
+}
+
+function saveLocalEntries(map: Record<string, string>): void {
+  try {
+    localStorage.setItem(LOCAL_ENTRIES_KEY, JSON.stringify(sanitizeSeparatorDepartures(map)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readLocalEntries(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(LOCAL_ENTRIES_KEY);
+    if (!raw) return {};
+    return sanitizeSeparatorDepartures(JSON.parse(raw));
+  } catch {
+    return {};
   }
 }
 
@@ -1035,6 +1144,7 @@ export async function fetchCurrentOrderControl(options?: {
   data: DailyOrderControlData;
   rolledOverFrom: string | null;
   separators?: string[];
+  separatorEntries?: Record<string, string>;
   separatorDepartures?: Record<string, string>;
   requests?: OrderSeparatorRequest[];
   shortageNotes?: OrderShortageNote[];
@@ -1051,6 +1161,7 @@ export async function fetchCurrentOrderControl(options?: {
       data: DailyOrderControlData;
       rolledOverFrom: string | null;
       separators?: string[];
+      separatorEntries?: Record<string, string>;
       separatorDepartures?: Record<string, string>;
       requests?: OrderSeparatorRequest[];
       shortageNotes?: OrderShortageNote[];
@@ -1096,6 +1207,13 @@ export async function fetchCurrentOrderControl(options?: {
               separators = sanitizeSeparatorsList(json.separators);
               saveLocalSeparators(separators);
               memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+            }
+
+            let separatorEntries: Record<string, string> | undefined;
+            if (json.separatorEntries && typeof json.separatorEntries === 'object') {
+              separatorEntries = sanitizeSeparatorDepartures(json.separatorEntries);
+              saveLocalEntries(separatorEntries);
+              memSet(MEM_ORDER_ENTRIES_KEY, separatorEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
             }
 
             let separatorDepartures: Record<string, string> | undefined;
@@ -1173,12 +1291,22 @@ export async function fetchCurrentOrderControl(options?: {
                     if (!separators || separators.length === 0) {
                       const sepSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID)).catch(() => null);
                       if (sepSnap?.exists()) {
-                        const rawSep = sepSnap.data() as { names?: unknown; departureTimes?: unknown };
+                        const rawSep = sepSnap.data() as {
+                          names?: unknown;
+                          entryTimes?: unknown;
+                          departureTimes?: unknown;
+                        };
                         const fsSeps = sanitizeSeparatorsList(rawSep?.names);
                         if (fsSeps.length > 0) {
                           separators = fsSeps;
                           saveLocalSeparators(separators);
                           memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+                        }
+                        if (rawSep?.entryTimes && typeof rawSep.entryTimes === 'object') {
+                          const fsEntries = sanitizeSeparatorDepartures(rawSep.entryTimes);
+                          separatorEntries = fsEntries;
+                          saveLocalEntries(fsEntries);
+                          memSet(MEM_ORDER_ENTRIES_KEY, fsEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
                         }
                         if (rawSep?.departureTimes && typeof rawSep.departureTimes === 'object') {
                           const fsDeps = sanitizeSeparatorDepartures(rawSep.departureTimes);
@@ -1229,6 +1357,7 @@ export async function fetchCurrentOrderControl(options?: {
               data: normalized,
               rolledOverFrom,
               separators,
+              separatorEntries,
               separatorDepartures,
               requests,
               shortageNotes,
@@ -1259,12 +1388,22 @@ export async function fetchCurrentOrderControl(options?: {
         ]);
 
         let separators: string[] | undefined;
+        let separatorEntries: Record<string, string> | undefined;
         let separatorDepartures: Record<string, string> | undefined;
         if (sepSnap && sepSnap.exists()) {
-          const rawSep = sepSnap.data() as { names?: unknown; departureTimes?: unknown };
+          const rawSep = sepSnap.data() as {
+            names?: unknown;
+            entryTimes?: unknown;
+            departureTimes?: unknown;
+          };
           separators = sanitizeSeparatorsList(rawSep?.names);
           saveLocalSeparators(separators);
           memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+          if (rawSep?.entryTimes && typeof rawSep.entryTimes === 'object') {
+            separatorEntries = sanitizeSeparatorDepartures(rawSep.entryTimes);
+            saveLocalEntries(separatorEntries);
+            memSet(MEM_ORDER_ENTRIES_KEY, separatorEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+          }
           if (rawSep?.departureTimes && typeof rawSep.departureTimes === 'object') {
             separatorDepartures = sanitizeSeparatorDepartures(rawSep.departureTimes);
             saveLocalDepartures(separatorDepartures);
@@ -1336,6 +1475,7 @@ export async function fetchCurrentOrderControl(options?: {
               data,
               rolledOverFrom,
               separators,
+              separatorEntries,
               separatorDepartures,
               requests: fsRequests,
               shortageNotes: fsShortageNotes,
@@ -1354,6 +1494,7 @@ export async function fetchCurrentOrderControl(options?: {
               data: blank,
               rolledOverFrom: fsKey,
               separators,
+              separatorEntries,
               separatorDepartures,
               requests: [],
               shortageNotes: [],
@@ -1371,6 +1512,7 @@ export async function fetchCurrentOrderControl(options?: {
       // 3. Fallback: localStorage with rollover check
       const local = readLocalCurrent();
       const localSeps = readLocalSeparators();
+      const localEntries = readLocalEntries();
       const localDeps = readLocalDepartures();
       if (local) {
         if (local.dateKey !== todayKey) {
@@ -1392,6 +1534,7 @@ export async function fetchCurrentOrderControl(options?: {
             data: blank,
             rolledOverFrom: local.dateKey,
             separators: localSeps,
+            separatorEntries: localEntries,
             separatorDepartures: localDeps,
             requests: [],
             shortageNotes: []
@@ -1401,6 +1544,7 @@ export async function fetchCurrentOrderControl(options?: {
           data: local,
           rolledOverFrom: null,
           separators: localSeps,
+          separatorEntries: localEntries,
           separatorDepartures: localDeps,
           requests: readLocalRequests(todayKey),
           shortageNotes: readLocalShortageNotes(todayKey)
@@ -1413,6 +1557,7 @@ export async function fetchCurrentOrderControl(options?: {
         data: fresh,
         rolledOverFrom: null,
         separators: localSeps,
+        separatorEntries: localEntries,
         separatorDepartures: localDeps,
         requests: readLocalRequests(todayKey),
         shortageNotes: readLocalShortageNotes(todayKey)
@@ -2443,6 +2588,11 @@ export async function fetchSavedSeparators(options?: {
       });
       if (res?.ok) {
         const json = await res.json();
+        if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
+          const cleanEntries = sanitizeSeparatorDepartures(json.separatorEntries);
+          saveLocalEntries(cleanEntries);
+          memSet(MEM_ORDER_ENTRIES_KEY, cleanEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
         if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
           const cleanDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
           saveLocalDepartures(cleanDeps);
@@ -2463,7 +2613,16 @@ export async function fetchSavedSeparators(options?: {
     try {
       const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID));
       if (snap.exists()) {
-        const raw = snap.data() as { names?: unknown; departureTimes?: unknown };
+        const raw = snap.data() as {
+          names?: unknown;
+          entryTimes?: unknown;
+          departureTimes?: unknown;
+        };
+        if (raw?.entryTimes && typeof raw.entryTimes === 'object') {
+          const cleanEntries = sanitizeSeparatorDepartures(raw.entryTimes);
+          saveLocalEntries(cleanEntries);
+          memSet(MEM_ORDER_ENTRIES_KEY, cleanEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
         if (raw?.departureTimes && typeof raw.departureTimes === 'object') {
           const cleanDeps = sanitizeSeparatorDepartures(raw.departureTimes);
           saveLocalDepartures(cleanDeps);
@@ -2533,10 +2692,62 @@ export async function fetchSavedSeparatorDepartures(options?: {
   });
 }
 
+export async function fetchSavedSeparatorEntries(options?: {
+  forceRefresh?: boolean;
+}): Promise<Record<string, string>> {
+  if (!options?.forceRefresh) {
+    const cached = memGet<Record<string, string>>(MEM_ORDER_ENTRIES_KEY);
+    if (cached) return cached;
+  }
+
+  return withInFlight(MEM_ORDER_ENTRIES_KEY, async () => {
+    try {
+      const res = await tryProxyFetch('/api/order-control/separators', {
+        method: 'GET',
+        cache: 'no-store'
+      });
+      if (res?.ok) {
+        const json = await res.json();
+        if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
+          const cleanEntries = sanitizeSeparatorDepartures(json.separatorEntries);
+          saveLocalEntries(cleanEntries);
+          memSet(MEM_ORDER_ENTRIES_KEY, cleanEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+          return cleanEntries;
+        }
+      }
+    } catch {
+      // fallback
+    }
+
+    try {
+      const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID));
+      if (snap.exists()) {
+        const raw = snap.data() as { entryTimes?: unknown };
+        const cleanEntries = sanitizeSeparatorDepartures(raw?.entryTimes);
+        saveLocalEntries(cleanEntries);
+        memSet(MEM_ORDER_ENTRIES_KEY, cleanEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+        return cleanEntries;
+      }
+    } catch {
+      // fallback
+    }
+
+    const local = readLocalEntries();
+    memSet(MEM_ORDER_ENTRIES_KEY, local, CACHE_TTL.ORDER_SEPARATORS_MS);
+    return local;
+  });
+}
+
 export async function addSavedSeparator(
   name: string,
-  departureTime?: string | null
-): Promise<{ separators: string[]; separatorDepartures: Record<string, string>; added: string }> {
+  departureTime?: string | null,
+  entryTime?: string | null
+): Promise<{
+  separators: string[];
+  separatorEntries: Record<string, string>;
+  separatorDepartures: Record<string, string>;
+  added: string;
+}> {
   const token = await getIdTokenOrNull();
   if (!token) {
     throw new Error('Sessão administrativa necessária para cadastrar separador.');
@@ -2546,9 +2757,11 @@ export async function addSavedSeparator(
   if (!cleanName) {
     throw new Error('Informe o nome do separador.');
   }
+  const cleanEntryTime = sanitizeSeparatorDepartureTime(entryTime);
   const cleanDepTime = sanitizeSeparatorDepartureTime(departureTime);
 
   let serverList: string[] | null = null;
+  let serverEntries: Record<string, string> | null = null;
   let serverDeps: Record<string, string> | null = null;
   try {
     const res = await tryProxyFetch('/api/order-control/separators', {
@@ -2557,7 +2770,11 @@ export async function addSavedSeparator(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`
       },
-      body: JSON.stringify({ name: cleanName, departureTime: cleanDepTime })
+      body: JSON.stringify({
+        name: cleanName,
+        entryTime: cleanEntryTime,
+        departureTime: cleanDepTime
+      })
     });
     if (res) {
       const json = await res.json().catch(() => ({}));
@@ -2566,6 +2783,9 @@ export async function addSavedSeparator(
       }
       if (Array.isArray(json?.separators)) {
         serverList = sanitizeSeparatorsList(json.separators);
+      }
+      if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
+        serverEntries = sanitizeSeparatorDepartures(json.separatorEntries);
       }
       if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
         serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
@@ -2579,21 +2799,29 @@ export async function addSavedSeparator(
   }
 
   const nextList = serverList ?? sanitizeSeparatorsList([...readLocalSeparators(), cleanName]);
+  const key = parseSeparatorQueueEntry(cleanName).displayName || cleanName;
+  const localEntries = { ...readLocalEntries() };
+  if (cleanEntryTime) {
+    localEntries[key] = cleanEntryTime;
+  }
+  const nextEntries = serverEntries ?? sanitizeSeparatorDepartures(localEntries);
   const localDeps = { ...readLocalDepartures() };
   if (cleanDepTime) {
-    const key = parseSeparatorQueueEntry(cleanName).displayName || cleanName;
     localDeps[key] = cleanDepTime;
   }
   const nextDeps = serverDeps ?? sanitizeSeparatorDepartures(localDeps);
   saveLocalSeparators(nextList);
+  saveLocalEntries(nextEntries);
   saveLocalDepartures(nextDeps);
   memSet(MEM_ORDER_SEPARATORS_KEY, nextList, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
   memDelete(MEM_ORDER_CURRENT_KEY);
 
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
       names: nextList,
+      entryTimes: nextEntries,
       departureTimes: nextDeps,
       updatedAt: new Date().toISOString(),
       ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
@@ -2602,8 +2830,17 @@ export async function addSavedSeparator(
     // non-blocking Firestore mirror
   }
 
-  notifyOrderControlBroadcast({ separators: nextList, separatorDepartures: nextDeps });
-  return { separators: nextList, separatorDepartures: nextDeps, added: cleanName };
+  notifyOrderControlBroadcast({
+    separators: nextList,
+    separatorEntries: nextEntries,
+    separatorDepartures: nextDeps
+  });
+  return {
+    separators: nextList,
+    separatorEntries: nextEntries,
+    separatorDepartures: nextDeps,
+    added: cleanName
+  };
 }
 
 export async function removeSavedSeparator(name: string): Promise<string[]> {
@@ -2618,6 +2855,7 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
   }
 
   let serverList: string[] | null = null;
+  let serverEntries: Record<string, string> | null = null;
   let serverDeps: Record<string, string> | null = null;
   try {
     const res = await tryProxyFetch(
@@ -2637,6 +2875,9 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
       if (Array.isArray(json?.separators)) {
         serverList = sanitizeSeparatorsList(json.separators);
       }
+      if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
+        serverEntries = sanitizeSeparatorDepartures(json.separatorEntries);
+      }
       if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
         serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
       }
@@ -2650,24 +2891,32 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
 
   const nextList =
     serverList ?? readLocalSeparators().filter(s => normalizeSeparatorName(s) !== cleanName);
-  const localDeps = { ...readLocalDepartures() };
   const removedKey = parseSeparatorQueueEntry(cleanName).displayName || cleanName;
   const stillExists = nextList.some(
     s => (parseSeparatorQueueEntry(s).displayName || s) === removedKey
   );
+  const localEntries = { ...readLocalEntries() };
+  if (!stillExists && removedKey in localEntries) {
+    delete localEntries[removedKey];
+  }
+  const nextEntries = serverEntries ?? sanitizeSeparatorDepartures(localEntries);
+  const localDeps = { ...readLocalDepartures() };
   if (!stillExists && removedKey in localDeps) {
     delete localDeps[removedKey];
   }
   const nextDeps = serverDeps ?? sanitizeSeparatorDepartures(localDeps);
   saveLocalSeparators(nextList);
+  saveLocalEntries(nextEntries);
   saveLocalDepartures(nextDeps);
   memSet(MEM_ORDER_SEPARATORS_KEY, nextList, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
   memDelete(MEM_ORDER_CURRENT_KEY);
 
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
       names: nextList,
+      entryTimes: nextEntries,
       departureTimes: nextDeps,
       updatedAt: new Date().toISOString(),
       ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
@@ -2676,13 +2925,18 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
     // non-blocking Firestore mirror
   }
 
-  notifyOrderControlBroadcast({ separators: nextList, separatorDepartures: nextDeps });
+  notifyOrderControlBroadcast({
+    separators: nextList,
+    separatorEntries: nextEntries,
+    separatorDepartures: nextDeps
+  });
   return nextList;
 }
 
 export async function replaceSavedSeparators(
   separators: string[],
-  separatorDepartures?: Record<string, string>
+  separatorDepartures?: Record<string, string>,
+  separatorEntries?: Record<string, string>
 ): Promise<string[]> {
   const token = await getIdTokenOrNull();
   if (!token) {
@@ -2690,11 +2944,16 @@ export async function replaceSavedSeparators(
   }
 
   const sanitizedInput = sanitizeSeparatorsList(separators);
+  const sanitizedEntriesInput =
+    separatorEntries !== undefined
+      ? sanitizeSeparatorDepartures(separatorEntries)
+      : sanitizeSeparatorDepartures(memGet<Record<string, string>>(MEM_ORDER_ENTRIES_KEY) ?? readLocalEntries());
   const sanitizedDepsInput =
     separatorDepartures !== undefined
       ? sanitizeSeparatorDepartures(separatorDepartures)
       : sanitizeSeparatorDepartures(memGet<Record<string, string>>(MEM_ORDER_DEPARTURES_KEY) ?? readLocalDepartures());
   let serverList: string[] | null = null;
+  let serverEntries: Record<string, string> | null = null;
   let serverDeps: Record<string, string> | null = null;
   try {
     const res = await tryProxyFetch('/api/order-control/separators', {
@@ -2705,6 +2964,7 @@ export async function replaceSavedSeparators(
       },
       body: JSON.stringify({
         separators: sanitizedInput,
+        separatorEntries: sanitizedEntriesInput,
         separatorDepartures: sanitizedDepsInput
       })
     });
@@ -2715,6 +2975,9 @@ export async function replaceSavedSeparators(
       }
       if (Array.isArray(json?.separators)) {
         serverList = sanitizeSeparatorsList(json.separators);
+      }
+      if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
+        serverEntries = sanitizeSeparatorDepartures(json.separatorEntries);
       }
       if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
         serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
@@ -2728,16 +2991,20 @@ export async function replaceSavedSeparators(
   }
 
   const nextList = serverList ?? sanitizedInput;
+  const nextEntries = serverEntries ?? sanitizedEntriesInput;
   const nextDeps = serverDeps ?? sanitizedDepsInput;
   saveLocalSeparators(nextList);
+  saveLocalEntries(nextEntries);
   saveLocalDepartures(nextDeps);
   memSet(MEM_ORDER_SEPARATORS_KEY, nextList, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
   memDelete(MEM_ORDER_CURRENT_KEY);
 
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
       names: nextList,
+      entryTimes: nextEntries,
       departureTimes: nextDeps,
       updatedAt: new Date().toISOString(),
       ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
@@ -2746,8 +3013,91 @@ export async function replaceSavedSeparators(
     // non-blocking Firestore mirror
   }
 
-  notifyOrderControlBroadcast({ separators: nextList, separatorDepartures: nextDeps });
+  notifyOrderControlBroadcast({
+    separators: nextList,
+    separatorEntries: nextEntries,
+    separatorDepartures: nextDeps
+  });
   return nextList;
+}
+
+export async function saveSeparatorEntries(
+  entries: Record<string, string>
+): Promise<Record<string, string>> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para atualizar horários de entrada.');
+  }
+
+  const cleanEntries = sanitizeSeparatorDepartures(entries);
+  const currentSeps = sanitizeSeparatorsList(
+    memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? readLocalSeparators()
+  );
+  const currentDeps = sanitizeSeparatorDepartures(
+    memGet<Record<string, string>>(MEM_ORDER_DEPARTURES_KEY) ?? readLocalDepartures()
+  );
+
+  let serverEntries: Record<string, string> | null = null;
+  let serverDeps: Record<string, string> | null = null;
+  let serverList: string[] | null = null;
+  try {
+    const res = await tryProxyFetch('/api/order-control/separators', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        separatorEntries: cleanEntries
+      })
+    });
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Erro ao salvar horários de entrada.');
+      }
+      if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
+        serverEntries = sanitizeSeparatorDepartures(json.separatorEntries);
+      }
+      if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
+        serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
+      }
+      if (Array.isArray(json?.separators)) {
+        serverList = sanitizeSeparatorsList(json.separators);
+      }
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('administradores') || msg.includes('Sessão')) {
+      throw err;
+    }
+  }
+
+  const nextEntries = serverEntries ?? cleanEntries;
+  const nextDeps = serverDeps ?? currentDeps;
+  const nextList = serverList ?? currentSeps;
+  saveLocalEntries(nextEntries);
+  memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memDelete(MEM_ORDER_CURRENT_KEY);
+
+  try {
+    await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
+      names: nextList,
+      entryTimes: nextEntries,
+      departureTimes: nextDeps,
+      updatedAt: new Date().toISOString(),
+      ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+    });
+  } catch {
+    // non-blocking Firestore mirror
+  }
+
+  notifyOrderControlBroadcast({
+    separators: nextList,
+    separatorEntries: nextEntries,
+    separatorDepartures: nextDeps
+  });
+  return nextEntries;
 }
 
 export async function saveSeparatorDepartures(
@@ -2762,8 +3112,12 @@ export async function saveSeparatorDepartures(
   const currentSeps = sanitizeSeparatorsList(
     memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? readLocalSeparators()
   );
+  const currentEntries = sanitizeSeparatorDepartures(
+    memGet<Record<string, string>>(MEM_ORDER_ENTRIES_KEY) ?? readLocalEntries()
+  );
 
   let serverDeps: Record<string, string> | null = null;
+  let serverEntries: Record<string, string> | null = null;
   let serverList: string[] | null = null;
   try {
     const res = await tryProxyFetch('/api/order-control/separators', {
@@ -2781,6 +3135,9 @@ export async function saveSeparatorDepartures(
       if (!res.ok) {
         throw new Error(json?.error || 'Erro ao salvar horários de saída.');
       }
+      if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
+        serverEntries = sanitizeSeparatorDepartures(json.separatorEntries);
+      }
       if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
         serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
       }
@@ -2796,6 +3153,7 @@ export async function saveSeparatorDepartures(
   }
 
   const nextDeps = serverDeps ?? cleanDeps;
+  const nextEntries = serverEntries ?? currentEntries;
   const nextList = serverList ?? currentSeps;
   saveLocalDepartures(nextDeps);
   memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
@@ -2804,6 +3162,7 @@ export async function saveSeparatorDepartures(
   try {
     await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
       names: nextList,
+      entryTimes: nextEntries,
       departureTimes: nextDeps,
       updatedAt: new Date().toISOString(),
       ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
@@ -2812,7 +3171,11 @@ export async function saveSeparatorDepartures(
     // non-blocking Firestore mirror
   }
 
-  notifyOrderControlBroadcast({ separators: nextList, separatorDepartures: nextDeps });
+  notifyOrderControlBroadcast({
+    separators: nextList,
+    separatorEntries: nextEntries,
+    separatorDepartures: nextDeps
+  });
   return nextDeps;
 }
 
@@ -3519,6 +3882,7 @@ export function subscribeToOrderControlUpdates(options: {
   onUpdate: (payload: {
     data?: DailyOrderControlData;
     separators?: string[];
+    separatorEntries?: Record<string, string>;
     separatorDepartures?: Record<string, string>;
     requests?: OrderSeparatorRequest[];
     shortageNotes?: OrderShortageNote[];
@@ -3558,6 +3922,10 @@ export function subscribeToOrderControlUpdates(options: {
         const nextSeps = Array.isArray(evt.data.separators)
           ? sanitizeSeparatorsList(evt.data.separators)
           : undefined;
+        const nextEntries =
+          evt.data.separatorEntries && typeof evt.data.separatorEntries === 'object'
+            ? sanitizeSeparatorDepartures(evt.data.separatorEntries)
+            : undefined;
         const nextDeps =
           evt.data.separatorDepartures && typeof evt.data.separatorDepartures === 'object'
             ? sanitizeSeparatorDepartures(evt.data.separatorDepartures)
@@ -3599,6 +3967,8 @@ export function subscribeToOrderControlUpdates(options: {
             data: nextData,
             rolledOverFrom: evt.data.rolledOverFrom || null,
             ...(nextSeps ? { separators: nextSeps } : {}),
+            ...(nextEntries ? { separatorEntries: nextEntries } : {}),
+            ...(nextDeps ? { separatorDepartures: nextDeps } : {}),
             ...(nextReqs ? { requests: nextReqs } : {}),
             ...(nextNotes ? { shortageNotes: nextNotes } : {}),
             ...(nextLatestArchived !== undefined ? { latestArchived: nextLatestArchived } : {}),
@@ -3610,6 +3980,10 @@ export function subscribeToOrderControlUpdates(options: {
         if (nextSeps) {
           saveLocalSeparators(nextSeps);
           memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
+        if (nextEntries) {
+          saveLocalEntries(nextEntries);
+          memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
         }
         if (nextDeps) {
           saveLocalDepartures(nextDeps);
@@ -3634,10 +4008,11 @@ export function subscribeToOrderControlUpdates(options: {
             ...(nextArchivedNotes ? { archivedShortageNotes: nextArchivedNotes } : {})
           });
         }
-        if (nextData || nextSeps || nextDeps || nextReqs || nextNotes || hasArchivedField) {
+        if (nextData || nextSeps || nextEntries || nextDeps || nextReqs || nextNotes || hasArchivedField) {
           options.onUpdate({
             data: nextData,
             separators: nextSeps,
+            separatorEntries: nextEntries,
             separatorDepartures: nextDeps,
             requests: nextReqs,
             shortageNotes: nextNotes,
@@ -3674,6 +4049,10 @@ export function subscribeToOrderControlUpdates(options: {
           const nextSeps = Array.isArray(parsed?.separators)
             ? sanitizeSeparatorsList(parsed.separators)
             : undefined;
+          const nextEntries =
+            parsed?.separatorEntries && typeof parsed.separatorEntries === 'object'
+              ? sanitizeSeparatorDepartures(parsed.separatorEntries)
+              : undefined;
           const nextDeps =
             parsed?.separatorDepartures && typeof parsed.separatorDepartures === 'object'
               ? sanitizeSeparatorDepartures(parsed.separatorDepartures)
@@ -3716,6 +4095,10 @@ export function subscribeToOrderControlUpdates(options: {
                 data: nextData,
                 rolledOverFrom: parsed?.rolledOverFrom || null,
                 separators: nextSeps ?? memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? undefined,
+                separatorEntries:
+                  nextEntries ?? memGet<Record<string, string>>(MEM_ORDER_ENTRIES_KEY) ?? undefined,
+                separatorDepartures:
+                  nextDeps ?? memGet<Record<string, string>>(MEM_ORDER_DEPARTURES_KEY) ?? undefined,
                 requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
                 shortageNotes:
                   nextNotes ?? memGet<OrderShortageNote[]>(MEM_ORDER_SHORTAGE_NOTES_KEY) ?? undefined,
@@ -3730,6 +4113,10 @@ export function subscribeToOrderControlUpdates(options: {
           if (nextSeps) {
             saveLocalSeparators(nextSeps);
             memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+          }
+          if (nextEntries) {
+            saveLocalEntries(nextEntries);
+            memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
           }
           if (nextDeps) {
             saveLocalDepartures(nextDeps);
@@ -3754,6 +4141,7 @@ export function subscribeToOrderControlUpdates(options: {
           if (
             nextData ||
             nextSeps ||
+            nextEntries ||
             nextDeps ||
             nextReqs ||
             nextNotes ||
@@ -3763,6 +4151,7 @@ export function subscribeToOrderControlUpdates(options: {
             options.onUpdate({
               data: nextData,
               separators: nextSeps,
+              separatorEntries: nextEntries,
               separatorDepartures: nextDeps,
               requests: nextReqs,
               shortageNotes: nextNotes,
@@ -3839,10 +4228,22 @@ export function subscribeToOrderControlUpdates(options: {
       doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
       snap => {
         if (disposed || !snap.exists()) return;
-        const raw = snap.data() as { names?: unknown; departureTimes?: unknown };
+        const raw = snap.data() as {
+          names?: unknown;
+          entryTimes?: unknown;
+          departureTimes?: unknown;
+        };
         const nextSeps = sanitizeSeparatorsList(raw?.names);
         saveLocalSeparators(nextSeps);
         memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+        const nextEntries =
+          raw?.entryTimes && typeof raw.entryTimes === 'object'
+            ? sanitizeSeparatorDepartures(raw.entryTimes)
+            : undefined;
+        if (nextEntries) {
+          saveLocalEntries(nextEntries);
+          memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
         const nextDeps =
           raw?.departureTimes && typeof raw.departureTimes === 'object'
             ? sanitizeSeparatorDepartures(raw.departureTimes)
@@ -3853,6 +4254,7 @@ export function subscribeToOrderControlUpdates(options: {
         }
         options.onUpdate({
           separators: nextSeps,
+          separatorEntries: nextEntries,
           separatorDepartures: nextDeps,
           source: 'firestore'
         });

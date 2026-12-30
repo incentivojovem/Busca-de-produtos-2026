@@ -49,6 +49,7 @@ import {
 import {
   getControlePedidosPublicUrl,
   getClientCode,
+  getProductCode,
   getName,
   clientExtras,
   highlightText,
@@ -68,17 +69,19 @@ import {
   countFilledDailyOrderRows,
   hasDailyOrderContent,
   fetchSavedSeparators,
+  fetchSavedSeparatorEntries,
   fetchSavedSeparatorDepartures,
   addSavedSeparator,
   removeSavedSeparator,
   replaceSavedSeparators,
+  saveSeparatorEntries,
   saveSeparatorDepartures,
   parseSeparatorQueueEntry,
   formatSeparatorWithNumber,
   compareSeparatorsByQueueOrder,
   computePreSeparatorQueue,
   getSaoPauloCurrentMinutes,
-  isSeparatorPastDeparture,
+  getSeparatorShiftStatus,
   sanitizeSeparatorDepartureTime,
   requestOrderSeparation,
   cancelOrderSeparationRequest,
@@ -104,6 +107,7 @@ export interface RecentClientSearchEntry {
 }
 
 export interface SmartClientSearchConfig {
+  products: DataRow[];
   clients: DataRow[];
   clientHeaders: string[];
   prodHeaders: string[];
@@ -258,6 +262,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   // Saved separators (ADM manages list; shown on click in SEPARADOR column for ADM & public requests)
   const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
+  const [separatorEntries, setSeparatorEntries] = useState<Record<string, string>>({});
   const [separatorDepartures, setSeparatorDepartures] = useState<Record<string, string>>({});
   const [nowSaoPauloMinutes, setNowSaoPauloMinutes] = useState<number>(() =>
     getSaoPauloCurrentMinutes()
@@ -281,12 +286,15 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [targetRowForModal, setTargetRowForModal] = useState<number | null>(null);
   const [newSeparatorNumber, setNewSeparatorNumber] = useState('');
   const [newSeparatorInput, setNewSeparatorInput] = useState('');
+  const [newSeparatorEntry, setNewSeparatorEntry] = useState('');
   const [newSeparatorDeparture, setNewSeparatorDeparture] = useState('');
   const [editingSeparatorOrig, setEditingSeparatorOrig] = useState<string | null>(null);
   const [editingSeparatorNum, setEditingSeparatorNum] = useState('');
   const [editingSeparatorName, setEditingSeparatorName] = useState('');
+  const [editingSeparatorEntry, setEditingSeparatorEntry] = useState('');
   const [editingSeparatorDeparture, setEditingSeparatorDeparture] = useState('');
   const [separatorBusy, setSeparatorBusy] = useState(false);
+  const [savingEntryKey, setSavingEntryKey] = useState<string | null>(null);
   const [savingDepartureKey, setSavingDepartureKey] = useState<string | null>(null);
   const [removingSeparator, setRemovingSeparator] = useState<string | null>(null);
   const [separatorModalError, setSeparatorModalError] = useState<string | null>(null);
@@ -381,6 +389,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         } else {
           fetchSavedSeparators({ forceRefresh })
             .then(list => setSavedSeparators(list))
+            .catch(() => undefined);
+        }
+        if (res.separatorEntries && typeof res.separatorEntries === 'object') {
+          setSeparatorEntries(res.separatorEntries);
+        } else {
+          fetchSavedSeparatorEntries({ forceRefresh })
+            .then(entries => setSeparatorEntries(entries))
             .catch(() => undefined);
         }
         if (res.separatorDepartures && typeof res.separatorDepartures === 'object') {
@@ -504,6 +519,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       onUpdate: ({
         data,
         separators,
+        separatorEntries: nextSeparatorEntries,
         separatorDepartures: nextSeparatorDepartures,
         requests,
         shortageNotes: nextNotes,
@@ -519,6 +535,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         }
         if (Array.isArray(separators)) {
           setSavedSeparators(separators);
+        }
+        if (nextSeparatorEntries && typeof nextSeparatorEntries === 'object') {
+          setSeparatorEntries(nextSeparatorEntries);
         }
         if (nextSeparatorDepartures && typeof nextSeparatorDepartures === 'object') {
           setSeparatorDepartures(nextSeparatorDepartures);
@@ -1385,7 +1404,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     const isNarrow = window.innerWidth < 640;
     const width = isNarrow
       ? Math.min(window.innerWidth - 16, Math.max(rect.width, 320))
-      : Math.min(window.innerWidth - 16, Math.max(rect.width, 356));
+      : Math.min(window.innerWidth - 16, Math.max(rect.width, isAdmin ? 468 : 356));
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
     const spaceBelow = window.innerHeight - rect.bottom;
     const spaceAbove = rect.top;
@@ -1566,10 +1585,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     setSeparatorModalError(null);
     setNewSeparatorNumber('');
     setNewSeparatorInput('');
+    setNewSeparatorEntry('');
     setNewSeparatorDeparture('');
     setEditingSeparatorOrig(null);
     setEditingSeparatorNum('');
     setEditingSeparatorName('');
+    setEditingSeparatorEntry('');
     setEditingSeparatorDeparture('');
     setShowSeparatorsModal(true);
   }, []);
@@ -1593,21 +1614,28 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       parsedNum !== null
         ? formatSeparatorWithNumber(parsedNum, parsedTyped.displayName || cleanInput)
         : cleanInput;
+    const entryTime = sanitizeSeparatorDepartureTime(newSeparatorEntry);
     const depTime = sanitizeSeparatorDepartureTime(newSeparatorDeparture);
     setSeparatorBusy(true);
     setSeparatorModalError(null);
     try {
-      const res = await addSavedSeparator(formatted, depTime);
+      const res = await addSavedSeparator(formatted, depTime, entryTime);
       setSavedSeparators(res.separators);
+      setSeparatorEntries(res.separatorEntries);
       setSeparatorDepartures(res.separatorDepartures);
       setNewSeparatorNumber('');
       setNewSeparatorInput('');
+      setNewSeparatorEntry('');
       setNewSeparatorDeparture('');
-      onToast?.(
-        depTime
-          ? `Separador "${res.added}" salvo (saída fixa ${depTime})!`
-          : `Separador "${res.added}" salvo!`
-      );
+      const shiftHint =
+        entryTime && depTime
+          ? ` (${entryTime}–${depTime})`
+          : entryTime
+          ? ` (entrada ${entryTime})`
+          : depTime
+          ? ` (saída fixa ${depTime})`
+          : '';
+      onToast?.(`Separador "${res.added}" salvo${shiftHint}!`);
     } catch (err: any) {
       setSeparatorModalError(err?.message || 'Não foi possível salvar o separador.');
     } finally {
@@ -1621,6 +1649,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     setEditingSeparatorOrig(rawName);
     setEditingSeparatorNum(parsed.orderNumber !== null ? String(parsed.orderNumber) : '');
     setEditingSeparatorName(parsed.displayName);
+    setEditingSeparatorEntry(separatorEntries[key] || '');
     setEditingSeparatorDeparture(separatorDepartures[key] || '');
     setSeparatorModalError(null);
   };
@@ -1629,6 +1658,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     setEditingSeparatorOrig(null);
     setEditingSeparatorNum('');
     setEditingSeparatorName('');
+    setEditingSeparatorEntry('');
     setEditingSeparatorDeparture('');
   };
 
@@ -1655,15 +1685,27 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     const origParsed = parseSeparatorQueueEntry(editingSeparatorOrig);
     const origKey = origParsed.displayName || editingSeparatorOrig;
     const nextKey = parseSeparatorQueueEntry(nextValue).displayName || nextValue;
+    const cleanEntry = sanitizeSeparatorDepartureTime(editingSeparatorEntry);
     const cleanDep = sanitizeSeparatorDepartureTime(editingSeparatorDeparture);
-    const nextDepartures = { ...separatorDepartures };
-    if (origKey !== nextKey && origKey in nextDepartures) {
-      const stillShared = savedSeparators.some(
+    const stillShared =
+      origKey !== nextKey &&
+      savedSeparators.some(
         item =>
           item !== editingSeparatorOrig &&
           (parseSeparatorQueueEntry(item).displayName || item) === origKey
       );
-      if (!stillShared) delete nextDepartures[origKey];
+    const nextEntries = { ...separatorEntries };
+    if (origKey !== nextKey && origKey in nextEntries && !stillShared) {
+      delete nextEntries[origKey];
+    }
+    if (cleanEntry) {
+      nextEntries[nextKey] = cleanEntry;
+    } else {
+      delete nextEntries[nextKey];
+    }
+    const nextDepartures = { ...separatorDepartures };
+    if (origKey !== nextKey && origKey in nextDepartures && !stillShared) {
+      delete nextDepartures[origKey];
     }
     if (cleanDep) {
       nextDepartures[nextKey] = cleanDep;
@@ -1677,22 +1719,60 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       const updatedList = savedSeparators.map(item =>
         item === editingSeparatorOrig ? nextValue : item
       );
-      const nextSaved = await replaceSavedSeparators(updatedList, nextDepartures);
+      const nextSaved = await replaceSavedSeparators(updatedList, nextDepartures, nextEntries);
       setSavedSeparators(nextSaved);
+      setSeparatorEntries(nextEntries);
       setSeparatorDepartures(nextDepartures);
       setEditingSeparatorOrig(null);
       setEditingSeparatorNum('');
       setEditingSeparatorName('');
+      setEditingSeparatorEntry('');
       setEditingSeparatorDeparture('');
-      onToast?.(
-        cleanDep
-          ? `Separador atualizado para "${nextValue}" (saída ${cleanDep}).`
-          : `Separador atualizado para "${nextValue}".`
-      );
+      const shiftHint =
+        cleanEntry && cleanDep
+          ? ` (${cleanEntry}–${cleanDep})`
+          : cleanEntry
+          ? ` (entrada ${cleanEntry})`
+          : cleanDep
+          ? ` (saída ${cleanDep})`
+          : '';
+      onToast?.(`Separador atualizado para "${nextValue}"${shiftHint}.`);
     } catch (err: any) {
       setSeparatorModalError(err?.message || 'Não foi possível atualizar o separador.');
     } finally {
       setSeparatorBusy(false);
+    }
+  };
+
+  const handleUpdateSeparatorEntry = async (rawName: string, rawTime: string) => {
+    if (!isAdmin || savingEntryKey !== null || separatorBusy) return;
+    const parsed = parseSeparatorQueueEntry(rawName);
+    const key = parsed.displayName || normalizeSeparatorName(rawName);
+    if (!key) return;
+    const cleanTime = sanitizeSeparatorDepartureTime(rawTime);
+    const prevTime = separatorEntries[key] || null;
+    if (cleanTime === prevTime) return;
+
+    const nextEntries = { ...separatorEntries };
+    if (cleanTime) {
+      nextEntries[key] = cleanTime;
+    } else {
+      delete nextEntries[key];
+    }
+
+    setSavingEntryKey(key);
+    try {
+      const saved = await saveSeparatorEntries(nextEntries);
+      setSeparatorEntries(saved);
+      onToast?.(
+        cleanTime
+          ? `Horário de entrada de "${parsed.displayName}" definido para ${cleanTime}.`
+          : `Horário de entrada removido de "${parsed.displayName}".`
+      );
+    } catch (err: any) {
+      onToast?.(err?.message || 'Não foi possível salvar o horário de entrada.');
+    } finally {
+      setSavingEntryKey(null);
     }
   };
 
@@ -1736,6 +1816,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     try {
       const res = await addSavedSeparator(clean);
       setSavedSeparators(res.separators);
+      setSeparatorEntries(res.separatorEntries);
+      setSeparatorDepartures(res.separatorDepartures);
       handleSelectSavedSeparator(rowIdx, res.added);
       onToast?.(`Separador "${res.added}" salvo e aplicado!`);
     } catch (err: any) {
@@ -1752,6 +1834,24 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     try {
       const next = await removeSavedSeparator(name);
       setSavedSeparators(next);
+      const deletedKey = parseSeparatorQueueEntry(name).displayName || name;
+      const stillExists = next.some(
+        item => (parseSeparatorQueueEntry(item).displayName || item) === deletedKey
+      );
+      if (!stillExists) {
+        setSeparatorEntries(prev => {
+          if (!(deletedKey in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[deletedKey];
+          return copy;
+        });
+        setSeparatorDepartures(prev => {
+          if (!(deletedKey in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[deletedKey];
+          return copy;
+        });
+      }
       if (editingSeparatorOrig === name) {
         handleCancelEditSeparator();
       }
@@ -2490,10 +2590,18 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const preSeparatorQueueData = useMemo(
     () =>
       computePreSeparatorQueue(displayedOrderData.rows, savedSeparators, pendingRequests, {
+        separatorEntries,
         separatorDepartures,
         nowMinutes: nowSaoPauloMinutes
       }),
-    [displayedOrderData.rows, savedSeparators, pendingRequests, separatorDepartures, nowSaoPauloMinutes]
+    [
+      displayedOrderData.rows,
+      savedSeparators,
+      pendingRequests,
+      separatorEntries,
+      separatorDepartures,
+      nowSaoPauloMinutes
+    ]
   );
 
   const preSeparatorQueueByRowIndex = useMemo(() => {
@@ -2734,11 +2842,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   const smartSearchEnabled = Boolean(isAdmin && smartClientSearch);
 
-  const smartClientResults = useMemo<SearchResultItem[]>(() => {
+  const smartSearchResults = useMemo<SearchResultItem[]>(() => {
     if (!smartSearchEnabled || !smartClientSearch) return [];
     const qTrim = searchTerm.trim();
     if (!qTrim) return [];
     const out: SearchResultItem[] = [];
+    if (Array.isArray(smartClientSearch.products)) {
+      smartClientSearch.products.forEach(r => {
+        const x = scoreRow(r, 'produtos', qTrim);
+        if (x) out.push(x);
+      });
+    }
     smartClientSearch.clients.forEach(r => {
       const x = scoreRow(r, 'clientes', qTrim);
       if (x) out.push(x);
@@ -2746,11 +2860,26 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     return out.sort((a, b) => b.score - a.score);
   }, [smartSearchEnabled, smartClientSearch, searchTerm]);
 
+  const handleOpenSmartSearchItem = useCallback(
+    (item: SearchResultItem) => {
+      if (!smartClientSearch) return;
+      if (item.category === 'clientes') {
+        smartClientSearch.onPrintClient(item);
+      } else {
+        onToast?.(
+          'Produto selecionado: ' +
+            getName(item, smartClientSearch.prodHeaders, smartClientSearch.clientHeaders)
+        );
+      }
+    },
+    [smartClientSearch, onToast]
+  );
+
   const handleSmartSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!smartSearchEnabled || !smartClientSearch) return;
     const recentList = smartClientSearch.recentClients;
     const showingRecent = !searchTerm.trim() && smartDropdownOpen && recentList.length > 0;
-    const top = smartClientResults.slice(0, 6);
+    const top = smartSearchResults.slice(0, 6);
     const listLen = showingRecent ? recentList.length : top.length;
 
     if (e.key === 'ArrowDown' && listLen) {
@@ -2802,11 +2931,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       if (smartFocusedIndex >= 0 && top[smartFocusedIndex]) {
         e.preventDefault();
         setSmartDropdownOpen(false);
-        smartClientSearch.onPrintClient(top[smartFocusedIndex]);
+        handleOpenSmartSearchItem(top[smartFocusedIndex]);
       } else if (top[0] && smartDropdownOpen) {
         e.preventDefault();
         setSmartDropdownOpen(false);
-        smartClientSearch.onPrintClient(top[0]);
+        handleOpenSmartSearchItem(top[0]);
       }
     }
   };
@@ -3111,12 +3240,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     }}
                     title={
                       smartSearchEnabled
-                        ? 'Pesquisar cliente (imprimir/registrar), código, CNPJ, pedido ou separador'
+                        ? 'Pesquisar produtos e clientes (imprimir/registrar), código, CNPJ, pedido ou separador'
                         : 'Buscar pedido, cliente, separador'
                     }
                     placeholder={
                       smartSearchEnabled
-                        ? 'Buscar cliente, código, pedido...'
+                        ? 'Buscar produto, cliente, código...'
                         : 'Buscar pedido, cliente, separador...'
                     }
                     className={`w-full pl-8 outline-none transition ${
@@ -3338,19 +3467,19 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     </div>
                   )}
 
-                {/* Smart Search Centered Window: Sugestões Inteligentes de Clientes */}
+                {/* Smart Search Centered Window: Sugestões Inteligentes (Produtos e Clientes) */}
                 {smartSearchEnabled &&
                   smartClientSearch &&
                   smartDropdownOpen &&
                   searchTerm.trim() && (
                     <div
                       role="dialog"
-                      aria-label="Sugestões inteligentes de clientes"
+                      aria-label="Sugestões inteligentes de produtos e clientes"
                       className="dropdown !fixed !left-1/2 !top-1/2 !-translate-x-1/2 !-translate-y-1/2 !right-auto !mt-0 !w-[min(760px,calc(100vw-2rem))] !max-h-[82vh] !flex !flex-col !z-50 !shadow-2xl"
                     >
                       <div className="dropdown-head items-center gap-2 shrink-0">
                         <span className="truncate">
-                          Sugestões Inteligentes (Clientes) — “{searchTerm.trim()}”
+                          Sugestões Inteligentes — “{searchTerm.trim()}”
                         </span>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="hidden sm:inline">↑ ↓ + Enter</span>
@@ -3366,45 +3495,52 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         </div>
                       </div>
                       <div className="suggestions !max-h-none flex-1 min-h-0">
-                        {smartClientResults.length === 0 ? (
+                        {smartSearchResults.length === 0 ? (
                           <div className="empty" style={{ width: '100%', border: 0, margin: 0 }}>
-                            Nenhum cliente encontrado para este termo.
+                            Nenhum resultado direto para este termo.
                           </div>
                         ) : (
-                          smartClientResults.slice(0, 6).map((it, i) => {
-                            const code = getClientCode(
-                              it.record,
-                              smartClientSearch.clientHeaders
-                            );
+                          smartSearchResults.slice(0, 6).map((it, i) => {
+                            const isP = it.category === 'produtos';
+                            const code = isP
+                              ? getProductCode(it.record, smartClientSearch.prodHeaders)
+                              : getClientCode(it.record, smartClientSearch.clientHeaders);
                             const name = getName(
                               it,
                               smartClientSearch.prodHeaders,
                               smartClientSearch.clientHeaders
                             );
-                            const ex = clientExtras(it.record);
-                            const inRoute = smartClientSearch.isClientInActiveRoute(it.record);
+                            const ex = !isP ? clientExtras(it.record) : null;
+                            const inRoute = !isP
+                              ? smartClientSearch.isClientInActiveRoute(it.record)
+                              : false;
 
                             return (
                               <div
-                                key={it.record._docId || i}
+                                key={`${it.category}-${it.record._docId || i}`}
                                 className={`suggestion ${
                                   smartFocusedIndex === i ? 'focused' : ''
                                 }`}
                                 onClick={e => {
                                   if ((e.target as HTMLElement).closest('button')) return;
                                   setSmartDropdownOpen(false);
-                                  smartClientSearch.onPrintClient(it);
+                                  handleOpenSmartSearchItem(it);
                                 }}
                               >
                                 <div className="s-top">
                                   <div className="left-tags">
-                                    <span className="type client">Cliente</span>
+                                    <span className={`type ${isP ? 'product' : 'client'}`}>
+                                      {isP ? 'Produto' : 'Cliente'}
+                                    </span>
                                     <span
                                       className="code"
                                       dangerouslySetInnerHTML={{
                                         __html: highlightText(code, searchTerm)
                                       }}
                                     />
+                                    {isP && (
+                                      <span className="relevance">{it.score}% rel.</span>
+                                    )}
                                   </div>
                                   <div className="s-actions">
                                     <button
@@ -3418,79 +3554,87 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     >
                                       Copiar
                                     </button>
-                                    <button
-                                      className="small cnpj"
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        smartClientSearch.onSaveRecentClient(it.record);
-                                        smartClientSearch.onCopyCnpj(
-                                          ex.cnpj ||
-                                            String(
-                                              it.record['CNPJ'] || it.record['CPF/CNPJ'] || ''
-                                            )
-                                        );
-                                      }}
-                                      title="Copiar apenas o CNPJ do cliente"
-                                      type="button"
-                                    >
-                                      Copiar CNPJ
-                                    </button>
-                                    <button
-                                      className="small register"
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        smartClientSearch.onSaveRecentClient(it.record);
-                                        setSmartDropdownOpen(false);
-                                        smartClientSearch.onRegisterClient({
-                                          code,
-                                          name
-                                        });
-                                      }}
-                                      title="Registrar cliente no Controle de Pedidos"
-                                      type="button"
-                                    >
-                                      Registrar
-                                    </button>
-                                    <button
-                                      className={`small inline-flex items-center justify-center ${
-                                        inRoute
-                                          ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300 dark:!border-emerald-700'
-                                          : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100 dark:!bg-blue-950/60 dark:!text-blue-300 dark:!border-blue-800 dark:hover:!bg-blue-900/60'
-                                      }`}
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        smartClientSearch.onSaveRecentClient(it.record);
-                                        smartClientSearch.onAddClientToRoute(it.record);
-                                      }}
-                                      title={
-                                        inRoute
-                                          ? 'Cliente já está na rota ativa'
-                                          : 'Adicionar cliente à lista de rota'
-                                      }
-                                      aria-label="Adicionar à rota"
-                                      type="button"
-                                    >
-                                      {inRoute ? (
-                                        <Check className="w-3.5 h-3.5" />
-                                      ) : (
-                                        <RouteIcon className="w-3.5 h-3.5" />
-                                      )}
-                                    </button>
-                                    <button
-                                      className="small print"
-                                      onClick={e => {
-                                        e.stopPropagation();
-                                        setSmartDropdownOpen(false);
-                                        smartClientSearch.onPrintClient(it);
-                                      }}
-                                      type="button"
-                                    >
-                                      🖨 Imprimir
-                                    </button>
+                                    {!isP && (
+                                      <button
+                                        className="small cnpj"
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          smartClientSearch.onSaveRecentClient(it.record);
+                                          smartClientSearch.onCopyCnpj(
+                                            ex?.cnpj ||
+                                              String(
+                                                it.record['CNPJ'] || it.record['CPF/CNPJ'] || ''
+                                              )
+                                          );
+                                        }}
+                                        title="Copiar apenas o CNPJ do cliente"
+                                        type="button"
+                                      >
+                                        Copiar CNPJ
+                                      </button>
+                                    )}
+                                    {!isP && (
+                                      <button
+                                        className="small register"
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          smartClientSearch.onSaveRecentClient(it.record);
+                                          setSmartDropdownOpen(false);
+                                          smartClientSearch.onRegisterClient({
+                                            code,
+                                            name
+                                          });
+                                        }}
+                                        title="Registrar cliente no Controle de Pedidos"
+                                        type="button"
+                                      >
+                                        Registrar
+                                      </button>
+                                    )}
+                                    {!isP && (
+                                      <button
+                                        className={`small inline-flex items-center justify-center ${
+                                          inRoute
+                                            ? '!bg-emerald-50 !text-emerald-700 !border-emerald-300 dark:!bg-emerald-950/60 dark:!text-emerald-300 dark:!border-emerald-700'
+                                            : '!bg-blue-50 !text-blue-700 !border-blue-200 hover:!bg-blue-100 dark:!bg-blue-950/60 dark:!text-blue-300 dark:!border-blue-800 dark:hover:!bg-blue-900/60'
+                                        }`}
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          smartClientSearch.onSaveRecentClient(it.record);
+                                          smartClientSearch.onAddClientToRoute(it.record);
+                                        }}
+                                        title={
+                                          inRoute
+                                            ? 'Cliente já está na rota ativa'
+                                            : 'Adicionar cliente à lista de rota'
+                                        }
+                                        aria-label="Adicionar à rota"
+                                        type="button"
+                                      >
+                                        {inRoute ? (
+                                          <Check className="w-3.5 h-3.5" />
+                                        ) : (
+                                          <RouteIcon className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    )}
+                                    {!isP && (
+                                      <button
+                                        className="small print"
+                                        onClick={e => {
+                                          e.stopPropagation();
+                                          setSmartDropdownOpen(false);
+                                          smartClientSearch.onPrintClient(it);
+                                        }}
+                                        type="button"
+                                      >
+                                        🖨 Imprimir
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
 
-                                <div className="name-label">Cliente</div>
+                                <div className="name-label">{isP ? 'Produto' : 'Cliente'}</div>
                                 <div
                                   className="name"
                                   dangerouslySetInnerHTML={{
@@ -3498,7 +3642,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   }}
                                 />
 
-                                {(ex.fantasia || ex.cnpj || ex.bairro || ex.cep) && (
+                                {ex && (ex.fantasia || ex.cnpj || ex.bairro || ex.cep) && (
                                   <div className="client-extra">
                                     {ex.fantasia && (
                                       <span>
@@ -7018,8 +7162,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
           {isAdmin && savedSeparators.length > 0 && (
             <div className="px-3 py-1.5 bg-slate-50/50 dark:bg-slate-950/30 border-b border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2 text-[9.5px] font-semibold text-slate-500 dark:text-slate-400">
-              <span>Nº ordem · Saída fixa (auto-ajuste da fila)</span>
-              {(savingOrderName !== null || savingDepartureKey !== null) && (
+              <span>Nº ordem · Entrada / Saída fixa (auto-ajuste da fila)</span>
+              {(savingOrderName !== null ||
+                savingEntryKey !== null ||
+                savingDepartureKey !== null) && (
                 <span className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 shrink-0">
                   <Loader2 className="w-2.5 h-2.5 animate-spin" />
                   Salvando...
@@ -7045,13 +7191,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 const sepColor = getSeparatorColor(name);
                 const isRemovingThis = removingSeparator === name;
                 const parsedEntry = parseSeparatorQueueEntry(name);
-                const depKey = parsedEntry.displayName || name;
-                const depInfo = isSeparatorPastDeparture(
-                  name,
-                  separatorDepartures,
-                  nowSaoPauloMinutes
-                );
-                const isSavingThisDep = savingDepartureKey === depKey;
+                const shiftKey = parsedEntry.displayName || name;
+                const shiftInfo = getSeparatorShiftStatus(name, {
+                  entries: separatorEntries,
+                  departures: separatorDepartures,
+                  nowMinutes: nowSaoPauloMinutes
+                });
+                const isSavingThisEntry = savingEntryKey === shiftKey;
+                const isSavingThisDep = savingDepartureKey === shiftKey;
                 const savedNumStr =
                   parsedEntry.orderNumber !== null ? String(parsedEntry.orderNumber) : '';
                 const draftOrderValue =
@@ -7176,9 +7323,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
                           {isAdmin ? parsedEntry.displayName : name}
                         </span>
-                        {depInfo.past && depInfo.time ? (
+                        {shiftInfo.beforeEntry && shiftInfo.entryTime ? (
+                          <span className="text-[8.5px] font-bold px-1 py-0.5 rounded bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 shrink-0 normal-case">
+                            Entra {shiftInfo.entryTime}
+                          </span>
+                        ) : shiftInfo.pastDeparture && shiftInfo.departureTime ? (
                           <span className="text-[8.5px] font-bold px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 shrink-0 normal-case">
-                            Saiu {depInfo.time}
+                            Saiu {shiftInfo.departureTime}
                           </span>
                         ) : preSeparatorQueueData.busySeparators.includes(name) ? (
                           <span className="text-[9px] font-bold px-1 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 shrink-0 normal-case">
@@ -7203,30 +7354,78 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         className="flex items-center gap-0.5 pr-1 shrink-0"
                         onClick={e => e.stopPropagation()}
                       >
-                        <input
-                          type="time"
-                          value={depInfo.time || ''}
-                          disabled={isSavingThisDep || isRemovingThis || savingDepartureKey !== null}
-                          onChange={e => {
-                            void handleUpdateSeparatorDeparture(name, e.target.value);
-                          }}
+                        <label
+                          className="inline-flex items-center gap-0.5"
                           title={
-                            depInfo.time
-                              ? `Horário de saída fixo de ${parsedEntry.displayName}: ${depInfo.time} (apague para remover)`
+                            shiftInfo.entryTime
+                              ? `Horário de entrada de ${parsedEntry.displayName}: ${shiftInfo.entryTime} (apague para remover)`
+                              : `Definir horário de entrada para ${parsedEntry.displayName}`
+                          }
+                        >
+                          <span className="text-[8.5px] font-bold text-slate-400 select-none">E</span>
+                          <input
+                            type="time"
+                            value={shiftInfo.entryTime || ''}
+                            disabled={
+                              isSavingThisEntry ||
+                              isSavingThisDep ||
+                              isRemovingThis ||
+                              savingEntryKey !== null ||
+                              savingDepartureKey !== null
+                            }
+                            onChange={e => {
+                              void handleUpdateSeparatorEntry(name, e.target.value);
+                            }}
+                            aria-label={`Horário de entrada para ${parsedEntry.displayName}`}
+                            className={`w-[64px] h-7 px-1 rounded-md border text-[9.5px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold outline-none transition ${
+                              shiftInfo.beforeEntry
+                                ? 'border-sky-300 dark:border-sky-700 bg-sky-50/80 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300'
+                                : shiftInfo.entryTime
+                                ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50/60 dark:bg-emerald-950/35 text-emerald-700 dark:text-emerald-300'
+                                : 'border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-400'
+                            } focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:opacity-60`}
+                          />
+                        </label>
+                        <label
+                          className="inline-flex items-center gap-0.5"
+                          title={
+                            shiftInfo.departureTime
+                              ? `Horário de saída fixo de ${parsedEntry.displayName}: ${shiftInfo.departureTime} (apague para remover)`
                               : `Definir horário de saída fixo para ${parsedEntry.displayName}`
                           }
-                          aria-label={`Horário de saída fixo para ${parsedEntry.displayName}`}
-                          className={`w-[68px] h-7 px-1 rounded-md border text-[10px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold outline-none transition ${
-                            depInfo.past
-                              ? 'border-slate-300 dark:border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
-                              : depInfo.time
-                              ? 'border-blue-300 dark:border-blue-700 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
-                              : 'border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-400'
-                          } focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:opacity-60`}
-                        />
+                        >
+                          <span className="text-[8.5px] font-bold text-slate-400 select-none">S</span>
+                          <input
+                            type="time"
+                            value={shiftInfo.departureTime || ''}
+                            disabled={
+                              isSavingThisEntry ||
+                              isSavingThisDep ||
+                              isRemovingThis ||
+                              savingEntryKey !== null ||
+                              savingDepartureKey !== null
+                            }
+                            onChange={e => {
+                              void handleUpdateSeparatorDeparture(name, e.target.value);
+                            }}
+                            aria-label={`Horário de saída fixo para ${parsedEntry.displayName}`}
+                            className={`w-[64px] h-7 px-1 rounded-md border text-[9.5px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold outline-none transition ${
+                              shiftInfo.pastDeparture
+                                ? 'border-slate-300 dark:border-slate-600 bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                                : shiftInfo.departureTime
+                                ? 'border-blue-300 dark:border-blue-700 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                                : 'border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-400'
+                            } focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 disabled:opacity-60`}
+                          />
+                        </label>
                         <button
                           type="button"
-                          disabled={removingSeparator !== null || isSavingThisOrder || isSavingThisDep}
+                          disabled={
+                            removingSeparator !== null ||
+                            isSavingThisOrder ||
+                            isSavingThisEntry ||
+                            isSavingThisDep
+                          }
                           onMouseDown={e => e.preventDefault()}
                           onClick={e => {
                             e.stopPropagation();
@@ -7354,14 +7553,6 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     placeholder="Nome (ex: MARCOS ou #LOJA)"
                     className="flex-1 min-w-[120px] h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 placeholder:normal-case placeholder:font-normal placeholder:text-slate-400 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition"
                   />
-                  <input
-                    type="time"
-                    value={newSeparatorDeparture}
-                    onChange={e => setNewSeparatorDeparture(e.target.value)}
-                    title="Horário de saída fixo (opcional — sai automaticamente da fila após este horário)"
-                    aria-label="Horário de saída fixo do separador"
-                    className="w-[92px] h-10 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-['JetBrains_Mono',monospace] tabular-nums font-semibold text-slate-900 dark:text-slate-100 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition shrink-0"
-                  />
                   <button
                     type="submit"
                     disabled={separatorBusy}
@@ -7375,8 +7566,32 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     <span>Salvar</span>
                   </button>
                 </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">
+                    <span>Ent.</span>
+                    <input
+                      type="time"
+                      value={newSeparatorEntry}
+                      onChange={e => setNewSeparatorEntry(e.target.value)}
+                      title="Horário de entrada (opcional — só entra na fila a partir deste horário)"
+                      aria-label="Horário de entrada do separador"
+                      className="w-[88px] h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold text-slate-900 dark:text-slate-100 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition shrink-0"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">
+                    <span>Saí.</span>
+                    <input
+                      type="time"
+                      value={newSeparatorDeparture}
+                      onChange={e => setNewSeparatorDeparture(e.target.value)}
+                      title="Horário de saída fixo (opcional — sai automaticamente da fila após este horário)"
+                      aria-label="Horário de saída fixo do separador"
+                      className="w-[88px] h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold text-slate-900 dark:text-slate-100 outline-none focus:bg-white dark:focus:bg-slate-800 focus:border-blue-500 transition shrink-0"
+                    />
+                  </label>
+                </div>
                 <p className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
-                  Use <strong>Nº</strong> (ex: <strong>1 - MARCOS</strong>) para ordenar a pré-fila (máx. 2 exibidos) e o <strong>horário</strong> para saída fixa — após o horário, o separador sai da fila automaticamente.
+                  Use <strong>Nº</strong> (ex: <strong>1 - MARCOS</strong>) para ordenar a pré-fila (máx. 2 exibidos) e defina os horários de <strong>entrada</strong> e <strong>saída fixa</strong> — fora do expediente, o separador não entra na fila.
                 </p>
               </form>
 
@@ -7405,11 +7620,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     {savedSeparators.map(name => {
                       const sepColor = getSeparatorColor(name);
                       const parsed = parseSeparatorQueueEntry(name);
-                      const depInfo = isSeparatorPastDeparture(
-                        name,
-                        separatorDepartures,
-                        nowSaoPauloMinutes
-                      );
+                      const shiftInfo = getSeparatorShiftStatus(name, {
+                        entries: separatorEntries,
+                        departures: separatorDepartures,
+                        nowMinutes: nowSaoPauloMinutes
+                      });
                       const isEditingSep = editingSeparatorOrig === name;
                       return (
                       <li
@@ -7417,50 +7632,68 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         className="px-3 py-2.5 flex items-center justify-between gap-2 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition"
                       >
                         {isEditingSep ? (
-                          <form onSubmit={handleSaveEditSeparator} className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 w-full">
-                            <input
-                              type="number"
-                              min={1}
-                              max={999}
-                              inputMode="numeric"
-                              value={editingSeparatorNum}
-                              onChange={e => setEditingSeparatorNum(e.target.value)}
-                              placeholder="Nº"
-                              aria-label="Editar número do separador"
-                              className="w-12 h-8 px-1 text-center rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-xs font-['JetBrains_Mono',monospace] font-bold text-slate-900 dark:text-slate-100 outline-none shrink-0"
-                            />
-                            <input
-                              type="text"
-                              autoFocus
-                              value={editingSeparatorName}
-                              onChange={e => setEditingSeparatorName(e.target.value.toUpperCase())}
-                              maxLength={80}
-                              aria-label="Editar nome do separador"
-                              className="flex-1 min-w-[100px] h-8 px-2 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 outline-none"
-                            />
-                            <input
-                              type="time"
-                              value={editingSeparatorDeparture}
-                              onChange={e => setEditingSeparatorDeparture(e.target.value)}
-                              title="Horário de saída fixo (opcional)"
-                              aria-label="Editar horário de saída fixo"
-                              className="w-[82px] h-8 px-1.5 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-[11px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold text-slate-900 dark:text-slate-100 outline-none shrink-0"
-                            />
-                            <button
-                              type="submit"
-                              disabled={separatorBusy}
-                              className="h-8 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer shrink-0"
-                            >
-                              OK
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleCancelEditSeparator}
-                              className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center cursor-pointer shrink-0"
-                              aria-label="Cancelar edição"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
+                          <form onSubmit={handleSaveEditSeparator} className="space-y-1.5 w-full">
+                            <div className="flex items-center gap-1.5 w-full">
+                              <input
+                                type="number"
+                                min={1}
+                                max={999}
+                                inputMode="numeric"
+                                value={editingSeparatorNum}
+                                onChange={e => setEditingSeparatorNum(e.target.value)}
+                                placeholder="Nº"
+                                aria-label="Editar número do separador"
+                                className="w-12 h-8 px-1 text-center rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-xs font-['JetBrains_Mono',monospace] font-bold text-slate-900 dark:text-slate-100 outline-none shrink-0"
+                              />
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingSeparatorName}
+                                onChange={e => setEditingSeparatorName(e.target.value.toUpperCase())}
+                                maxLength={80}
+                                aria-label="Editar nome do separador"
+                                className="flex-1 min-w-[100px] h-8 px-2 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-xs font-semibold uppercase text-slate-900 dark:text-slate-100 outline-none"
+                              />
+                              <button
+                                type="submit"
+                                disabled={separatorBusy}
+                                className="h-8 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                              >
+                                OK
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleCancelEditSeparator}
+                                className="h-8 w-8 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center cursor-pointer shrink-0"
+                                aria-label="Cancelar edição"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 pl-[54px]">
+                              <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                <span>Ent.</span>
+                                <input
+                                  type="time"
+                                  value={editingSeparatorEntry}
+                                  onChange={e => setEditingSeparatorEntry(e.target.value)}
+                                  title="Horário de entrada (opcional)"
+                                  aria-label="Editar horário de entrada"
+                                  className="w-[82px] h-7 px-1.5 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-[11px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold text-slate-900 dark:text-slate-100 outline-none shrink-0"
+                                />
+                              </label>
+                              <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                <span>Saí.</span>
+                                <input
+                                  type="time"
+                                  value={editingSeparatorDeparture}
+                                  onChange={e => setEditingSeparatorDeparture(e.target.value)}
+                                  title="Horário de saída fixo (opcional)"
+                                  aria-label="Editar horário de saída fixo"
+                                  className="w-[82px] h-7 px-1.5 rounded-lg border border-blue-400 bg-white dark:bg-slate-800 text-[11px] font-['JetBrains_Mono',monospace] tabular-nums font-semibold text-slate-900 dark:text-slate-100 outline-none shrink-0"
+                                />
+                              </label>
+                            </div>
                           </form>
                         ) : (
                           <>
@@ -7473,7 +7706,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   setTargetRowForModal(null);
                                 }
                               }}
-                              className={`flex-1 min-w-0 text-left text-xs font-bold uppercase inline-flex items-center gap-1.5 ${
+                              className={`flex-1 min-w-0 text-left text-xs font-bold uppercase inline-flex items-center gap-1.5 flex-wrap ${
                                 targetRowForModal !== null
                                   ? 'hover:opacity-80 cursor-pointer'
                                   : 'cursor-default'
@@ -7496,16 +7729,26 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   Fila
                                 </span>
                               )}
-                              {depInfo.time && (
+                              {(shiftInfo.entryTime || shiftInfo.departureTime) && (
                                 <span
                                   className={`inline-flex items-center gap-0.5 text-[9px] font-['JetBrains_Mono',monospace] px-1.5 py-0.5 rounded border shrink-0 normal-case ${
-                                    depInfo.past
+                                    shiftInfo.beforeEntry
+                                      ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                                      : shiftInfo.pastDeparture
                                       ? 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-700'
                                       : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
                                   }`}
                                 >
                                   <Clock className="w-2.5 h-2.5 shrink-0" />
-                                  {depInfo.past ? `Saiu ${depInfo.time}` : depInfo.time}
+                                  {shiftInfo.beforeEntry && shiftInfo.entryTime
+                                    ? `Entra ${shiftInfo.entryTime}`
+                                    : shiftInfo.pastDeparture && shiftInfo.departureTime
+                                    ? `Saiu ${shiftInfo.departureTime}`
+                                    : shiftInfo.entryTime && shiftInfo.departureTime
+                                    ? `${shiftInfo.entryTime}–${shiftInfo.departureTime}`
+                                    : shiftInfo.entryTime
+                                    ? `Ent. ${shiftInfo.entryTime}`
+                                    : `Saí. ${shiftInfo.departureTime}`}
                                 </span>
                               )}
                             </button>

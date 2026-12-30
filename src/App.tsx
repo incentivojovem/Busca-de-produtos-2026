@@ -1429,6 +1429,7 @@ export default function App() {
           smartClientSearch={
             currentUser?.isAdmin && !isOsintOnly
               ? ({
+                  products,
                   clients,
                   clientHeaders,
                   prodHeaders,
@@ -1990,6 +1991,7 @@ export default function App() {
                 smartClientSearch={
                   !isOsintOnly
                     ? ({
+                        products,
                         clients,
                         clientHeaders,
                         prodHeaders,

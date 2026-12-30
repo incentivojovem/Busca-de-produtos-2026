@@ -1352,6 +1352,7 @@ interface OrderControlStore {
   current: ServerOrderDay;
   history: ServerOrderHistoryEntry[];
   separators: string[];
+  separatorEntries: Record<string, string>;
   separatorDepartures: Record<string, string>;
   requests: ServerOrderSeparatorRequest[];
   shortageNotes: ServerOrderShortageNote[];
@@ -1698,6 +1699,7 @@ function buildOrderControlPayload(store: OrderControlStore, rolledOverFrom: stri
   return {
     data: store.current,
     separators: store.separators,
+    separatorEntries: store.separatorEntries || {},
     separatorDepartures: store.separatorDepartures || {},
     requests: reqSplit.currentItems,
     shortageNotes: noteSplit.currentItems,
@@ -1783,11 +1785,13 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
         })
       : [];
     const separators = sanitizeSeparatorsList(parsed?.separators);
+    const separatorEntries = sanitizeSeparatorDepartures(parsed?.separatorEntries);
     const separatorDepartures = sanitizeSeparatorDepartures(parsed?.separatorDepartures);
     const tempStore: OrderControlStore = {
       current,
       history,
       separators,
+      separatorEntries,
       separatorDepartures,
       requests: [],
       shortageNotes: []
@@ -1799,6 +1803,7 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
       current,
       history,
       separators,
+      separatorEntries,
       separatorDepartures,
       requests,
       shortageNotes
@@ -1816,6 +1821,7 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
       },
       history: [],
       separators: [],
+      separatorEntries: {},
       separatorDepartures: {},
       requests: [],
       shortageNotes: []
@@ -2144,13 +2150,14 @@ app.get('/api/order-control/stream', async (req: Request, res: Response) => {
   });
 });
 
-// Read saved separator names & fixed departure times
+// Read saved separator names, fixed entry times & fixed departure times
 app.get('/api/order-control/separators', async (_req: Request, res: Response) => {
   try {
     const result = await runWithOrderControlLock(() => ensureOrderRollover());
     return res.json({
       success: true,
       separators: result.store.separators,
+      separatorEntries: result.store.separatorEntries || {},
       separatorDepartures: result.store.separatorDepartures || {}
     });
   } catch {
@@ -2169,24 +2176,35 @@ app.post('/api/order-control/separators', async (req: Request, res: Response) =>
   if (!cleanName) {
     return res.status(400).json({ error: 'Informe o nome do separador.' });
   }
+  const entryTime = sanitizeSeparatorDepartureTime(req.body?.entryTime);
   const departureTime = sanitizeSeparatorDepartureTime(req.body?.departureTime);
 
   try {
     const result = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
       store.separators = sanitizeSeparatorsList([...store.separators, cleanName]);
+      const key = parseSeparatorQueueOrder(cleanName).displayName || cleanName;
+      const nextEntries = sanitizeSeparatorDepartures(store.separatorEntries);
+      if (entryTime) {
+        nextEntries[key] = entryTime;
+      }
+      store.separatorEntries = nextEntries;
       const nextDeps = sanitizeSeparatorDepartures(store.separatorDepartures);
       if (departureTime) {
-        const key = parseSeparatorQueueOrder(cleanName).displayName || cleanName;
         nextDeps[key] = departureTime;
       }
       store.separatorDepartures = nextDeps;
       await writeOrderStore(store);
-      return { separators: store.separators, separatorDepartures: store.separatorDepartures };
+      return {
+        separators: store.separators,
+        separatorEntries: store.separatorEntries,
+        separatorDepartures: store.separatorDepartures
+      };
     });
     return res.json({
       success: true,
       separators: result.separators,
+      separatorEntries: result.separatorEntries,
       separatorDepartures: result.separatorDepartures,
       added: cleanName
     });
@@ -2195,7 +2213,7 @@ app.post('/api/order-control/separators', async (req: Request, res: Response) =>
   }
 });
 
-// ADM-only replace saved separators list and/or fixed departure times
+// ADM-only replace saved separators list and/or fixed entry/departure times
 app.put('/api/order-control/separators', async (req: Request, res: Response) => {
   const authCheck = await verifyAdminRequest(req);
   if (!authCheck.ok) {
@@ -2208,17 +2226,27 @@ app.put('/api/order-control/separators', async (req: Request, res: Response) => 
       if (Array.isArray(req.body?.separators)) {
         store.separators = sanitizeSeparatorsList(req.body.separators);
       }
+      if (req.body?.separatorEntries && typeof req.body.separatorEntries === 'object') {
+        store.separatorEntries = sanitizeSeparatorDepartures(req.body.separatorEntries);
+      } else {
+        store.separatorEntries = sanitizeSeparatorDepartures(store.separatorEntries);
+      }
       if (req.body?.separatorDepartures && typeof req.body.separatorDepartures === 'object') {
         store.separatorDepartures = sanitizeSeparatorDepartures(req.body.separatorDepartures);
       } else {
         store.separatorDepartures = sanitizeSeparatorDepartures(store.separatorDepartures);
       }
       await writeOrderStore(store);
-      return { separators: store.separators, separatorDepartures: store.separatorDepartures };
+      return {
+        separators: store.separators,
+        separatorEntries: store.separatorEntries,
+        separatorDepartures: store.separatorDepartures
+      };
     });
     return res.json({
       success: true,
       separators: result.separators,
+      separatorEntries: result.separatorEntries,
       separatorDepartures: result.separatorDepartures
     });
   } catch {
@@ -2247,17 +2275,27 @@ app.delete('/api/order-control/separators', async (req: Request, res: Response) 
       const stillExists = store.separators.some(
         s => (parseSeparatorQueueOrder(s).displayName || s) === removedKey
       );
+      const nextEntries = sanitizeSeparatorDepartures(store.separatorEntries);
+      if (!stillExists && removedKey in nextEntries) {
+        delete nextEntries[removedKey];
+      }
+      store.separatorEntries = nextEntries;
       const nextDeps = sanitizeSeparatorDepartures(store.separatorDepartures);
       if (!stillExists && removedKey in nextDeps) {
         delete nextDeps[removedKey];
       }
       store.separatorDepartures = nextDeps;
       await writeOrderStore(store);
-      return { separators: store.separators, separatorDepartures: store.separatorDepartures };
+      return {
+        separators: store.separators,
+        separatorEntries: store.separatorEntries,
+        separatorDepartures: store.separatorDepartures
+      };
     });
     return res.json({
       success: true,
       separators: result.separators,
+      separatorEntries: result.separatorEntries,
       separatorDepartures: result.separatorDepartures
     });
   } catch {
