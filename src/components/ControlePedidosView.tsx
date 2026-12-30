@@ -4641,7 +4641,33 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
               <>
                 {/* Compact Mobile List for Public View (zero horizontal scrolling) */}
                 {!isAdmin && (
-                  <div className="md:hidden divide-y divide-slate-200/90 dark:divide-slate-800">
+                  <div className="md:hidden">
+                    <div
+                      role="row"
+                      className="flex items-stretch bg-slate-50 dark:bg-slate-950 border-b-2 border-slate-300 dark:border-slate-700 text-[8.5px] font-extrabold uppercase tracking-wide text-slate-700 dark:text-slate-200 select-none"
+                    >
+                      <div className="w-[26px] py-2 px-0.5 text-center border-r border-slate-200 dark:border-slate-800 shrink-0 flex items-center justify-center">
+                        PED.
+                      </div>
+                      <div className="w-[58px] py-2 px-0.5 text-center border-r border-slate-200 dark:border-slate-800 shrink-0 flex items-center justify-center">
+                        CÓDIGO
+                      </div>
+                      <div className="flex-1 min-w-0 py-2 px-1.5 text-left border-r border-slate-200 dark:border-slate-800 flex items-center">
+                        CLIENTE:
+                      </div>
+                      <div
+                        className="w-[24px] py-2 px-0.5 text-center border-r border-slate-200 dark:border-slate-800 shrink-0 flex items-center justify-center"
+                        title="Status de separação"
+                        aria-label="Status de separação"
+                      >
+                        <Check className="w-3 h-3 text-slate-400 dark:text-slate-500 stroke-[2.5]" />
+                      </div>
+                      <div className="w-[104px] py-2 px-1.5 text-left shrink-0 flex items-center">
+                        <span className="truncate">SEPARADOR:</span>
+                      </div>
+                    </div>
+
+                    <div className="divide-y divide-slate-200/90 dark:divide-slate-800">
                     {filteredRows.map(({ row, index }) => {
                       const isZebra = index % 2 === 0;
                       const isPriority = Boolean(row.prioridade);
@@ -4678,20 +4704,20 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                       return (
                         <div
                           key={`mobile-${row.pedido}`}
-                          className={`flex items-start gap-1.5 px-1.5 py-1.5 transition-colors ${
+                          className={`flex items-stretch min-h-[34px] transition-colors ${
                             isDigitando
-                              ? 'bg-orange-50/70 dark:bg-orange-950/20 border-l-3 border-l-orange-500/80'
+                              ? 'bg-orange-50/70 dark:bg-orange-950/20 border-l-[3px] border-l-orange-500/80'
                               : isPriority
-                              ? 'bg-red-50/85 dark:bg-red-950/35 border-l-3 border-l-red-600'
+                              ? 'bg-red-50/85 dark:bg-red-950/35 border-l-[3px] border-l-red-600'
                               : pendingReq
-                              ? 'bg-amber-50/60 dark:bg-amber-950/20 border-l-3 border-l-amber-400'
+                              ? 'bg-amber-50/60 dark:bg-amber-950/20 border-l-[3px] border-l-amber-400'
                               : isZebra
                               ? 'bg-slate-50/90 dark:bg-slate-800/40'
                               : 'bg-white dark:bg-slate-900'
                           }`}
                         >
                           <div
-                            className={`w-5 pt-0.5 text-center font-['JetBrains_Mono',monospace] tabular-nums font-bold text-[10px] shrink-0 select-none ${
+                            className={`w-[26px] py-1 px-0.5 border-r border-slate-200/80 dark:border-slate-800/80 flex items-center justify-center text-center font-['JetBrains_Mono',monospace] tabular-nums font-bold text-[10px] shrink-0 select-none ${
                               isDigitando
                                 ? 'text-orange-600 dark:text-orange-400 opacity-70'
                                 : isPriority
@@ -4704,129 +4730,92 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             {row.pedido}
                           </div>
 
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex items-stretch min-w-0">
-                              <div className="w-[58px] pr-1 mr-1.5 border-r border-slate-200/90 dark:border-slate-700/90 flex items-center justify-center text-center shrink-0">
-                                {hasCliente && splitCliente?.hasCode ? (
+                          <div className="w-[58px] py-1 px-0.5 border-r border-slate-200/80 dark:border-slate-800/80 flex items-center justify-center text-center shrink-0">
+                            {hasCliente && splitCliente?.hasCode ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
+                                title={
+                                  shortageNote
+                                    ? 'Observação de falta registrada — clique para editar'
+                                    : 'Clique no código para informar falta de itens'
+                                }
+                                aria-label={`Informar falta de itens no pedido ${row.pedido}`}
+                                className={`inline-flex items-center justify-center gap-0.5 max-w-full rounded px-0.5 py-0.5 font-['JetBrains_Mono',monospace] tabular-nums text-[9px] font-bold underline decoration-dotted underline-offset-2 transition cursor-pointer ${
+                                  shortageNote
+                                    ? 'bg-amber-100/90 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 decoration-amber-500'
+                                    : isDigitando
+                                    ? 'text-orange-600 dark:text-orange-400 opacity-70 decoration-orange-400 hover:bg-orange-100/70 dark:hover:bg-orange-950/50'
+                                    : isPriority
+                                    ? 'text-red-600 dark:text-red-400 decoration-red-400 hover:bg-red-100/70 dark:hover:bg-red-950/60'
+                                    : 'text-slate-800 dark:text-slate-100 decoration-slate-400 hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300'
+                                }`}
+                              >
+                                <span className="truncate">{splitCliente.code}</span>
+                                {shortageNote && (
+                                  <MessageSquareWarning className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                )}
+                              </button>
+                            ) : hasCliente && shortageNote ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
+                                title="Observação de falta registrada — clique para editar"
+                                aria-label={`Editar observação de falta do pedido ${row.pedido}`}
+                                className="inline-flex items-center justify-center w-4 h-4 rounded bg-amber-100/90 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 cursor-pointer"
+                              >
+                                <MessageSquareWarning className="w-2.5 h-2.5" />
+                              </button>
+                            ) : (
+                              <span className="text-[9.5px] text-slate-300 dark:text-slate-700 select-none">
+                                —
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="min-w-0 flex-1 py-1 px-1.5 border-r border-slate-200/80 dark:border-slate-800/80 flex flex-col justify-center gap-0.5">
+                            <span
+                              title={
+                                hasCliente &&
+                                (clienteNameRaw.length > maxClienteLen ||
+                                  (clientDuplicateSeqs[index] || 0) > 0)
+                                  ? row.cliente
+                                  : undefined
+                              }
+                              className={`block text-[9.5px] uppercase leading-tight break-words min-w-0 ${
+                                !hasCliente
+                                  ? 'text-slate-300 dark:text-slate-700 font-medium'
+                                  : isDigitando
+                                  ? 'font-bold text-orange-600 dark:text-orange-400 opacity-70'
+                                  : isPriority
+                                  ? 'font-extrabold text-red-600 dark:text-red-400'
+                                  : 'font-bold text-slate-900 dark:text-slate-100'
+                              }`}
+                            >
+                              {hasCliente && splitCliente ? (
+                                splitCliente.hasCode ? (
+                                  <span className="block break-words">{displayClienteName}</span>
+                                ) : (
                                   <button
                                     type="button"
                                     onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
                                     title={
                                       shortageNote
                                         ? 'Observação de falta registrada — clique para editar'
-                                        : 'Clique no código para informar falta de itens'
+                                        : 'Clique para informar falta de itens'
                                     }
-                                    aria-label={`Informar falta de itens no pedido ${row.pedido}`}
-                                    className={`inline-flex items-center justify-center gap-0.5 rounded px-0.5 py-0.5 font-['JetBrains_Mono',monospace] tabular-nums text-[9.5px] font-bold underline decoration-dotted underline-offset-2 transition cursor-pointer ${
-                                      shortageNote
-                                        ? 'bg-amber-100/90 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 decoration-amber-500'
-                                        : isDigitando
-                                        ? 'text-orange-600 dark:text-orange-400 opacity-70 decoration-orange-400 hover:bg-orange-100/70 dark:hover:bg-orange-950/50'
-                                        : isPriority
-                                        ? 'text-red-600 dark:text-red-400 decoration-red-400 hover:bg-red-100/70 dark:hover:bg-red-950/60'
-                                        : 'text-slate-800 dark:text-slate-100 decoration-slate-400 hover:bg-blue-100/80 dark:hover:bg-blue-950/60 hover:text-blue-700 dark:hover:text-blue-300'
-                                    }`}
+                                    className="inline-flex items-center gap-1 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer max-w-full"
                                   >
-                                    <span className="truncate">{splitCliente.code}</span>
-                                    {shortageNote && (
-                                      <MessageSquareWarning className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                                    )}
+                                    <span className="break-words">{displayClienteName}</span>
                                   </button>
-                                ) : hasCliente && shortageNote ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
-                                    title="Observação de falta registrada — clique para editar"
-                                    aria-label={`Editar observação de falta do pedido ${row.pedido}`}
-                                    className="inline-flex items-center justify-center w-4 h-4 rounded bg-amber-100/90 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 ring-1 ring-amber-300/80 dark:ring-amber-700/80 cursor-pointer"
-                                  >
-                                    <MessageSquareWarning className="w-2.5 h-2.5" />
-                                  </button>
-                                ) : (
-                                  <span className="text-[9.5px] text-slate-300 dark:text-slate-700 select-none">
-                                    —
-                                  </span>
-                                )}
-                              </div>
-
-                              <span
-                                title={
-                                  hasCliente &&
-                                  (clienteNameRaw.length > maxClienteLen ||
-                                    (clientDuplicateSeqs[index] || 0) > 0)
-                                    ? row.cliente
-                                    : undefined
-                                }
-                                className={`flex-1 text-[10px] uppercase leading-tight break-words min-w-0 self-center ${
-                                  !hasCliente
-                                    ? 'text-slate-300 dark:text-slate-700 font-medium'
-                                    : isDigitando
-                                    ? 'font-bold text-orange-600 dark:text-orange-400 opacity-70'
-                                    : isPriority
-                                    ? 'font-extrabold text-red-600 dark:text-red-400'
-                                    : 'font-bold text-slate-900 dark:text-slate-100'
-                                }`}
-                              >
-                                {hasCliente && splitCliente ? (
-                                  splitCliente.hasCode ? (
-                                    <span className="block break-words">{displayClienteName}</span>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleOpenShortageModal(row.pedido, row.cliente)}
-                                      title={
-                                        shortageNote
-                                          ? 'Observação de falta registrada — clique para editar'
-                                          : 'Clique para informar falta de itens'
-                                      }
-                                      className="inline-flex items-center gap-1 text-left uppercase underline decoration-dotted underline-offset-2 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer max-w-full"
-                                    >
-                                      <span className="break-words">{displayClienteName}</span>
-                                    </button>
-                                  )
-                                ) : (
-                                  '—'
-                                )}
-                              </span>
-                              <div className="w-5 pl-1 border-l border-slate-200/90 dark:border-slate-700/90 flex items-center justify-center shrink-0">
-                                {isSeparado ? (
-                                  <span
-                                    title={row.separador ? `Separado: ${row.separador}` : 'Pedido separado'}
-                                    aria-label="Pedido separado"
-                                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-emerald-500 text-white shrink-0"
-                                  >
-                                    <Check className="w-2 h-2 stroke-[3]" />
-                                  </span>
-                                ) : isInSeparation ? (
-                                  <span
-                                    title={`Em separação: ${row.separador}`}
-                                    aria-label="Pedido em separação"
-                                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-amber-500 text-white shrink-0"
-                                  >
-                                    <Loader2 className="w-2 h-2 motion-safe:animate-spin stroke-[2.75]" />
-                                  </span>
-                                ) : pendingReq ? (
-                                  <span
-                                    title={`Pendente: ${pendingReq.separador} (aguardando ADM)`}
-                                    aria-label="Solicitação de separação pendente"
-                                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-amber-500 text-white shrink-0"
-                                  >
-                                    <Clock className="w-2 h-2 stroke-[2.5]" />
-                                  </span>
-                                ) : isDigitando ? (
-                                  <span
-                                    title="Pedido em digitação (aguardando ADM liberar)"
-                                    aria-label="Pedido em digitação"
-                                    className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-orange-500/80 text-white shrink-0"
-                                  >
-                                    <Keyboard className="w-2 h-2 stroke-[2.5]" />
-                                  </span>
-                                ) : null}
-                              </div>
-                            </div>
+                                )
+                              ) : (
+                                '—'
+                              )}
+                            </span>
 
                             {(obsText || isPriority) && (
-                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[9px] leading-tight">
+                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[8.5px] leading-tight">
                                 {isPriority && (
                                   <span className="font-black uppercase tracking-wider text-red-600 dark:text-red-400 shrink-0">
                                     PRIO.
@@ -4841,11 +4830,47 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             )}
                           </div>
 
-                          <div className="shrink-0 max-w-[106px]">
+                          <div className="w-[24px] py-1 px-0.5 border-r border-slate-200/80 dark:border-slate-800/80 flex items-center justify-center shrink-0">
+                            {isSeparado ? (
+                              <span
+                                title={row.separador ? `Separado: ${row.separador}` : 'Pedido separado'}
+                                aria-label="Pedido separado"
+                                className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-emerald-500 text-white shrink-0"
+                              >
+                                <Check className="w-2 h-2 stroke-[3]" />
+                              </span>
+                            ) : isInSeparation ? (
+                              <span
+                                title={`Em separação: ${row.separador}`}
+                                aria-label="Pedido em separação"
+                                className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-amber-500 text-white shrink-0"
+                              >
+                                <Loader2 className="w-2 h-2 motion-safe:animate-spin stroke-[2.75]" />
+                              </span>
+                            ) : pendingReq ? (
+                              <span
+                                title={`Pendente: ${pendingReq.separador} (aguardando ADM)`}
+                                aria-label="Solicitação de separação pendente"
+                                className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-amber-500 text-white shrink-0"
+                              >
+                                <Clock className="w-2 h-2 stroke-[2.5]" />
+                              </span>
+                            ) : isDigitando ? (
+                              <span
+                                title="Pedido em digitação (aguardando ADM liberar)"
+                                aria-label="Pedido em digitação"
+                                className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full bg-orange-500/80 text-white shrink-0"
+                              >
+                                <Keyboard className="w-2 h-2 stroke-[2.5]" />
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="w-[104px] py-1 px-1.5 flex items-center justify-start text-left shrink-0 min-w-0">
                             {isDigitando && !row.separador.trim() ? (
                               <span
                                 title="Pedido em digitação — bloqueado para separação até o ADM liberar"
-                                className="h-7 max-w-full px-1.5 rounded-lg border border-dashed border-orange-300 dark:border-orange-700/80 bg-orange-50/80 dark:bg-orange-950/35 text-[8.5px] font-bold uppercase text-orange-600 dark:text-orange-400 opacity-75 inline-flex items-center gap-1 select-none"
+                                className="h-6 max-w-full px-1 rounded-md border border-dashed border-orange-300 dark:border-orange-700/80 bg-orange-50/80 dark:bg-orange-950/35 text-[8px] font-bold uppercase text-orange-600 dark:text-orange-400 opacity-75 inline-flex items-center gap-1 select-none"
                               >
                                 <Keyboard className="w-2.5 h-2.5 shrink-0" />
                                 <span className="truncate">Em digitação</span>
@@ -4874,7 +4899,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     ? `Pré-separador da fila (${queueSlot.position}º livre): ${queueSlot.separador}`
                                     : undefined
                                 }
-                                className={`h-7 max-w-full px-1.5 rounded-lg border text-[9.5px] inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-70 ${
+                                className={`h-6 w-full px-1 rounded-md border text-[9px] text-left inline-flex items-center justify-between gap-1 transition cursor-pointer disabled:opacity-70 ${
                                   pendingReq
                                     ? 'border-amber-300 dark:border-amber-700 bg-amber-100/80 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 font-extrabold uppercase'
                                     : openSepPicker?.index === index
@@ -4885,19 +4910,19 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                 }`}
                               >
                                 {pendingReq ? (
-                                  <>
+                                  <span className="inline-flex items-center gap-0.5 min-w-0">
                                     <Clock className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0" />
                                     <span className={`truncate ${reqColor?.text || ''}`}>
                                       {pendingReq.separador}
                                     </span>
-                                  </>
+                                  </span>
                                 ) : queueSlot ? (
                                   <span
                                     className={`inline-flex items-center gap-0.5 min-w-0 opacity-70 ${
                                       queueColor?.text || 'text-slate-600 dark:text-slate-400'
                                     }`}
                                   >
-                                    <span className="font-['JetBrains_Mono',monospace] text-[8.5px] font-black shrink-0">
+                                    <span className="font-['JetBrains_Mono',monospace] text-[8px] font-black shrink-0">
                                       {queueSlot.position}º
                                     </span>
                                     <span className="truncate">{queueSlot.separador}</span>
@@ -4919,7 +4944,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               </button>
                             ) : row.separador.trim() ? (
                               <span
-                                className={`inline-block max-w-[104px] truncate text-[9.5px] uppercase pt-0.5 ${
+                                title={row.separador}
+                                className={`block w-full truncate text-left text-[9.5px] leading-tight uppercase ${
                                   sepColor
                                     ? `${sepColor.text} font-extrabold`
                                     : 'text-slate-800 dark:text-slate-200 font-bold'
@@ -4930,11 +4956,11 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             ) : queueSlot ? (
                               <span
                                 title={`Pré-separador da fila (${queueSlot.position}º livre): ${queueSlot.separador}`}
-                                className={`inline-flex items-center gap-0.5 max-w-[106px] px-1 py-0.5 rounded border border-dashed border-current/35 text-[9px] font-extrabold uppercase opacity-70 ${
+                                className={`inline-flex items-center gap-0.5 max-w-full px-1 py-0.5 rounded border border-dashed border-current/35 text-[8.5px] font-extrabold uppercase opacity-70 ${
                                   queueColor?.text || 'text-slate-600 dark:text-slate-400'
                                 }`}
                               >
-                                <span className="font-['JetBrains_Mono',monospace] text-[8.5px] font-black shrink-0">
+                                <span className="font-['JetBrains_Mono',monospace] text-[8px] font-black shrink-0">
                                   {queueSlot.position}º
                                 </span>
                                 <span className="truncate">{queueSlot.separador}</span>
@@ -4944,6 +4970,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         </div>
                       );
                     })}
+                    </div>
                   </div>
                 )}
 
