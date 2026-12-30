@@ -722,30 +722,39 @@ export function computePreSeparatorQueue(
     if (resolved) busySet.add(resolved);
   }
 
-  for (const row of rows) {
+  // Track each separator's last assigned row index (FIFO/LRU fair rotation).
+  // Separators who have not separated yet stay at the front (index -1, ordered 1, 2, 3...),
+  // and anyone who finishes or is manually assigned moves behind those still waiting.
+  const baseOrderIndex = new Map<string, number>();
+  numberedSeparators.forEach((sep, idx) => {
+    baseOrderIndex.set(sep, idx);
+  });
+  const lastAssignedIndexMap = new Map<string, number>();
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
     const normSep = normalizeSeparatorName(row.separador);
     if (!normSep) continue;
     const resolved = resolveNumbered(normSep);
     if (!resolved) continue;
     lastAssignedSeparator = resolved;
+    lastAssignedIndexMap.set(resolved, i);
     if (!row.separado) {
       busySet.add(resolved);
     }
   }
 
-  const startIdx = lastAssignedSeparator
-    ? (numberedSeparators.indexOf(lastAssignedSeparator) + 1) % numberedSeparators.length
-    : 0;
-
-  const circularOrder: string[] = [];
-  for (let i = 0; i < numberedSeparators.length; i++) {
-    circularOrder.push(numberedSeparators[(startIdx + i) % numberedSeparators.length]);
-  }
-
   // Only eligible (within entry/departure shift window & not currently busy) separators enter the queue.
+  // Order: never assigned (-1) first in 1, 2, 3... order, then least-recently-assigned first.
   // When only 1 separator remains available, queue naturally contains just that 1.
-  const queue = circularOrder
+  const queue = numberedSeparators
     .filter(sep => !offShiftSet.has(sep) && !busySet.has(sep))
+    .sort((a, b) => {
+      const lastA = lastAssignedIndexMap.has(a) ? lastAssignedIndexMap.get(a)! : -1;
+      const lastB = lastAssignedIndexMap.has(b) ? lastAssignedIndexMap.get(b)! : -1;
+      if (lastA !== lastB) return lastA - lastB;
+      return (baseOrderIndex.get(a) ?? 0) - (baseOrderIndex.get(b) ?? 0);
+    })
     .slice(0, PRE_SEPARATOR_QUEUE_LIMIT);
 
   const queueEntries: PreSeparatorQueueEntry[] = [];
@@ -1253,33 +1262,42 @@ export async function fetchCurrentOrderControl(options?: {
               archivedShortageNotes
             });
 
-            // Safety recovery: if the local Express server started with an empty sheet (e.g. missing .data file)
-            // check Firestore for a populated sheet for the same day before accepting a blank response.
-            if (!hasDailyOrderContent(normalized)) {
-              try {
-                const fsSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
-                if (fsSnap.exists()) {
-                  const fsRaw = fsSnap.data() as Partial<DailyOrderControlData>;
-                  const fsKey = String(fsRaw?.dateKey || '').trim();
-                  const fsRows = normalizeDailyOrderRows(fsRaw?.rows);
-                  const fsNota = String(fsRaw?.notaAnterior ?? '');
-                  if (fsKey === normalized.dateKey && hasDailyOrderContent({ notaAnterior: fsNota, rows: fsRows })) {
-                    normalized.notaAnterior = fsNota;
-                    normalized.rows = fsRows;
-                    normalized.updatedAt = String(fsRaw?.updatedAt || normalized.updatedAt);
-                    if (fsRaw?.updatedBy) normalized.updatedBy = String(fsRaw.updatedBy);
-                    if (fsRaw?.status === 'aberto' || fsRaw?.status === 'concluido') {
-                      normalized.status = fsRaw.status;
+            // Safety recovery: if the local Express server started with an empty or stale/partial sheet
+            // (e.g. missing or outdated .data file), check Firestore for a more complete sheet for the same day.
+            try {
+              const fsSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
+              if (fsSnap.exists()) {
+                const fsRaw = fsSnap.data() as Partial<DailyOrderControlData>;
+                const fsKey = String(fsRaw?.dateKey || '').trim();
+                const fsRows = normalizeDailyOrderRows(fsRaw?.rows);
+                const fsNota = String(fsRaw?.notaAnterior ?? '');
+                const fsHasContent = hasDailyOrderContent({ notaAnterior: fsNota, rows: fsRows });
+                const serverHasContent = hasDailyOrderContent(normalized);
+                const fsFilled = countFilledDailyOrderRows(fsRows);
+                const serverFilled = countFilledDailyOrderRows(normalized.rows);
+                const fsUpdatedAt = String(fsRaw?.updatedAt || '');
+                const shouldRecoverFromFirestore =
+                  fsKey === normalized.dateKey &&
+                  fsHasContent &&
+                  (!serverHasContent ||
+                    (fsFilled > serverFilled && fsUpdatedAt >= normalized.updatedAt));
+                if (shouldRecoverFromFirestore) {
+                  normalized.notaAnterior = fsNota;
+                  normalized.rows = fsRows;
+                  normalized.updatedAt = fsUpdatedAt || normalized.updatedAt;
+                  if (fsRaw?.updatedBy) normalized.updatedBy = String(fsRaw.updatedBy);
+                  if (fsRaw?.status === 'aberto' || fsRaw?.status === 'concluido') {
+                    normalized.status = fsRaw.status;
+                  }
+                  // Also recover Firestore requests/shortage notes/separators if server returned none
+                  if (!requests || requests.length === 0) {
+                    const fsReqs = await fetchFirestoreRequestsForDate(fsKey).catch(() => []);
+                    if (fsReqs.length > 0) {
+                      requests = fsReqs;
+                      saveLocalRequests(requests, fsKey);
+                      memSet(MEM_ORDER_REQUESTS_KEY, requests, CACHE_TTL.ORDER_CONTROL_MS);
                     }
-                    // Also recover Firestore requests/shortage notes/separators if server returned none
-                    if (!requests || requests.length === 0) {
-                      const fsReqs = await fetchFirestoreRequestsForDate(fsKey).catch(() => []);
-                      if (fsReqs.length > 0) {
-                        requests = fsReqs;
-                        saveLocalRequests(requests, fsKey);
-                        memSet(MEM_ORDER_REQUESTS_KEY, requests, CACHE_TTL.ORDER_CONTROL_MS);
-                      }
-                    }
+                  }
                     if (!shortageNotes || shortageNotes.length === 0) {
                       const fsNotes = await fetchFirestoreShortageNotesForDate(fsKey).catch(() => []);
                       if (fsNotes.length > 0) {
@@ -1335,11 +1353,10 @@ export async function fetchCurrentOrderControl(options?: {
                         }).catch(() => undefined);
                       }
                     }
-                  }
                 }
-              } catch {
-                // Non-blocking fallback if Firestore cannot be reached
               }
+            } catch {
+              // Non-blocking fallback if Firestore cannot be reached
             }
 
             saveLocalCurrent(normalized);
@@ -1697,6 +1714,46 @@ export async function saveCurrentOrderControl(payload: {
     }
   }
 
+  const hasExplicitClearInPatch = (p?: OrderControlPatch): boolean => {
+    if (!p) return false;
+    const ops: OrderControlPatchOp[] = p.type === 'batch' ? p.ops : [p];
+    return ops.some(op => {
+      if (op.type === 'clear_row') return true;
+      if (op.type === 'nota' && !String(op.notaAnterior ?? '').trim()) return true;
+      if (op.type === 'row') {
+        if ('cliente' in op.fields && !String(op.fields.cliente ?? '').trim()) return true;
+        if ('separador' in op.fields && !String(op.fields.separador ?? '').trim()) return true;
+        if ('obs' in op.fields && !String(op.fields.obs ?? '').trim()) return true;
+      }
+      return false;
+    });
+  };
+  const isOrderRowEmpty = (r?: DailyOrderRow): boolean =>
+    !r || (!r.cliente.trim() && !r.separador.trim() && !String(r.obs ?? '').trim());
+  const normalizedPayloadRows = normalizeDailyOrderRows(payload.rows);
+  const payloadFilledCount = countFilledDailyOrderRows(normalizedPayloadRows);
+  const explicitClearPatch = hasExplicitClearInPatch(payload.patch);
+
+  // Guard against a stale/restarted server returning a wiped or partial sheet after a non-clear patch
+  let serverDroppedData = false;
+  if (serverSaved && payload.patch && !explicitClearPatch && payloadHasContent) {
+    const serverFilledCount = countFilledDailyOrderRows(serverSaved.rows);
+    const ops: OrderControlPatchOp[] =
+      payload.patch.type === 'batch' ? payload.patch.ops : [payload.patch];
+    const lostPatchedRow = ops.some(
+      op =>
+        op.type === 'row' &&
+        op.index >= 0 &&
+        op.index < normalizedPayloadRows.length &&
+        !isOrderRowEmpty(normalizedPayloadRows[op.index]) &&
+        isOrderRowEmpty(serverSaved!.rows[op.index])
+    );
+    if (serverFilledCount < payloadFilledCount || lostPatchedRow) {
+      serverDroppedData = true;
+      serverSaved = null;
+    }
+  }
+
   const todayKey = getSaoPauloDateKey();
   const updaterEmail = auth.currentUser?.email ? String(auth.currentUser.email) : '';
   let effectiveData: DailyOrderControlData;
@@ -1704,36 +1761,60 @@ export async function saveCurrentOrderControl(payload: {
   if (serverSaved) {
     effectiveData = serverSaved;
   } else if (payload.patch) {
-    let baseData: DailyOrderControlData = {
+    const clientBaseData: DailyOrderControlData = {
       dateKey: todayKey,
       dateLabel: formatPtBrDateFromKey(todayKey),
       notaAnterior: String(payload.notaAnterior ?? '').toUpperCase(),
-      rows: normalizeDailyOrderRows(payload.rows),
+      rows: normalizedPayloadRows,
       updatedAt: new Date().toISOString(),
       ...(updaterEmail ? { updatedBy: updaterEmail } : {}),
       ...(payload.status === 'aberto' || payload.status === 'concluido'
         ? { status: payload.status }
         : {})
     };
-    try {
-      const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
-      if (snap.exists()) {
-        const raw = snap.data() as Partial<DailyOrderControlData>;
-        if (String(raw?.dateKey || '') === todayKey) {
-          baseData = {
-            dateKey: todayKey,
-            dateLabel: String(raw?.dateLabel || formatPtBrDateFromKey(todayKey)),
-            notaAnterior: String(raw?.notaAnterior ?? ''),
-            rows: normalizeDailyOrderRows(raw?.rows),
-            updatedAt: String(raw?.updatedAt || new Date().toISOString()),
-            ...(raw?.status === 'aberto' || raw?.status === 'concluido'
-              ? { status: raw.status }
-              : {})
-          };
+    let baseData: DailyOrderControlData = clientBaseData;
+    if (!serverDroppedData) {
+      try {
+        const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, CURRENT_DOC_ID));
+        if (snap.exists()) {
+          const raw = snap.data() as Partial<DailyOrderControlData>;
+          if (String(raw?.dateKey || '') === todayKey) {
+            const fsBase: DailyOrderControlData = {
+              dateKey: todayKey,
+              dateLabel: String(raw?.dateLabel || formatPtBrDateFromKey(todayKey)),
+              notaAnterior: String(raw?.notaAnterior ?? ''),
+              rows: normalizeDailyOrderRows(raw?.rows),
+              updatedAt: String(raw?.updatedAt || new Date().toISOString()),
+              ...(raw?.status === 'aberto' || raw?.status === 'concluido'
+                ? { status: raw.status }
+                : {})
+            };
+            // Only prefer Firestore as patch base if it is populated and not missing rows present in client
+            if (
+              hasDailyOrderContent(fsBase) &&
+              (explicitClearPatch || countFilledDailyOrderRows(fsBase.rows) >= payloadFilledCount)
+            ) {
+              const ops: OrderControlPatchOp[] =
+                payload.patch.type === 'batch' ? payload.patch.ops : [payload.patch];
+              const hydratedRows = fsBase.rows.map((row, idx) => {
+                const targetedByFlagPatch = ops.some(op => op.type === 'row' && op.index === idx);
+                if (
+                  targetedByFlagPatch &&
+                  !explicitClearPatch &&
+                  isOrderRowEmpty(row) &&
+                  !isOrderRowEmpty(normalizedPayloadRows[idx])
+                ) {
+                  return { ...normalizedPayloadRows[idx] };
+                }
+                return row;
+              });
+              baseData = { ...fsBase, rows: hydratedRows };
+            }
+          }
         }
+      } catch {
+        // fall back to payload base
       }
-    } catch {
-      // fall back to payload base
     }
     const patched = applyOrderControlPatch(baseData, payload.patch);
     effectiveData = {
@@ -1741,12 +1822,28 @@ export async function saveCurrentOrderControl(payload: {
       updatedAt: new Date().toISOString(),
       ...(updaterEmail ? { updatedBy: updaterEmail } : {})
     };
+    // Re-hydrate the stale Express server with the full reconciled sheet so subsequent edits stay in sync
+    if (serverDroppedData) {
+      void tryProxyFetch('/api/order-control', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          dateKey: effectiveData.dateKey,
+          notaAnterior: effectiveData.notaAnterior,
+          rows: effectiveData.rows,
+          ...(effectiveData.status ? { status: effectiveData.status } : {})
+        })
+      }).catch(() => undefined);
+    }
   } else {
     effectiveData = {
       dateKey: todayKey,
       dateLabel: formatPtBrDateFromKey(todayKey),
       notaAnterior: String(payload.notaAnterior ?? '').toUpperCase(),
-      rows: normalizeDailyOrderRows(payload.rows),
+      rows: normalizedPayloadRows,
       updatedAt: new Date().toISOString(),
       ...(updaterEmail ? { updatedBy: updaterEmail } : {}),
       ...(payload.status === 'aberto' || payload.status === 'concluido'

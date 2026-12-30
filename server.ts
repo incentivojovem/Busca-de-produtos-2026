@@ -2823,36 +2823,98 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
         };
       }
 
-      if (patch && typeof patch === 'object' && typeof patch.type === 'string') {
-        const nextRows = store.current.rows.map(r => ({ ...r }));
-        let nextNota = store.current.notaAnterior;
-        let nextStatus = store.current.status;
-
-        if (patch.type === 'row' && Number.isInteger(patch.index) && patch.index >= 0 && patch.index < nextRows.length && patch.fields && typeof patch.fields === 'object') {
-          const target = { ...nextRows[patch.index] };
-          if ('cliente' in patch.fields) {
-            target.cliente = String(patch.fields.cliente ?? '').slice(0, 140).toUpperCase();
+      const hasExplicitClearOp = (p: any): boolean => {
+        if (!p || typeof p !== 'object') return false;
+        const ops = p.type === 'batch' && Array.isArray(p.ops) ? p.ops : [p];
+        return ops.some((op: any) => {
+          if (!op || typeof op !== 'object') return false;
+          if (op.type === 'clear_row') return true;
+          if (op.type === 'nota' && !String(op.notaAnterior ?? '').trim()) return true;
+          if (op.type === 'row' && op.fields && typeof op.fields === 'object') {
+            if ('cliente' in op.fields && !String(op.fields.cliente ?? '').trim()) return true;
+            if ('separador' in op.fields && !String(op.fields.separador ?? '').trim()) return true;
+            if ('obs' in op.fields && !String(op.fields.obs ?? '').trim()) return true;
           }
-          if ('separador' in patch.fields) {
-            const nextSep = String(patch.fields.separador ?? '').slice(0, 80).toUpperCase();
+          return false;
+        });
+      };
+
+      const incomingRows = Array.isArray(rows) ? sanitizeOrderRows(rows) : null;
+      const incomingNota = String(notaAnterior ?? '').slice(0, 120).toUpperCase();
+      const isRowEmpty = (r?: ServerOrderRow) =>
+        !r ||
+        (!r.cliente.trim() && !r.separador.trim() && !String(r.obs ?? '').trim());
+
+      if (patch && typeof patch === 'object' && typeof patch.type === 'string') {
+        const serverHasContent = hasOrderDayContent(store.current);
+        const incomingHasContent = Boolean(
+          incomingRows &&
+            hasOrderDayContent({
+              ...store.current,
+              notaAnterior: incomingNota,
+              rows: incomingRows
+            })
+        );
+        const explicitClear = hasExplicitClearOp(patch);
+
+        // If the local server store is blank (e.g. restarted without .data file)
+        // while the client has populated same-day rows, hydrate from the client first
+        // so applying a single-row patch (like marking separado=true) never wipes client data.
+        let nextRows =
+          !serverHasContent && incomingHasContent && incomingRows
+            ? incomingRows.map(r => ({ ...r }))
+            : store.current.rows.map(r => ({ ...r }));
+        let nextNota =
+          !serverHasContent && incomingHasContent ? incomingNota : store.current.notaAnterior;
+        let nextStatus =
+          !serverHasContent && incomingHasContent
+            ? sanitizeSheetStatus(req.body?.status) ?? store.current.status
+            : store.current.status;
+
+        const applyRowPatchOp = (idx: number, fields: Record<string, any>) => {
+          const target = { ...nextRows[idx] };
+          // Recover row base fields from client payload if server row is unexpectedly empty
+          // and this patch is toggling a flag (separado/prioridade/digitando) rather than clearing text.
+          const isTextClear =
+            ('cliente' in fields && !String(fields.cliente ?? '').trim()) ||
+            ('separador' in fields && !String(fields.separador ?? '').trim()) ||
+            ('obs' in fields && !String(fields.obs ?? '').trim());
+          if (!isTextClear && isRowEmpty(target) && incomingRows && !isRowEmpty(incomingRows[idx])) {
+            const clientRow = incomingRows[idx];
+            target.cliente = clientRow.cliente;
+            target.separador = clientRow.separador;
+            target.obs = clientRow.obs;
+            target.prioridade = Boolean(clientRow.prioridade);
+            target.digitando = Boolean(clientRow.digitando);
+            target.separado = Boolean(clientRow.separado);
+          }
+          if ('cliente' in fields) {
+            target.cliente = String(fields.cliente ?? '').slice(0, 140).toUpperCase();
+          }
+          if ('separador' in fields) {
+            const nextSep = String(fields.separador ?? '').slice(0, 80).toUpperCase();
             target.separador = nextSep;
-            if (!nextSep.trim() && !('separado' in patch.fields)) {
+            if (!nextSep.trim() && !('separado' in fields)) {
               target.separado = false;
             }
           }
-          if ('obs' in patch.fields) {
-            target.obs = String(patch.fields.obs ?? '').slice(0, 120).toUpperCase();
+          if ('obs' in fields) {
+            target.obs = String(fields.obs ?? '').slice(0, 120).toUpperCase();
           }
-          if ('prioridade' in patch.fields) {
-            target.prioridade = Boolean(patch.fields.prioridade);
+          if ('prioridade' in fields) {
+            target.prioridade = Boolean(fields.prioridade);
           }
-          if ('separado' in patch.fields) {
-            target.separado = Boolean(patch.fields.separado);
+          if ('separado' in fields) {
+            target.separado = Boolean(fields.separado);
           }
-          if ('digitando' in patch.fields) {
-            target.digitando = Boolean(patch.fields.digitando);
+          if ('digitando' in fields) {
+            target.digitando = Boolean(fields.digitando);
           }
-          nextRows[patch.index] = target;
+          nextRows[idx] = target;
+        };
+
+        if (patch.type === 'row' && Number.isInteger(patch.index) && patch.index >= 0 && patch.index < nextRows.length && patch.fields && typeof patch.fields === 'object') {
+          applyRowPatchOp(patch.index, patch.fields);
         } else if (patch.type === 'clear_row' && Number.isInteger(patch.index) && patch.index >= 0 && patch.index < nextRows.length) {
           nextRows[patch.index] = {
             pedido: patch.index + 1,
@@ -2871,30 +2933,7 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
           for (const op of patch.ops) {
             if (!op || typeof op !== 'object') continue;
             if (op.type === 'row' && Number.isInteger(op.index) && op.index >= 0 && op.index < nextRows.length && op.fields && typeof op.fields === 'object') {
-              const target = { ...nextRows[op.index] };
-              if ('cliente' in op.fields) {
-                target.cliente = String(op.fields.cliente ?? '').slice(0, 140).toUpperCase();
-              }
-              if ('separador' in op.fields) {
-                const nextSep = String(op.fields.separador ?? '').slice(0, 80).toUpperCase();
-                target.separador = nextSep;
-                if (!nextSep.trim() && !('separado' in op.fields)) {
-                  target.separado = false;
-                }
-              }
-              if ('obs' in op.fields) {
-                target.obs = String(op.fields.obs ?? '').slice(0, 120).toUpperCase();
-              }
-              if ('prioridade' in op.fields) {
-                target.prioridade = Boolean(op.fields.prioridade);
-              }
-              if ('separado' in op.fields) {
-                target.separado = Boolean(op.fields.separado);
-              }
-              if ('digitando' in op.fields) {
-                target.digitando = Boolean(op.fields.digitando);
-              }
-              nextRows[op.index] = target;
+              applyRowPatchOp(op.index, op.fields);
             } else if (op.type === 'clear_row' && Number.isInteger(op.index) && op.index >= 0 && op.index < nextRows.length) {
               nextRows[op.index] = {
                 pedido: op.index + 1,
@@ -2913,7 +2952,7 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
           }
         }
 
-        store.current = {
+        const candidate: ServerOrderDay = {
           dateKey: todayKey,
           dateLabel: formatPtBrDateFromKey(todayKey),
           notaAnterior: nextNota,
@@ -2922,9 +2961,21 @@ app.put('/api/order-control', async (req: Request, res: Response) => {
           updatedBy: authCheck.email,
           ...(nextStatus ? { status: nextStatus } : {})
         };
+
+        if (!explicitClear && !hasOrderDayContent(candidate) && (serverHasContent || incomingHasContent)) {
+          return {
+            conflictEmptyOverwrite: true as const,
+            filledCount: Math.max(
+              countFilledOrderRows(store.current.rows),
+              incomingRows ? countFilledOrderRows(incomingRows) : 0
+            )
+          };
+        }
+
+        store.current = candidate;
       } else {
-        const nextRows = sanitizeOrderRows(rows);
-        const nextNota = String(notaAnterior ?? '').slice(0, 120).toUpperCase();
+        const nextRows = incomingRows || sanitizeOrderRows(rows);
+        const nextNota = incomingNota;
         const incomingHasContent = hasOrderDayContent({
           ...store.current,
           notaAnterior: nextNota,

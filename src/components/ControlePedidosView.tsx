@@ -455,16 +455,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       const current = latestDataRef.current;
       const isInitialSnapshot = !hasLoadedRemoteRef.current;
       const isNewerDay = Boolean(incoming.dateKey && current?.dateKey && incoming.dateKey !== current.dateKey);
-      // Never let a blank SSE snapshot from an uninitialized local server wipe out a populated same-day sheet in memory
-      if (
-        source === 'sse' &&
-        !rolledOverFrom &&
-        !isNewerDay &&
-        current &&
-        hasDailyOrderContent(current) &&
-        !hasDailyOrderContent(incoming)
-      ) {
-        return;
+      // Never let a blank or older partial SSE snapshot from an uninitialized local server wipe out a populated same-day sheet in memory
+      if (source === 'sse' && !rolledOverFrom && !isNewerDay && current && hasDailyOrderContent(current)) {
+        if (!hasDailyOrderContent(incoming)) {
+          return;
+        }
+        if (
+          (savingRef.current || dirtyRef.current || pendingOpsRef.current.length > 0) &&
+          countFilledDailyOrderRows(incoming.rows) < countFilledDailyOrderRows(current.rows)
+        ) {
+          return;
+        }
       }
       const isNewerTs =
         isInitialSnapshot ||
@@ -782,6 +783,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       setSaveState('saving');
       setErrorMessage(null);
 
+      let saveSucceeded = false;
       try {
         const res = await saveCurrentOrderControl({
           dateKey: dataToSave.dateKey,
@@ -791,6 +793,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           patch
         });
 
+        saveSucceeded = true;
         if (res.conflictRollover) {
           pendingOpsRef.current = [];
           dirtyRef.current = false;
@@ -819,12 +822,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           onToast?.('Lista de Controle de Pedidos salva.');
         }
       } catch (err: any) {
+        const msg = err?.message || 'Erro ao salvar alterações.';
         setSaveState('error');
-        setErrorMessage(err?.message || 'Erro ao salvar alterações.');
+        setErrorMessage(msg);
+        onToast?.(msg);
       } finally {
         savingRef.current = false;
         setSaving(false);
-        if (flushAfterSaveRef.current && pendingOpsRef.current.length > 0) {
+        if (saveSucceeded && flushAfterSaveRef.current && pendingOpsRef.current.length > 0) {
           flushAfterSaveRef.current = false;
           const nextOps = pendingOpsRef.current;
           pendingOpsRef.current = [];
