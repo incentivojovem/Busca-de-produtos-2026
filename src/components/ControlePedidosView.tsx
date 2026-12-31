@@ -85,6 +85,7 @@ import {
   formatSeparatorWithNumber,
   compareSeparatorsByQueueOrder,
   computePreSeparatorQueue,
+  autoAssignQueueToRows,
   getSaoPauloCurrentMinutes,
   getSeparatorShiftStatus,
   sanitizeSeparatorDepartureTime,
@@ -361,10 +362,36 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const sepDropdownRef = useRef<HTMLDivElement | null>(null);
   const codeDropdownRef = useRef<HTMLDivElement | null>(null);
   const codeAppliedRef = useRef(false);
+  const sepFocusValueRef = useRef<Record<number, string>>({});
+  const savedSeparatorsRef = useRef<string[]>(savedSeparators);
+  const separatorEntriesRef = useRef<Record<string, string>>(separatorEntries);
+  const separatorDeparturesRef = useRef<Record<string, string>>(separatorDepartures);
+  const blockedSeparatorsRef = useRef<string[]>(blockedSeparators);
+  const separatorRequestsRef = useRef<OrderSeparatorRequest[]>(separatorRequests);
 
   useEffect(() => {
     latestDataRef.current = orderData;
   }, [orderData]);
+
+  useEffect(() => {
+    savedSeparatorsRef.current = savedSeparators;
+  }, [savedSeparators]);
+
+  useEffect(() => {
+    separatorEntriesRef.current = separatorEntries;
+  }, [separatorEntries]);
+
+  useEffect(() => {
+    separatorDeparturesRef.current = separatorDepartures;
+  }, [separatorDepartures]);
+
+  useEffect(() => {
+    blockedSeparatorsRef.current = blockedSeparators;
+  }, [blockedSeparators]);
+
+  useEffect(() => {
+    separatorRequestsRef.current = separatorRequests;
+  }, [separatorRequests]);
 
   useEffect(() => {
     displayedDataRef.current = displayedOrderData;
@@ -936,6 +963,53 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     [isAdmin, enqueuePatchOp, flushPendingOps]
   );
 
+  const runAutoQueueAssign = useCallback(
+    (
+      baseRows: DailyOrderRow[],
+      options?: {
+        excludeRowIndices?: number[];
+        blockedOverride?: string[];
+        immediate?: boolean;
+      }
+    ) => {
+      if (!isAdmin) return { rows: baseRows, assignments: [] as Array<{ index: number; pedido: number; separador: string }> };
+      const result = autoAssignQueueToRows(
+        baseRows,
+        savedSeparatorsRef.current,
+        separatorRequestsRef.current,
+        {
+          separatorEntries: separatorEntriesRef.current,
+          separatorDepartures: separatorDeparturesRef.current,
+          blockedSeparators: options?.blockedOverride ?? blockedSeparatorsRef.current,
+          nowMinutes: getSaoPauloCurrentMinutes(),
+          excludeRowIndices: options?.excludeRowIndices
+        }
+      );
+      if (result.changedIndices.length > 0) {
+        const updated: DailyOrderControlData = {
+          ...latestDataRef.current,
+          rows: result.rows
+        };
+        latestDataRef.current = updated;
+        setOrderData(updated);
+        for (const a of result.assignments) {
+          enqueuePatchOp({
+            type: 'row',
+            index: a.index,
+            fields: { separador: a.separador, separado: false }
+          });
+        }
+        dirtyRef.current = true;
+        setSaveState('dirty');
+      }
+      if (options?.immediate && pendingOpsRef.current.length > 0) {
+        void flushPendingOps(false);
+      }
+      return { rows: result.rows, assignments: result.assignments };
+    },
+    [isAdmin, enqueuePatchOp, flushPendingOps]
+  );
+
   const handleNotaChange = (val: string) => {
     if (!isAdmin) return;
     const upper = val.toUpperCase();
@@ -943,6 +1017,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       ...latestDataRef.current,
       notaAnterior: upper
     };
+    latestDataRef.current = updated;
     setOrderData(updated);
     schedulePatchSave({ type: 'nota', notaAnterior: upper }, false);
   };
@@ -966,6 +1041,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       ...latestDataRef.current,
       rows: nextRows
     };
+    latestDataRef.current = updated;
     setOrderData(updated);
     schedulePatchSave(
       {
@@ -991,6 +1067,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       ...latestDataRef.current,
       rows: nextRows
     };
+    latestDataRef.current = updated;
     setOrderData(updated);
     schedulePatchSave({ type: 'row', index, fields: { prioridade: checked } }, true);
   };
@@ -1011,8 +1088,24 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       ...latestDataRef.current,
       rows: nextRows
     };
+    latestDataRef.current = updated;
     setOrderData(updated);
-    schedulePatchSave({ type: 'row', index, fields: { separado: checked } }, true);
+    enqueuePatchOp({ type: 'row', index, fields: { separado: checked } });
+    dirtyRef.current = true;
+    setSaveState('dirty');
+    if (checked) {
+      const assigned = runAutoQueueAssign(nextRows, { immediate: true });
+      if (assigned.assignments.length > 0) {
+        const first = assigned.assignments[0];
+        onToast?.(
+          assigned.assignments.length === 1
+            ? `Fila automática: Pedido Nº ${first.pedido} → ${first.separador}.`
+            : `Fila automática: ${assigned.assignments.length} pedidos atribuídos.`
+        );
+      }
+    } else {
+      void flushPendingOps(false);
+    }
   };
 
   const handleRowDigitandoToggle = (index: number, checked: boolean) => {
@@ -1028,10 +1121,23 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       ...latestDataRef.current,
       rows: nextRows
     };
+    latestDataRef.current = updated;
     setOrderData(updated);
-    schedulePatchSave({ type: 'row', index, fields: { digitando: checked } }, true);
+    enqueuePatchOp({ type: 'row', index, fields: { digitando: checked } });
+    dirtyRef.current = true;
+    setSaveState('dirty');
     if (!checked) {
-      onToast?.(`Pedido Nº ${targetRow.pedido} liberado para separação.`);
+      const assigned = runAutoQueueAssign(nextRows, { immediate: true });
+      const selfAssign = assigned.assignments.find(a => a.index === index);
+      if (selfAssign) {
+        onToast?.(
+          `Pedido Nº ${targetRow.pedido} liberado e atribuído a ${selfAssign.separador}.`
+        );
+      } else {
+        onToast?.(`Pedido Nº ${targetRow.pedido} liberado para separação.`);
+      }
+    } else {
+      void flushPendingOps(false);
     }
   };
 
@@ -1053,10 +1159,14 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       ...latestDataRef.current,
       rows: nextRows
     };
+    latestDataRef.current = updated;
     setOrderData(updated);
     setSeparatorRequests(prev => prev.filter(r => !(r.status === 'pendente' && r.pedido === targetRow.pedido)));
     setShortageNotes(prev => prev.filter(n => n.pedido !== targetRow.pedido));
-    schedulePatchSave({ type: 'clear_row', index }, true);
+    enqueuePatchOp({ type: 'clear_row', index });
+    dirtyRef.current = true;
+    setSaveState('dirty');
+    runAutoQueueAssign(nextRows, { excludeRowIndices: [index], immediate: true });
     onToast?.(`Linha ${targetRow.pedido} limpa para lançamento manual.`);
     requestAnimationFrame(() => {
       focusClientRow(index);
@@ -1230,17 +1340,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         ...latestDataRef.current,
         rows: nextRows
       };
+      latestDataRef.current = updated;
       setOrderData(updated);
       setFocusedCodeRowIndex(null);
       setCodePickerPos(null);
       setCodeDraft('');
-      schedulePatchSave({ type: 'row', index, fields: { cliente: entry.formatted } }, true);
+      enqueuePatchOp({ type: 'row', index, fields: { cliente: entry.formatted } });
+      dirtyRef.current = true;
+      setSaveState('dirty');
+      const assigned = runAutoQueueAssign(nextRows, { immediate: true });
+      const selfAssign = assigned.assignments.find(a => a.index === index);
       if (options?.showToast) {
-        onToast?.(
-          entry.code
-            ? `Pedido ${targetRow.pedido}: ${entry.code} - ${entry.name}`
-            : `Pedido ${targetRow.pedido}: ${entry.name}`
-        );
+        const baseMsg = entry.code
+          ? `Pedido ${targetRow.pedido}: ${entry.code} - ${entry.name}`
+          : `Pedido ${targetRow.pedido}: ${entry.name}`;
+        onToast?.(selfAssign ? `${baseMsg} → ${selfAssign.separador}` : baseMsg);
       }
       if (options?.advanceNext && index + 1 < nextRows.length) {
         requestAnimationFrame(() => {
@@ -1248,7 +1362,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         });
       }
     },
-    [isAdmin, schedulePatchSave, onToast, focusCodeRow]
+    [isAdmin, enqueuePatchOp, runAutoQueueAssign, onToast, focusCodeRow]
   );
 
   const commitManualCodeValue = useCallback(
@@ -1278,6 +1392,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         ...latestDataRef.current,
         rows: nextRows
       };
+      latestDataRef.current = updated;
       setOrderData(updated);
       schedulePatchSave({ type: 'row', index, fields: { cliente: nextCliente } }, true);
     },
@@ -1467,6 +1582,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         ...latestDataRef.current,
         rows: nextRows
       };
+      latestDataRef.current = updated;
       setOrderData(updated);
       if (upper.trim()) {
         const pedidoNum = nextRows[index].pedido;
@@ -1474,18 +1590,34 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           prev.filter(r => !(r.status === 'pendente' && r.pedido === pedidoNum))
         );
       }
-      schedulePatchSave(
-        {
-          type: 'row',
-          index,
-          fields: resetSeparado ? { separador: upper, separado: false } : { separador: upper }
-        },
-        true
-      );
+      enqueuePatchOp({
+        type: 'row',
+        index,
+        fields: resetSeparado ? { separador: upper, separado: false } : { separador: upper }
+      });
+      dirtyRef.current = true;
+      setSaveState('dirty');
+      const changedSep = nextSep !== prevSep;
+      if (changedSep && prevSep) {
+        const assigned = runAutoQueueAssign(nextRows, {
+          excludeRowIndices: !nextSep ? [index] : undefined,
+          immediate: true
+        });
+        if (assigned.assignments.length > 0) {
+          const first = assigned.assignments[0];
+          onToast?.(
+            assigned.assignments.length === 1
+              ? `Fila automática: Pedido Nº ${first.pedido} → ${first.separador}.`
+              : `Fila automática: ${assigned.assignments.length} pedidos atribuídos.`
+          );
+        }
+      } else {
+        void flushPendingOps(false);
+      }
       setOpenSepPicker(null);
       setSepFilterActive(false);
     },
-    [isAdmin, schedulePatchSave]
+    [isAdmin, enqueuePatchOp, runAutoQueueAssign, flushPendingOps, onToast]
   );
 
   const handlePublicRequestSeparator = useCallback(
@@ -1517,6 +1649,10 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         onToast?.('Escolha um nome válido da lista criada pelo administrador.');
         return;
       }
+      if (isSeparatorBlocked(cleanSep, blockedSeparators)) {
+        onToast?.('Este separador está bloqueado pelo administrador no momento.');
+        return;
+      }
       setRequestingPedido(targetRow.pedido);
       try {
         const res = await requestOrderSeparation({
@@ -1539,7 +1675,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         setRequestingPedido(null);
       }
     },
-    [isAdmin, savedSeparators, onToast]
+    [isAdmin, savedSeparators, blockedSeparators, onToast]
   );
 
   const handlePublicCancelRequest = useCallback(
@@ -1857,12 +1993,21 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     setSavingBlockedKey(key);
     try {
       const saved = await saveBlockedSeparators(nextBlocked);
+      blockedSeparatorsRef.current = saved;
       setBlockedSeparators(saved);
-      onToast?.(
-        currentlyBlocked
-          ? `Separador "${parsed.displayName}" desbloqueado e liberado na fila.`
-          : `Separador "${parsed.displayName}" bloqueado e removido da fila.`
-      );
+      if (currentlyBlocked) {
+        const assigned = runAutoQueueAssign(latestDataRef.current.rows, {
+          blockedOverride: saved,
+          immediate: true
+        });
+        onToast?.(
+          assigned.assignments.length > 0
+            ? `Separador "${parsed.displayName}" desbloqueado e atribuído automaticamente (${assigned.assignments.length} pedido(s)).`
+            : `Separador "${parsed.displayName}" desbloqueado e liberado na fila.`
+        );
+      } else {
+        onToast?.(`Separador "${parsed.displayName}" bloqueado e removido da fila.`);
+      }
     } catch (err: any) {
       onToast?.(err?.message || 'Não foi possível alterar o bloqueio do separador.');
     } finally {
@@ -2871,10 +3016,12 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
 
   const pickerOptions = useMemo(() => {
     if (!openSepPicker) return [];
-    if (!sepFilterActive || !activePickerValue) return savedSeparators;
-    const filtered = savedSeparators.filter(s => s.includes(activePickerValue));
-    return filtered;
-  }, [openSepPicker, sepFilterActive, activePickerValue, savedSeparators]);
+    const base = isAdmin
+      ? savedSeparators
+      : savedSeparators.filter(s => !isSeparatorBlocked(s, blockedSeparators));
+    if (!sepFilterActive || !activePickerValue) return base;
+    return base.filter(s => s.includes(activePickerValue));
+  }, [openSepPicker, isAdmin, sepFilterActive, activePickerValue, savedSeparators, blockedSeparators]);
 
   const canQuickSaveTyped = useMemo(() => {
     if (!isAdmin || !openSepPicker || !activePickerValue) return false;
@@ -4332,6 +4479,51 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
               </div>
             </div>
 
+            {/* Live Pre-Separator Queue Bar (always shows the next 2 free separators regardless of table filter) */}
+            {preSeparatorQueueData.numberedSeparators.length > 0 && (
+              <div
+                className={`border-b border-slate-200 dark:border-slate-800 bg-blue-50/45 dark:bg-blue-950/20 flex flex-wrap items-center gap-1.5 sm:gap-2 ${
+                  isAdmin ? 'px-2.5 sm:px-3.5 py-1.5' : 'px-3 sm:px-6 py-2'
+                }`}
+              >
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300 shrink-0">
+                  Próximos da fila:
+                </span>
+                {preSeparatorQueueData.queue.length > 0 ? (
+                  preSeparatorQueueData.queue.map((qName, idx) => {
+                    const qColor = getSeparatorColor(qName);
+                    return (
+                      <span
+                        key={qName}
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold uppercase shadow-xs"
+                      >
+                        <span className="font-['JetBrains_Mono',monospace] text-[10px] font-black text-blue-600 dark:text-blue-400">
+                          {idx + 1}º
+                        </span>
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${qColor?.dot || 'bg-slate-400'}`}
+                          aria-hidden="true"
+                        />
+                        <span className={`truncate max-w-[160px] ${qColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
+                          {qName}
+                        </span>
+                      </span>
+                    );
+                  })
+                ) : (
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    {preSeparatorQueueData.activeSeparators.length === 0
+                      ? preSeparatorQueueData.blockedSeparators.length > 0 &&
+                        preSeparatorQueueData.notStartedSeparators.length === 0 &&
+                        preSeparatorQueueData.departedSeparators.length === 0
+                        ? 'Todos os separadores da fila estão bloqueados.'
+                        : 'Nenhum separador ativo no horário do turno.'
+                      : 'Todos os separadores ativos estão em separação no momento.'}
+                  </span>
+                )}
+              </div>
+            )}
+
             {/* ADM Notice when an archived sheet is still Em aberto for the public */}
             {isAdmin && activeOpenHistory && (
               <div className="px-4 sm:px-6 py-2.5 border-b border-amber-200 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
@@ -5379,7 +5571,17 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           setFocusedClientRowIndex(prev =>
                                             prev === index ? null : prev
                                           );
-                                          if (pendingOpsRef.current.length > 0) {
+                                          const currentRow = latestDataRef.current.rows[index];
+                                          if (
+                                            currentRow &&
+                                            currentRow.cliente.trim() &&
+                                            !currentRow.separador.trim() &&
+                                            !currentRow.digitando
+                                          ) {
+                                            runAutoQueueAssign(latestDataRef.current.rows, {
+                                              immediate: true
+                                            });
+                                          } else if (pendingOpsRef.current.length > 0) {
                                             void flushPendingOps(false);
                                           }
                                         }}
@@ -5649,9 +5851,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                     <>
                                       {!row.separador.trim() && queueSlot && (
                                         <div
-                                          className={`pointer-events-none absolute inset-y-0 left-2 ${
-                                            queueSlot.isFilledWaiting ? 'right-14' : 'right-6'
-                                          } flex items-center gap-1 min-w-0 overflow-hidden opacity-70 ${
+                                          className={`pointer-events-none absolute inset-y-0 left-2 right-6 flex items-center gap-1 min-w-0 overflow-hidden opacity-70 ${
                                             queueColor?.text || 'text-slate-600 dark:text-slate-400'
                                           }`}
                                         >
@@ -5672,9 +5872,26 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                         aria-label={`Separador pedido ${row.pedido}`}
                                         value={row.separador}
                                         onClick={e => openSeparatorDropdown(index, e.currentTarget)}
-                                        onFocus={e => openSeparatorDropdown(index, e.currentTarget)}
+                                        onFocus={e => {
+                                          sepFocusValueRef.current[index] = normalizeSeparatorName(
+                                            latestDataRef.current.rows[index]?.separador ?? ''
+                                          );
+                                          openSeparatorDropdown(index, e.currentTarget);
+                                        }}
                                         onBlur={() => {
-                                          if (pendingOpsRef.current.length > 0) void flushPendingOps(false);
+                                          const prevSep = sepFocusValueRef.current[index] ?? '';
+                                          delete sepFocusValueRef.current[index];
+                                          const curSep = normalizeSeparatorName(
+                                            latestDataRef.current.rows[index]?.separador ?? ''
+                                          );
+                                          if (curSep !== prevSep && prevSep) {
+                                            runAutoQueueAssign(latestDataRef.current.rows, {
+                                              excludeRowIndices: [index],
+                                              immediate: true
+                                            });
+                                          } else if (pendingOpsRef.current.length > 0) {
+                                            void flushPendingOps(false);
+                                          }
                                         }}
                                         onChange={e => {
                                           handleRowFieldChange(index, 'separador', e.target.value);
@@ -5707,22 +5924,6 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                           className="absolute right-5 z-[2] h-4 px-1.5 rounded bg-orange-500 hover:bg-orange-600 text-white text-[8.5px] font-black uppercase tracking-tight cursor-pointer transition"
                                         >
                                           Liberar
-                                        </button>
-                                      )}
-                                      {!isDigitando && !row.separador.trim() && queueSlot && queueSlot.isFilledWaiting && (
-                                        <button
-                                          type="button"
-                                          tabIndex={-1}
-                                          onMouseDown={e => e.preventDefault()}
-                                          onClick={e => {
-                                            e.stopPropagation();
-                                            handleSelectSavedSeparator(index, queueSlot.separador);
-                                          }}
-                                          title={`Aplicar próximo da fila: ${queueSlot.separador}`}
-                                          aria-label={`Aplicar ${queueSlot.separador} no pedido ${row.pedido}`}
-                                          className="absolute right-5 z-[2] h-4 px-1 rounded bg-blue-600 hover:bg-blue-700 text-white text-[8.5px] font-black uppercase tracking-tight cursor-pointer transition"
-                                        >
-                                          Usar
                                         </button>
                                       )}
                                       <button

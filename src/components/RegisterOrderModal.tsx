@@ -71,10 +71,12 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const sepWrapRef = useRef<HTMLDivElement | null>(null);
   const priorityObsRef = useRef<HTMLInputElement | null>(null);
+  const userClearedSepRef = useRef(false);
 
   useEffect(() => {
     if (!target) return;
     let active = true;
+    userClearedSepRef.current = false;
     setSeparador('');
     setPrioridade(false);
     setDigitando(false);
@@ -229,13 +231,17 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
     e.preventDefault();
     if (submitting || isFull) return;
 
+    const effectiveSep = digitando
+      ? ''
+      : separador.trim() || (!userClearedSepRef.current ? preSeparatorQueue.queue[0] || '' : '');
+
     setSubmitting(true);
     setError(null);
     try {
       const res = await registerClientInOrderControl({
         code: target.code,
         name: target.name,
-        separador: digitando ? '' : separador,
+        separador: effectiveSep,
         prioridade,
         digitando,
         obs: prioridade ? obs.trim() : ''
@@ -336,6 +342,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    userClearedSepRef.current = true;
                     setSeparador('');
                     setSepFilterActive(false);
                   }}
@@ -366,6 +373,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
                       key={qName}
                       type="button"
                       onClick={() => {
+                        userClearedSepRef.current = false;
                         setSeparador(qName);
                         setSepFilterActive(false);
                         setShowSepDropdown(false);
@@ -401,7 +409,9 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
                   setShowSepDropdown(true);
                 }}
                 onChange={e => {
-                  setSeparador(e.target.value.toUpperCase());
+                  const val = e.target.value.toUpperCase();
+                  if (val.trim()) userClearedSepRef.current = false;
+                  setSeparador(val);
                   setSepFilterActive(true);
                   setShowSepDropdown(true);
                 }}
@@ -447,6 +457,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
                           aria-selected={isSelected}
                           onMouseDown={e => e.preventDefault()}
                           onClick={() => {
+                            userClearedSepRef.current = false;
                             setSeparador(sep);
                             setSepFilterActive(false);
                             setShowSepDropdown(false);

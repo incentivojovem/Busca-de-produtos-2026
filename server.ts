@@ -2424,6 +2424,13 @@ app.post('/api/order-control/separator-request', async (req: Request, res: Respo
           error: 'Escolha apenas um nome de separador cadastrado pelo administrador.'
         };
       }
+      const sepKey = parseSeparatorQueueOrder(rawSep).displayName || rawSep;
+      if (sanitizeBlockedSeparatorsList(store.blockedSeparators).includes(sepKey)) {
+        return {
+          errorStatus: 403 as const,
+          error: 'Este separador está bloqueado pelo administrador no momento.'
+        };
+      }
 
       let targetRows = store.current.rows;
       let targetDateKey = store.current.dateKey;

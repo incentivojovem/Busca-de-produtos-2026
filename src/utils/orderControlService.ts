@@ -747,7 +747,7 @@ export function computePreSeparatorQueue(
     if (!norm) return null;
     if (numberedSet.has(norm)) return norm;
     const parsed = parseSeparatorQueueEntry(norm);
-    if (parsed.orderNumber === null && uniqueDisplayNameMap.has(parsed.displayName)) {
+    if (parsed.displayName && uniqueDisplayNameMap.has(parsed.displayName)) {
       return uniqueDisplayNameMap.get(parsed.displayName) || null;
     }
     return null;
@@ -853,6 +853,67 @@ export function computePreSeparatorQueue(
     queue,
     queueEntries,
     lastAssignedSeparator
+  };
+}
+
+export function autoAssignQueueToRows(
+  rows: DailyOrderRow[],
+  savedSeparators: string[],
+  pendingRequests: OrderSeparatorRequest[] = [],
+  options?: {
+    separatorEntries?: Record<string, string>;
+    separatorDepartures?: Record<string, string>;
+    blockedSeparators?: string[];
+    nowMinutes?: number | null;
+    excludeRowIndices?: number[];
+  }
+): { rows: DailyOrderRow[]; changedIndices: number[]; assignments: Array<{ index: number; pedido: number; separador: string }> } {
+  const excludedSet = new Set(options?.excludeRowIndices || []);
+  const pendingPedidoSet = new Set<number>();
+  for (const reqItem of pendingRequests) {
+    if (reqItem.status !== 'pendente') continue;
+    const row = rows[reqItem.pedido - 1];
+    if (!row || !row.cliente.trim() || row.separador.trim()) continue;
+    pendingPedidoSet.add(reqItem.pedido);
+  }
+
+  let nextRows = rows.map(r => ({ ...r }));
+  const changedIndices: number[] = [];
+  const assignments: Array<{ index: number; pedido: number; separador: string }> = [];
+
+  for (let pass = 0; pass < nextRows.length; pass++) {
+    const q = computePreSeparatorQueue(nextRows, savedSeparators, pendingRequests, options);
+    const nextSep = q.queue[0];
+    if (!nextSep) break;
+
+    const targetIdx = nextRows.findIndex(
+      (r, idx) =>
+        !excludedSet.has(idx) &&
+        r.cliente.trim() !== '' &&
+        r.separador.trim() === '' &&
+        !r.digitando &&
+        !r.separado &&
+        !pendingPedidoSet.has(r.pedido)
+    );
+    if (targetIdx === -1) break;
+
+    nextRows[targetIdx] = {
+      ...nextRows[targetIdx],
+      separador: nextSep,
+      separado: false
+    };
+    changedIndices.push(targetIdx);
+    assignments.push({
+      index: targetIdx,
+      pedido: nextRows[targetIdx].pedido,
+      separador: nextSep
+    });
+  }
+
+  return {
+    rows: changedIndices.length > 0 ? nextRows : rows,
+    changedIndices,
+    assignments
   };
 }
 
@@ -3604,6 +3665,7 @@ export async function requestOrderSeparation(payload: {
     const msg = String(err?.message || '');
     if (
       msg.includes('cadastrado pelo administrador') ||
+      msg.includes('bloqueado') ||
       msg.includes('já foi separado') ||
       msg.includes('em digitação') ||
       msg.includes('não possui cliente') ||
