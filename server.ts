@@ -1354,6 +1354,7 @@ interface OrderControlStore {
   separators: string[];
   separatorEntries: Record<string, string>;
   separatorDepartures: Record<string, string>;
+  blockedSeparators: string[];
   requests: ServerOrderSeparatorRequest[];
   shortageNotes: ServerOrderShortageNote[];
 }
@@ -1489,6 +1490,21 @@ function sanitizeSeparatorDepartures(raw: unknown): Record<string, string> {
     if (count >= 200) break;
   }
   return result;
+}
+
+function sanitizeBlockedSeparatorsList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    const parsedKey = parseSeparatorQueueOrder(item);
+    const key = normalizeSeparatorName(parsedKey.displayName || item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(key);
+    if (result.length >= 200) break;
+  }
+  return result.sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }));
 }
 
 function makeOrderRequestId(dateKey: string, pedido: number): string {
@@ -1701,6 +1717,7 @@ function buildOrderControlPayload(store: OrderControlStore, rolledOverFrom: stri
     separators: store.separators,
     separatorEntries: store.separatorEntries || {},
     separatorDepartures: store.separatorDepartures || {},
+    blockedSeparators: sanitizeBlockedSeparatorsList(store.blockedSeparators),
     requests: reqSplit.currentItems,
     shortageNotes: noteSplit.currentItems,
     latestArchived,
@@ -1787,12 +1804,14 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
     const separators = sanitizeSeparatorsList(parsed?.separators);
     const separatorEntries = sanitizeSeparatorDepartures(parsed?.separatorEntries);
     const separatorDepartures = sanitizeSeparatorDepartures(parsed?.separatorDepartures);
+    const blockedSeparators = sanitizeBlockedSeparatorsList(parsed?.blockedSeparators);
     const tempStore: OrderControlStore = {
       current,
       history,
       separators,
       separatorEntries,
       separatorDepartures,
+      blockedSeparators,
       requests: [],
       shortageNotes: []
     };
@@ -1805,6 +1824,7 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
       separators,
       separatorEntries,
       separatorDepartures,
+      blockedSeparators,
       requests,
       shortageNotes
     };
@@ -1823,6 +1843,7 @@ async function readOrderStoreRaw(): Promise<OrderControlStore> {
       separators: [],
       separatorEntries: {},
       separatorDepartures: {},
+      blockedSeparators: [],
       requests: [],
       shortageNotes: []
     };
@@ -1835,10 +1856,34 @@ type OrderControlSseClient = { id: number; res: Response };
 let orderControlSseNextId = 1;
 const orderControlSseClients = new Set<OrderControlSseClient>();
 
-function broadcastOrderControlUpdate(store: OrderControlStore, rolledOverFrom: string | null = null): void {
+type OrderBroadcastOptions = {
+  omitEmptySeparators?: boolean;
+  omitEmptyEntries?: boolean;
+  omitEmptyDepartures?: boolean;
+  omitEmptyBlocked?: boolean;
+};
+
+function broadcastOrderControlUpdate(
+  store: OrderControlStore,
+  rolledOverFrom: string | null = null,
+  options?: OrderBroadcastOptions
+): void {
   if (orderControlSseClients.size === 0) return;
-  const payload = JSON.stringify(buildOrderControlPayload(store, rolledOverFrom));
-  const chunk = `event: update\ndata: ${payload}\n\n`;
+  const fullPayload = buildOrderControlPayload(store, rolledOverFrom);
+  const payloadObj: Record<string, unknown> = { ...fullPayload };
+  if (options?.omitEmptySeparators && store.separators.length === 0) {
+    delete payloadObj.separators;
+  }
+  if (options?.omitEmptyEntries && Object.keys(store.separatorEntries || {}).length === 0) {
+    delete payloadObj.separatorEntries;
+  }
+  if (options?.omitEmptyDepartures && Object.keys(store.separatorDepartures || {}).length === 0) {
+    delete payloadObj.separatorDepartures;
+  }
+  if (options?.omitEmptyBlocked && sanitizeBlockedSeparatorsList(store.blockedSeparators).length === 0) {
+    delete payloadObj.blockedSeparators;
+  }
+  const chunk = `event: update\ndata: ${JSON.stringify(payloadObj)}\n\n`;
   for (const client of orderControlSseClients) {
     try {
       client.res.write(chunk);
@@ -1848,13 +1893,17 @@ function broadcastOrderControlUpdate(store: OrderControlStore, rolledOverFrom: s
   }
 }
 
-async function writeOrderStore(store: OrderControlStore, rolledOverFrom: string | null = null): Promise<void> {
+async function writeOrderStore(
+  store: OrderControlStore,
+  rolledOverFrom: string | null = null,
+  broadcastOptions?: OrderBroadcastOptions
+): Promise<void> {
   await fs.mkdir(ORDER_CONTROL_DIR, { recursive: true });
   const tmpFile = `${ORDER_CONTROL_FILE}.tmp-${Date.now()}`;
   await fs.writeFile(tmpFile, JSON.stringify(store, null, 2), 'utf-8');
   await fs.rename(tmpFile, ORDER_CONTROL_FILE);
   orderStoreMemCache = { store, loadedAt: Date.now() };
-  broadcastOrderControlUpdate(store, rolledOverFrom);
+  broadcastOrderControlUpdate(store, rolledOverFrom, broadcastOptions);
 }
 
 async function ensureOrderRollover(): Promise<{ store: OrderControlStore; rolledOverFrom: string | null }> {
@@ -2158,7 +2207,8 @@ app.get('/api/order-control/separators', async (_req: Request, res: Response) =>
       success: true,
       separators: result.store.separators,
       separatorEntries: result.store.separatorEntries || {},
-      separatorDepartures: result.store.separatorDepartures || {}
+      separatorDepartures: result.store.separatorDepartures || {},
+      blockedSeparators: sanitizeBlockedSeparatorsList(result.store.blockedSeparators)
     });
   } catch {
     return res.status(500).json({ error: 'Falha ao carregar separadores.' });
@@ -2194,11 +2244,13 @@ app.post('/api/order-control/separators', async (req: Request, res: Response) =>
         nextDeps[key] = departureTime;
       }
       store.separatorDepartures = nextDeps;
+      store.blockedSeparators = sanitizeBlockedSeparatorsList(store.blockedSeparators);
       await writeOrderStore(store);
       return {
         separators: store.separators,
         separatorEntries: store.separatorEntries,
-        separatorDepartures: store.separatorDepartures
+        separatorDepartures: store.separatorDepartures,
+        blockedSeparators: store.blockedSeparators
       };
     });
     return res.json({
@@ -2206,6 +2258,7 @@ app.post('/api/order-control/separators', async (req: Request, res: Response) =>
       separators: result.separators,
       separatorEntries: result.separatorEntries,
       separatorDepartures: result.separatorDepartures,
+      blockedSeparators: result.blockedSeparators,
       added: cleanName
     });
   } catch {
@@ -2220,34 +2273,59 @@ app.put('/api/order-control/separators', async (req: Request, res: Response) => 
     return res.status(authCheck.status).json({ error: authCheck.error });
   }
 
+  const hasSeparators = Array.isArray(req.body?.separators);
+  const hasEntries = Boolean(req.body?.separatorEntries && typeof req.body.separatorEntries === 'object');
+  const hasDepartures = Boolean(
+    req.body?.separatorDepartures && typeof req.body.separatorDepartures === 'object'
+  );
+  const hasBlocked = Array.isArray(req.body?.blockedSeparators);
+
   try {
     const result = await runWithOrderControlLock(async () => {
       const { store } = await ensureOrderRollover();
-      if (Array.isArray(req.body?.separators)) {
+      if (hasSeparators) {
         store.separators = sanitizeSeparatorsList(req.body.separators);
       }
-      if (req.body?.separatorEntries && typeof req.body.separatorEntries === 'object') {
+      if (hasEntries) {
         store.separatorEntries = sanitizeSeparatorDepartures(req.body.separatorEntries);
       } else {
         store.separatorEntries = sanitizeSeparatorDepartures(store.separatorEntries);
       }
-      if (req.body?.separatorDepartures && typeof req.body.separatorDepartures === 'object') {
+      if (hasDepartures) {
         store.separatorDepartures = sanitizeSeparatorDepartures(req.body.separatorDepartures);
       } else {
         store.separatorDepartures = sanitizeSeparatorDepartures(store.separatorDepartures);
       }
-      await writeOrderStore(store);
+      if (hasBlocked) {
+        store.blockedSeparators = sanitizeBlockedSeparatorsList(req.body.blockedSeparators);
+      } else {
+        store.blockedSeparators = sanitizeBlockedSeparatorsList(store.blockedSeparators);
+      }
+      await writeOrderStore(store, null, {
+        omitEmptySeparators: !hasSeparators,
+        omitEmptyEntries: !hasEntries,
+        omitEmptyDepartures: !hasDepartures,
+        omitEmptyBlocked: !hasBlocked
+      });
       return {
         separators: store.separators,
         separatorEntries: store.separatorEntries,
-        separatorDepartures: store.separatorDepartures
+        separatorDepartures: store.separatorDepartures,
+        blockedSeparators: store.blockedSeparators
       };
     });
     return res.json({
       success: true,
-      separators: result.separators,
-      separatorEntries: result.separatorEntries,
-      separatorDepartures: result.separatorDepartures
+      ...(hasSeparators || result.separators.length > 0 ? { separators: result.separators } : {}),
+      ...(hasEntries || Object.keys(result.separatorEntries).length > 0
+        ? { separatorEntries: result.separatorEntries }
+        : {}),
+      ...(hasDepartures || Object.keys(result.separatorDepartures).length > 0
+        ? { separatorDepartures: result.separatorDepartures }
+        : {}),
+      ...(hasBlocked || result.blockedSeparators.length > 0
+        ? { blockedSeparators: result.blockedSeparators }
+        : {})
     });
   } catch {
     return res.status(500).json({ error: 'Falha ao atualizar lista de separadores.' });
@@ -2285,18 +2363,24 @@ app.delete('/api/order-control/separators', async (req: Request, res: Response) 
         delete nextDeps[removedKey];
       }
       store.separatorDepartures = nextDeps;
+      const nextBlocked = sanitizeBlockedSeparatorsList(store.blockedSeparators).filter(
+        k => stillExists || k !== removedKey
+      );
+      store.blockedSeparators = nextBlocked;
       await writeOrderStore(store);
       return {
         separators: store.separators,
         separatorEntries: store.separatorEntries,
-        separatorDepartures: store.separatorDepartures
+        separatorDepartures: store.separatorDepartures,
+        blockedSeparators: store.blockedSeparators
       };
     });
     return res.json({
       success: true,
       separators: result.separators,
       separatorEntries: result.separatorEntries,
-      separatorDepartures: result.separatorDepartures
+      separatorDepartures: result.separatorDepartures,
+      blockedSeparators: result.blockedSeparators
     });
   } catch {
     return res.status(500).json({ error: 'Falha ao remover separador.' });

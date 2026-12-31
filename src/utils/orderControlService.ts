@@ -39,6 +39,7 @@ const LOCAL_HISTORY_KEY = 'sf_order_control_history_v1';
 const LOCAL_SEPARATORS_KEY = 'sf_order_control_separators_v1';
 const LOCAL_ENTRIES_KEY = 'sf_order_control_sep_entries_v1';
 const LOCAL_DEPARTURES_KEY = 'sf_order_control_sep_departures_v1';
+const LOCAL_BLOCKED_KEY = 'sf_order_control_sep_blocked_v1';
 const LOCAL_REQUESTS_KEY = 'sf_order_control_requests_v1';
 const LOCAL_SHORTAGE_NOTES_KEY = 'sf_order_control_shortage_notes_v1';
 const LOCAL_PUBLIC_ARCHIVED_KEY = 'sf_order_control_public_archived_v1';
@@ -47,6 +48,7 @@ const MEM_ORDER_HISTORY_KEY = 'order_control_history_v1';
 const MEM_ORDER_SEPARATORS_KEY = 'order_control_separators_v1';
 const MEM_ORDER_ENTRIES_KEY = 'order_control_sep_entries_v1';
 const MEM_ORDER_DEPARTURES_KEY = 'order_control_sep_departures_v1';
+const MEM_ORDER_BLOCKED_KEY = 'order_control_sep_blocked_v1';
 const MEM_ORDER_REQUESTS_KEY = 'order_control_requests_v1';
 const MEM_ORDER_SHORTAGE_NOTES_KEY = 'order_control_shortage_notes_v1';
 const BROADCAST_CHANNEL_NAME = 'sf_order_control_sync_v1';
@@ -72,6 +74,7 @@ function notifyOrderControlBroadcast(payload: {
   separators?: string[];
   separatorEntries?: Record<string, string>;
   separatorDepartures?: Record<string, string>;
+  blockedSeparators?: string[];
   requests?: OrderSeparatorRequest[];
   shortageNotes?: OrderShortageNote[];
   latestArchived?: DailyOrderHistoryRecord | null;
@@ -366,6 +369,7 @@ interface OrderCurrentMemCache {
   separators?: string[];
   separatorEntries?: Record<string, string>;
   separatorDepartures?: Record<string, string>;
+  blockedSeparators?: string[];
   requests?: OrderSeparatorRequest[];
   shortageNotes?: OrderShortageNote[];
   latestArchived?: DailyOrderHistoryRecord | null;
@@ -392,6 +396,11 @@ function writeMemCurrentPreservingMeta(patch: Partial<OrderCurrentMemCache> & { 
         patch.separatorDepartures ??
         prev?.separatorDepartures ??
         memGet<Record<string, string>>(MEM_ORDER_DEPARTURES_KEY) ??
+        undefined,
+      blockedSeparators:
+        patch.blockedSeparators ??
+        prev?.blockedSeparators ??
+        memGet<string[]>(MEM_ORDER_BLOCKED_KEY) ??
         undefined,
       requests: patch.requests ?? prev?.requests ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
       shortageNotes:
@@ -622,11 +631,38 @@ export function getSeparatorShiftStatus(
   };
 }
 
+export function sanitizeBlockedSeparatorsList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    const parsedKey = parseSeparatorQueueEntry(item);
+    const key = normalizeSeparatorName(parsedKey.displayName || item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(key);
+    if (result.length >= 200) break;
+  }
+  return result.sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }));
+}
+
+export function isSeparatorBlocked(
+  rawNameOrDisplayName: string,
+  blockedSeparators?: string[]
+): boolean {
+  if (!blockedSeparators || blockedSeparators.length === 0) return false;
+  const parsed = parseSeparatorQueueEntry(rawNameOrDisplayName);
+  const key = parsed.displayName || normalizeSeparatorName(rawNameOrDisplayName);
+  if (!key) return false;
+  return blockedSeparators.includes(key);
+}
+
 export interface PreSeparatorQueueResult {
   numberedSeparators: string[];
   activeSeparators: string[];
   notStartedSeparators: string[];
   departedSeparators: string[];
+  blockedSeparators: string[];
   busySeparators: string[];
   queue: string[];
   queueEntries: PreSeparatorQueueEntry[];
@@ -642,6 +678,7 @@ export function computePreSeparatorQueue(
   options?: {
     separatorEntries?: Record<string, string>;
     separatorDepartures?: Record<string, string>;
+    blockedSeparators?: string[];
     nowMinutes?: number | null;
   }
 ): PreSeparatorQueueResult {
@@ -656,6 +693,7 @@ export function computePreSeparatorQueue(
       activeSeparators: [],
       notStartedSeparators: [],
       departedSeparators: [],
+      blockedSeparators: [],
       busySeparators: [],
       queue: [],
       queueEntries: [],
@@ -665,11 +703,19 @@ export function computePreSeparatorQueue(
 
   const entries = options?.separatorEntries;
   const departures = options?.separatorDepartures;
+  const blockedKeySet = new Set(sanitizeBlockedSeparatorsList(options?.blockedSeparators));
   const nowMinutes = options?.nowMinutes ?? null;
   const notStartedSeparators: string[] = [];
   const departedSeparators: string[] = [];
+  const blockedList: string[] = [];
   const activeSeparators: string[] = [];
   for (const sep of numberedSeparators) {
+    const parsedSep = parseSeparatorQueueEntry(sep);
+    const sepKey = parsedSep.displayName || sep;
+    if (blockedKeySet.has(sepKey)) {
+      blockedList.push(sep);
+      continue;
+    }
     const shift = getSeparatorShiftStatus(sep, { entries, departures, nowMinutes });
     if (shift.beforeEntry) {
       notStartedSeparators.push(sep);
@@ -679,7 +725,7 @@ export function computePreSeparatorQueue(
       activeSeparators.push(sep);
     }
   }
-  const offShiftSet = new Set([...notStartedSeparators, ...departedSeparators]);
+  const offShiftSet = new Set([...notStartedSeparators, ...departedSeparators, ...blockedList]);
 
   const numberedSet = new Set(numberedSeparators);
   // Map unique unnumbered displayName -> numbered raw name (for seamless transition after numbering)
@@ -802,6 +848,7 @@ export function computePreSeparatorQueue(
     activeSeparators,
     notStartedSeparators,
     departedSeparators,
+    blockedSeparators: blockedList,
     busySeparators: Array.from(busySet),
     queue,
     queueEntries,
@@ -874,6 +921,24 @@ function readLocalDepartures(): Record<string, string> {
     return sanitizeSeparatorDepartures(JSON.parse(raw));
   } catch {
     return {};
+  }
+}
+
+function saveLocalBlocked(list: string[]): void {
+  try {
+    localStorage.setItem(LOCAL_BLOCKED_KEY, JSON.stringify(sanitizeBlockedSeparatorsList(list)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readLocalBlocked(): string[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_BLOCKED_KEY);
+    if (!raw) return [];
+    return sanitizeBlockedSeparatorsList(JSON.parse(raw));
+  } catch {
+    return [];
   }
 }
 
@@ -1155,6 +1220,7 @@ export async function fetchCurrentOrderControl(options?: {
   separators?: string[];
   separatorEntries?: Record<string, string>;
   separatorDepartures?: Record<string, string>;
+  blockedSeparators?: string[];
   requests?: OrderSeparatorRequest[];
   shortageNotes?: OrderShortageNote[];
   latestArchived?: DailyOrderHistoryRecord | null;
@@ -1172,6 +1238,7 @@ export async function fetchCurrentOrderControl(options?: {
       separators?: string[];
       separatorEntries?: Record<string, string>;
       separatorDepartures?: Record<string, string>;
+      blockedSeparators?: string[];
       requests?: OrderSeparatorRequest[];
       shortageNotes?: OrderShortageNote[];
       latestArchived?: DailyOrderHistoryRecord | null;
@@ -1213,23 +1280,39 @@ export async function fetchCurrentOrderControl(options?: {
 
             let separators: string[] | undefined;
             if (Array.isArray(json.separators)) {
-              separators = sanitizeSeparatorsList(json.separators);
-              saveLocalSeparators(separators);
-              memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+              const serverSeps = sanitizeSeparatorsList(json.separators);
+              if (serverSeps.length > 0) {
+                separators = serverSeps;
+                saveLocalSeparators(separators);
+                memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+              }
             }
 
             let separatorEntries: Record<string, string> | undefined;
             if (json.separatorEntries && typeof json.separatorEntries === 'object') {
-              separatorEntries = sanitizeSeparatorDepartures(json.separatorEntries);
-              saveLocalEntries(separatorEntries);
-              memSet(MEM_ORDER_ENTRIES_KEY, separatorEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+              const serverEntries = sanitizeSeparatorDepartures(json.separatorEntries);
+              if (Object.keys(serverEntries).length > 0) {
+                separatorEntries = serverEntries;
+                saveLocalEntries(separatorEntries);
+                memSet(MEM_ORDER_ENTRIES_KEY, separatorEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+              }
             }
 
             let separatorDepartures: Record<string, string> | undefined;
             if (json.separatorDepartures && typeof json.separatorDepartures === 'object') {
-              separatorDepartures = sanitizeSeparatorDepartures(json.separatorDepartures);
-              saveLocalDepartures(separatorDepartures);
-              memSet(MEM_ORDER_DEPARTURES_KEY, separatorDepartures, CACHE_TTL.ORDER_SEPARATORS_MS);
+              const serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
+              if (Object.keys(serverDeps).length > 0) {
+                separatorDepartures = serverDeps;
+                saveLocalDepartures(separatorDepartures);
+                memSet(MEM_ORDER_DEPARTURES_KEY, separatorDepartures, CACHE_TTL.ORDER_SEPARATORS_MS);
+              }
+            }
+
+            let blockedSeparators: string[] | undefined;
+            if (Array.isArray(json.blockedSeparators)) {
+              blockedSeparators = sanitizeBlockedSeparatorsList(json.blockedSeparators);
+              saveLocalBlocked(blockedSeparators);
+              memSet(MEM_ORDER_BLOCKED_KEY, blockedSeparators, CACHE_TTL.ORDER_SEPARATORS_MS);
             }
 
             let requests: OrderSeparatorRequest[] | undefined;
@@ -1298,42 +1381,14 @@ export async function fetchCurrentOrderControl(options?: {
                       memSet(MEM_ORDER_REQUESTS_KEY, requests, CACHE_TTL.ORDER_CONTROL_MS);
                     }
                   }
-                    if (!shortageNotes || shortageNotes.length === 0) {
-                      const fsNotes = await fetchFirestoreShortageNotesForDate(fsKey).catch(() => []);
-                      if (fsNotes.length > 0) {
-                        shortageNotes = fsNotes;
-                        saveLocalShortageNotes(shortageNotes, fsKey);
-                        memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, shortageNotes, CACHE_TTL.ORDER_CONTROL_MS);
-                      }
-                    }
-                    if (!separators || separators.length === 0) {
-                      const sepSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID)).catch(() => null);
-                      if (sepSnap?.exists()) {
-                        const rawSep = sepSnap.data() as {
-                          names?: unknown;
-                          entryTimes?: unknown;
-                          departureTimes?: unknown;
-                        };
-                        const fsSeps = sanitizeSeparatorsList(rawSep?.names);
-                        if (fsSeps.length > 0) {
-                          separators = fsSeps;
-                          saveLocalSeparators(separators);
-                          memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
-                        }
-                        if (rawSep?.entryTimes && typeof rawSep.entryTimes === 'object') {
-                          const fsEntries = sanitizeSeparatorDepartures(rawSep.entryTimes);
-                          separatorEntries = fsEntries;
-                          saveLocalEntries(fsEntries);
-                          memSet(MEM_ORDER_ENTRIES_KEY, fsEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
-                        }
-                        if (rawSep?.departureTimes && typeof rawSep.departureTimes === 'object') {
-                          const fsDeps = sanitizeSeparatorDepartures(rawSep.departureTimes);
-                          separatorDepartures = fsDeps;
-                          saveLocalDepartures(fsDeps);
-                          memSet(MEM_ORDER_DEPARTURES_KEY, fsDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+                      if (!shortageNotes || shortageNotes.length === 0) {
+                        const fsNotes = await fetchFirestoreShortageNotesForDate(fsKey).catch(() => []);
+                        if (fsNotes.length > 0) {
+                          shortageNotes = fsNotes;
+                          saveLocalShortageNotes(shortageNotes, fsKey);
+                          memSet(MEM_ORDER_SHORTAGE_NOTES_KEY, shortageNotes, CACHE_TTL.ORDER_CONTROL_MS);
                         }
                       }
-                    }
                     // Best-effort hydrate local Express server so subsequent reads/edits don't start blank
                     if (options?.isAdmin) {
                       const hydrateToken = await getIdTokenOrNull();
@@ -1359,6 +1414,59 @@ export async function fetchCurrentOrderControl(options?: {
               // Non-blocking fallback if Firestore cannot be reached
             }
 
+            // Always recover saved separators / shift times / block list from Firestore if server returned empty
+            if (
+              !separators ||
+              separators.length === 0 ||
+              !separatorEntries ||
+              !separatorDepartures
+            ) {
+              try {
+                const sepSnap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID));
+                if (sepSnap.exists()) {
+                  const rawSep = sepSnap.data() as {
+                    names?: unknown;
+                    entryTimes?: unknown;
+                    departureTimes?: unknown;
+                    blockedNames?: unknown;
+                  };
+                  if ((!separators || separators.length === 0) && Array.isArray(rawSep?.names)) {
+                    const fsSeps = sanitizeSeparatorsList(rawSep.names);
+                    if (fsSeps.length > 0) {
+                      separators = fsSeps;
+                      saveLocalSeparators(separators);
+                      memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+                    }
+                  }
+                  if (!separatorEntries && rawSep?.entryTimes && typeof rawSep.entryTimes === 'object') {
+                    const fsEntries = sanitizeSeparatorDepartures(rawSep.entryTimes);
+                    separatorEntries = fsEntries;
+                    saveLocalEntries(fsEntries);
+                    memSet(MEM_ORDER_ENTRIES_KEY, fsEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
+                  }
+                  if (!separatorDepartures && rawSep?.departureTimes && typeof rawSep.departureTimes === 'object') {
+                    const fsDeps = sanitizeSeparatorDepartures(rawSep.departureTimes);
+                    separatorDepartures = fsDeps;
+                    saveLocalDepartures(fsDeps);
+                    memSet(MEM_ORDER_DEPARTURES_KEY, fsDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+                  }
+                  if (
+                    (!blockedSeparators || blockedSeparators.length === 0) &&
+                    Array.isArray(rawSep?.blockedNames)
+                  ) {
+                    const fsBlocked = sanitizeBlockedSeparatorsList(rawSep.blockedNames);
+                    if (fsBlocked.length > 0 || blockedSeparators === undefined) {
+                      blockedSeparators = fsBlocked;
+                      saveLocalBlocked(fsBlocked);
+                      memSet(MEM_ORDER_BLOCKED_KEY, fsBlocked, CACHE_TTL.ORDER_SEPARATORS_MS);
+                    }
+                  }
+                }
+              } catch {
+                // Non-blocking fallback
+              }
+            }
+
             saveLocalCurrent(normalized);
 
             // Keep Firestore mirror synced on rollover when ADM opens/logs in
@@ -1376,6 +1484,7 @@ export async function fetchCurrentOrderControl(options?: {
               separators,
               separatorEntries,
               separatorDepartures,
+              blockedSeparators,
               requests,
               shortageNotes,
               latestArchived,
@@ -1407,15 +1516,19 @@ export async function fetchCurrentOrderControl(options?: {
         let separators: string[] | undefined;
         let separatorEntries: Record<string, string> | undefined;
         let separatorDepartures: Record<string, string> | undefined;
+        let blockedSeparators: string[] | undefined;
         if (sepSnap && sepSnap.exists()) {
           const rawSep = sepSnap.data() as {
             names?: unknown;
             entryTimes?: unknown;
             departureTimes?: unknown;
+            blockedNames?: unknown;
           };
-          separators = sanitizeSeparatorsList(rawSep?.names);
-          saveLocalSeparators(separators);
-          memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+          if (Array.isArray(rawSep?.names)) {
+            separators = sanitizeSeparatorsList(rawSep.names);
+            saveLocalSeparators(separators);
+            memSet(MEM_ORDER_SEPARATORS_KEY, separators, CACHE_TTL.ORDER_SEPARATORS_MS);
+          }
           if (rawSep?.entryTimes && typeof rawSep.entryTimes === 'object') {
             separatorEntries = sanitizeSeparatorDepartures(rawSep.entryTimes);
             saveLocalEntries(separatorEntries);
@@ -1425,6 +1538,11 @@ export async function fetchCurrentOrderControl(options?: {
             separatorDepartures = sanitizeSeparatorDepartures(rawSep.departureTimes);
             saveLocalDepartures(separatorDepartures);
             memSet(MEM_ORDER_DEPARTURES_KEY, separatorDepartures, CACHE_TTL.ORDER_SEPARATORS_MS);
+          }
+          if (Array.isArray(rawSep?.blockedNames)) {
+            blockedSeparators = sanitizeBlockedSeparatorsList(rawSep.blockedNames);
+            saveLocalBlocked(blockedSeparators);
+            memSet(MEM_ORDER_BLOCKED_KEY, blockedSeparators, CACHE_TTL.ORDER_SEPARATORS_MS);
           }
         }
 
@@ -1494,6 +1612,7 @@ export async function fetchCurrentOrderControl(options?: {
               separators,
               separatorEntries,
               separatorDepartures,
+              blockedSeparators,
               requests: fsRequests,
               shortageNotes: fsShortageNotes,
               latestArchived,
@@ -1513,6 +1632,7 @@ export async function fetchCurrentOrderControl(options?: {
               separators,
               separatorEntries,
               separatorDepartures,
+              blockedSeparators,
               requests: [],
               shortageNotes: [],
               latestArchived,
@@ -1531,6 +1651,7 @@ export async function fetchCurrentOrderControl(options?: {
       const localSeps = readLocalSeparators();
       const localEntries = readLocalEntries();
       const localDeps = readLocalDepartures();
+      const localBlocked = readLocalBlocked();
       if (local) {
         if (local.dateKey !== todayKey) {
           if (hasDailyOrderContent(local)) {
@@ -1553,6 +1674,7 @@ export async function fetchCurrentOrderControl(options?: {
             separators: localSeps,
             separatorEntries: localEntries,
             separatorDepartures: localDeps,
+            blockedSeparators: localBlocked,
             requests: [],
             shortageNotes: []
           };
@@ -1563,6 +1685,7 @@ export async function fetchCurrentOrderControl(options?: {
           separators: localSeps,
           separatorEntries: localEntries,
           separatorDepartures: localDeps,
+          blockedSeparators: localBlocked,
           requests: readLocalRequests(todayKey),
           shortageNotes: readLocalShortageNotes(todayKey)
         };
@@ -1576,6 +1699,7 @@ export async function fetchCurrentOrderControl(options?: {
         separators: localSeps,
         separatorEntries: localEntries,
         separatorDepartures: localDeps,
+        blockedSeparators: localBlocked,
         requests: readLocalRequests(todayKey),
         shortageNotes: readLocalShortageNotes(todayKey)
       };
@@ -2697,9 +2821,11 @@ export async function fetchSavedSeparators(options?: {
         }
         if (Array.isArray(json?.separators)) {
           const clean = sanitizeSeparatorsList(json.separators);
-          saveLocalSeparators(clean);
-          memSet(MEM_ORDER_SEPARATORS_KEY, clean, CACHE_TTL.ORDER_SEPARATORS_MS);
-          if (clean.length > 0) return clean;
+          if (clean.length > 0) {
+            saveLocalSeparators(clean);
+            memSet(MEM_ORDER_SEPARATORS_KEY, clean, CACHE_TTL.ORDER_SEPARATORS_MS);
+            return clean;
+          }
         }
       }
     } catch {
@@ -2860,6 +2986,7 @@ export async function addSavedSeparator(
   let serverList: string[] | null = null;
   let serverEntries: Record<string, string> | null = null;
   let serverDeps: Record<string, string> | null = null;
+  let serverBlocked: string[] | null = null;
   try {
     const res = await tryProxyFetch('/api/order-control/separators', {
       method: 'POST',
@@ -2887,6 +3014,9 @@ export async function addSavedSeparator(
       if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
         serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
       }
+      if (Array.isArray(json?.blockedSeparators)) {
+        serverBlocked = sanitizeBlockedSeparatorsList(json.blockedSeparators);
+      }
     }
   } catch (err: any) {
     const msg = String(err?.message || '');
@@ -2907,22 +3037,32 @@ export async function addSavedSeparator(
     localDeps[key] = cleanDepTime;
   }
   const nextDeps = serverDeps ?? sanitizeSeparatorDepartures(localDeps);
+  const nextBlocked =
+    serverBlocked ??
+    sanitizeBlockedSeparatorsList(memGet<string[]>(MEM_ORDER_BLOCKED_KEY) ?? readLocalBlocked());
   saveLocalSeparators(nextList);
   saveLocalEntries(nextEntries);
   saveLocalDepartures(nextDeps);
+  saveLocalBlocked(nextBlocked);
   memSet(MEM_ORDER_SEPARATORS_KEY, nextList, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memSet(MEM_ORDER_BLOCKED_KEY, nextBlocked, CACHE_TTL.ORDER_SEPARATORS_MS);
   memDelete(MEM_ORDER_CURRENT_KEY);
 
   try {
-    await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
-      names: nextList,
-      entryTimes: nextEntries,
-      departureTimes: nextDeps,
-      updatedAt: new Date().toISOString(),
-      ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
-    });
+    await setDoc(
+      doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
+      {
+        names: nextList,
+        entryTimes: nextEntries,
+        departureTimes: nextDeps,
+        blockedNames: nextBlocked,
+        updatedAt: new Date().toISOString(),
+        ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+      },
+      { merge: true }
+    );
   } catch {
     // non-blocking Firestore mirror
   }
@@ -2930,7 +3070,8 @@ export async function addSavedSeparator(
   notifyOrderControlBroadcast({
     separators: nextList,
     separatorEntries: nextEntries,
-    separatorDepartures: nextDeps
+    separatorDepartures: nextDeps,
+    blockedSeparators: nextBlocked
   });
   return {
     separators: nextList,
@@ -2954,6 +3095,7 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
   let serverList: string[] | null = null;
   let serverEntries: Record<string, string> | null = null;
   let serverDeps: Record<string, string> | null = null;
+  let serverBlocked: string[] | null = null;
   try {
     const res = await tryProxyFetch(
       `/api/order-control/separators?name=${encodeURIComponent(cleanName)}`,
@@ -2977,6 +3119,9 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
       }
       if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
         serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
+      }
+      if (Array.isArray(json?.blockedSeparators)) {
+        serverBlocked = sanitizeBlockedSeparatorsList(json.blockedSeparators);
       }
     }
   } catch (err: any) {
@@ -3002,22 +3147,36 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
     delete localDeps[removedKey];
   }
   const nextDeps = serverDeps ?? sanitizeSeparatorDepartures(localDeps);
+  const nextBlocked =
+    serverBlocked ??
+    sanitizeBlockedSeparatorsList(
+      (memGet<string[]>(MEM_ORDER_BLOCKED_KEY) ?? readLocalBlocked()).filter(
+        k => stillExists || k !== removedKey
+      )
+    );
   saveLocalSeparators(nextList);
   saveLocalEntries(nextEntries);
   saveLocalDepartures(nextDeps);
+  saveLocalBlocked(nextBlocked);
   memSet(MEM_ORDER_SEPARATORS_KEY, nextList, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memSet(MEM_ORDER_BLOCKED_KEY, nextBlocked, CACHE_TTL.ORDER_SEPARATORS_MS);
   memDelete(MEM_ORDER_CURRENT_KEY);
 
   try {
-    await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
-      names: nextList,
-      entryTimes: nextEntries,
-      departureTimes: nextDeps,
-      updatedAt: new Date().toISOString(),
-      ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
-    });
+    await setDoc(
+      doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
+      {
+        names: nextList,
+        entryTimes: nextEntries,
+        departureTimes: nextDeps,
+        blockedNames: nextBlocked,
+        updatedAt: new Date().toISOString(),
+        ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+      },
+      { merge: true }
+    );
   } catch {
     // non-blocking Firestore mirror
   }
@@ -3025,7 +3184,8 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
   notifyOrderControlBroadcast({
     separators: nextList,
     separatorEntries: nextEntries,
-    separatorDepartures: nextDeps
+    separatorDepartures: nextDeps,
+    blockedSeparators: nextBlocked
   });
   return nextList;
 }
@@ -3033,7 +3193,8 @@ export async function removeSavedSeparator(name: string): Promise<string[]> {
 export async function replaceSavedSeparators(
   separators: string[],
   separatorDepartures?: Record<string, string>,
-  separatorEntries?: Record<string, string>
+  separatorEntries?: Record<string, string>,
+  blockedSeparators?: string[]
 ): Promise<string[]> {
   const token = await getIdTokenOrNull();
   if (!token) {
@@ -3049,9 +3210,14 @@ export async function replaceSavedSeparators(
     separatorDepartures !== undefined
       ? sanitizeSeparatorDepartures(separatorDepartures)
       : sanitizeSeparatorDepartures(memGet<Record<string, string>>(MEM_ORDER_DEPARTURES_KEY) ?? readLocalDepartures());
+  const sanitizedBlockedInput =
+    blockedSeparators !== undefined
+      ? sanitizeBlockedSeparatorsList(blockedSeparators)
+      : sanitizeBlockedSeparatorsList(memGet<string[]>(MEM_ORDER_BLOCKED_KEY) ?? readLocalBlocked());
   let serverList: string[] | null = null;
   let serverEntries: Record<string, string> | null = null;
   let serverDeps: Record<string, string> | null = null;
+  let serverBlocked: string[] | null = null;
   try {
     const res = await tryProxyFetch('/api/order-control/separators', {
       method: 'PUT',
@@ -3062,7 +3228,8 @@ export async function replaceSavedSeparators(
       body: JSON.stringify({
         separators: sanitizedInput,
         separatorEntries: sanitizedEntriesInput,
-        separatorDepartures: sanitizedDepsInput
+        separatorDepartures: sanitizedDepsInput,
+        blockedSeparators: sanitizedBlockedInput
       })
     });
     if (res) {
@@ -3079,6 +3246,9 @@ export async function replaceSavedSeparators(
       if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
         serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
       }
+      if (Array.isArray(json?.blockedSeparators)) {
+        serverBlocked = sanitizeBlockedSeparatorsList(json.blockedSeparators);
+      }
     }
   } catch (err: any) {
     const msg = String(err?.message || '');
@@ -3090,22 +3260,30 @@ export async function replaceSavedSeparators(
   const nextList = serverList ?? sanitizedInput;
   const nextEntries = serverEntries ?? sanitizedEntriesInput;
   const nextDeps = serverDeps ?? sanitizedDepsInput;
+  const nextBlocked = serverBlocked ?? sanitizedBlockedInput;
   saveLocalSeparators(nextList);
   saveLocalEntries(nextEntries);
   saveLocalDepartures(nextDeps);
+  saveLocalBlocked(nextBlocked);
   memSet(MEM_ORDER_SEPARATORS_KEY, nextList, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
   memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+  memSet(MEM_ORDER_BLOCKED_KEY, nextBlocked, CACHE_TTL.ORDER_SEPARATORS_MS);
   memDelete(MEM_ORDER_CURRENT_KEY);
 
   try {
-    await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
-      names: nextList,
-      entryTimes: nextEntries,
-      departureTimes: nextDeps,
-      updatedAt: new Date().toISOString(),
-      ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
-    });
+    await setDoc(
+      doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
+      {
+        names: nextList,
+        entryTimes: nextEntries,
+        departureTimes: nextDeps,
+        blockedNames: nextBlocked,
+        updatedAt: new Date().toISOString(),
+        ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+      },
+      { merge: true }
+    );
   } catch {
     // non-blocking Firestore mirror
   }
@@ -3113,7 +3291,8 @@ export async function replaceSavedSeparators(
   notifyOrderControlBroadcast({
     separators: nextList,
     separatorEntries: nextEntries,
-    separatorDepartures: nextDeps
+    separatorDepartures: nextDeps,
+    blockedSeparators: nextBlocked
   });
   return nextList;
 }
@@ -3127,16 +3306,8 @@ export async function saveSeparatorEntries(
   }
 
   const cleanEntries = sanitizeSeparatorDepartures(entries);
-  const currentSeps = sanitizeSeparatorsList(
-    memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? readLocalSeparators()
-  );
-  const currentDeps = sanitizeSeparatorDepartures(
-    memGet<Record<string, string>>(MEM_ORDER_DEPARTURES_KEY) ?? readLocalDepartures()
-  );
 
   let serverEntries: Record<string, string> | null = null;
-  let serverDeps: Record<string, string> | null = null;
-  let serverList: string[] | null = null;
   try {
     const res = await tryProxyFetch('/api/order-control/separators', {
       method: 'PUT',
@@ -3156,12 +3327,6 @@ export async function saveSeparatorEntries(
       if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
         serverEntries = sanitizeSeparatorDepartures(json.separatorEntries);
       }
-      if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
-        serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
-      }
-      if (Array.isArray(json?.separators)) {
-        serverList = sanitizeSeparatorsList(json.separators);
-      }
     }
   } catch (err: any) {
     const msg = String(err?.message || '');
@@ -3171,28 +3336,33 @@ export async function saveSeparatorEntries(
   }
 
   const nextEntries = serverEntries ?? cleanEntries;
-  const nextDeps = serverDeps ?? currentDeps;
-  const nextList = serverList ?? currentSeps;
   saveLocalEntries(nextEntries);
   memSet(MEM_ORDER_ENTRIES_KEY, nextEntries, CACHE_TTL.ORDER_SEPARATORS_MS);
-  memDelete(MEM_ORDER_CURRENT_KEY);
+  const cachedCurrentEntries = memGet<OrderCurrentMemCache>(MEM_ORDER_CURRENT_KEY);
+  if (cachedCurrentEntries) {
+    memSet(
+      MEM_ORDER_CURRENT_KEY,
+      { ...cachedCurrentEntries, separatorEntries: nextEntries },
+      CACHE_TTL.ORDER_CONTROL_MS
+    );
+  }
 
   try {
-    await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
-      names: nextList,
-      entryTimes: nextEntries,
-      departureTimes: nextDeps,
-      updatedAt: new Date().toISOString(),
-      ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
-    });
+    await setDoc(
+      doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
+      {
+        entryTimes: nextEntries,
+        updatedAt: new Date().toISOString(),
+        ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+      },
+      { merge: true }
+    );
   } catch {
     // non-blocking Firestore mirror
   }
 
   notifyOrderControlBroadcast({
-    separators: nextList,
-    separatorEntries: nextEntries,
-    separatorDepartures: nextDeps
+    separatorEntries: nextEntries
   });
   return nextEntries;
 }
@@ -3206,16 +3376,8 @@ export async function saveSeparatorDepartures(
   }
 
   const cleanDeps = sanitizeSeparatorDepartures(departures);
-  const currentSeps = sanitizeSeparatorsList(
-    memGet<string[]>(MEM_ORDER_SEPARATORS_KEY) ?? readLocalSeparators()
-  );
-  const currentEntries = sanitizeSeparatorDepartures(
-    memGet<Record<string, string>>(MEM_ORDER_ENTRIES_KEY) ?? readLocalEntries()
-  );
 
   let serverDeps: Record<string, string> | null = null;
-  let serverEntries: Record<string, string> | null = null;
-  let serverList: string[] | null = null;
   try {
     const res = await tryProxyFetch('/api/order-control/separators', {
       method: 'PUT',
@@ -3232,14 +3394,8 @@ export async function saveSeparatorDepartures(
       if (!res.ok) {
         throw new Error(json?.error || 'Erro ao salvar horários de saída.');
       }
-      if (json?.separatorEntries && typeof json.separatorEntries === 'object') {
-        serverEntries = sanitizeSeparatorDepartures(json.separatorEntries);
-      }
       if (json?.separatorDepartures && typeof json.separatorDepartures === 'object') {
         serverDeps = sanitizeSeparatorDepartures(json.separatorDepartures);
-      }
-      if (Array.isArray(json?.separators)) {
-        serverList = sanitizeSeparatorsList(json.separators);
       }
     }
   } catch (err: any) {
@@ -3250,30 +3406,149 @@ export async function saveSeparatorDepartures(
   }
 
   const nextDeps = serverDeps ?? cleanDeps;
-  const nextEntries = serverEntries ?? currentEntries;
-  const nextList = serverList ?? currentSeps;
   saveLocalDepartures(nextDeps);
   memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
-  memDelete(MEM_ORDER_CURRENT_KEY);
+  const cachedCurrentDeps = memGet<OrderCurrentMemCache>(MEM_ORDER_CURRENT_KEY);
+  if (cachedCurrentDeps) {
+    memSet(
+      MEM_ORDER_CURRENT_KEY,
+      { ...cachedCurrentDeps, separatorDepartures: nextDeps },
+      CACHE_TTL.ORDER_CONTROL_MS
+    );
+  }
 
   try {
-    await setDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID), {
-      names: nextList,
-      entryTimes: nextEntries,
-      departureTimes: nextDeps,
-      updatedAt: new Date().toISOString(),
-      ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
-    });
+    await setDoc(
+      doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
+      {
+        departureTimes: nextDeps,
+        updatedAt: new Date().toISOString(),
+        ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+      },
+      { merge: true }
+    );
   } catch {
     // non-blocking Firestore mirror
   }
 
   notifyOrderControlBroadcast({
-    separators: nextList,
-    separatorEntries: nextEntries,
     separatorDepartures: nextDeps
   });
   return nextDeps;
+}
+
+export async function fetchSavedBlockedSeparators(options?: {
+  forceRefresh?: boolean;
+}): Promise<string[]> {
+  if (!options?.forceRefresh) {
+    const cached = memGet<string[]>(MEM_ORDER_BLOCKED_KEY);
+    if (cached) return cached;
+  }
+
+  return withInFlight(MEM_ORDER_BLOCKED_KEY, async () => {
+    try {
+      const res = await tryProxyFetch('/api/order-control/separators', {
+        method: 'GET',
+        cache: 'no-store'
+      });
+      if (res?.ok) {
+        const json = await res.json();
+        if (Array.isArray(json?.blockedSeparators)) {
+          const clean = sanitizeBlockedSeparatorsList(json.blockedSeparators);
+          saveLocalBlocked(clean);
+          memSet(MEM_ORDER_BLOCKED_KEY, clean, CACHE_TTL.ORDER_SEPARATORS_MS);
+          return clean;
+        }
+      }
+    } catch {
+      // fallback
+    }
+
+    try {
+      const snap = await getDoc(doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID));
+      if (snap.exists()) {
+        const raw = snap.data() as { blockedNames?: unknown };
+        const clean = sanitizeBlockedSeparatorsList(raw?.blockedNames);
+        saveLocalBlocked(clean);
+        memSet(MEM_ORDER_BLOCKED_KEY, clean, CACHE_TTL.ORDER_SEPARATORS_MS);
+        return clean;
+      }
+    } catch {
+      // fallback
+    }
+
+    const local = readLocalBlocked();
+    memSet(MEM_ORDER_BLOCKED_KEY, local, CACHE_TTL.ORDER_SEPARATORS_MS);
+    return local;
+  });
+}
+
+export async function saveBlockedSeparators(blocked: string[]): Promise<string[]> {
+  const token = await getIdTokenOrNull();
+  if (!token) {
+    throw new Error('Sessão administrativa necessária para bloquear/desbloquear separadores.');
+  }
+
+  const cleanBlocked = sanitizeBlockedSeparatorsList(blocked);
+
+  let serverBlocked: string[] | null = null;
+  try {
+    const res = await tryProxyFetch('/api/order-control/separators', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        blockedSeparators: cleanBlocked
+      })
+    });
+    if (res) {
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Erro ao atualizar bloqueio do separador.');
+      }
+      if (Array.isArray(json?.blockedSeparators)) {
+        serverBlocked = sanitizeBlockedSeparatorsList(json.blockedSeparators);
+      }
+    }
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.includes('administradores') || msg.includes('Sessão')) {
+      throw err;
+    }
+  }
+
+  const nextBlocked = serverBlocked ?? cleanBlocked;
+  saveLocalBlocked(nextBlocked);
+  memSet(MEM_ORDER_BLOCKED_KEY, nextBlocked, CACHE_TTL.ORDER_SEPARATORS_MS);
+  const cachedCurrentBlocked = memGet<OrderCurrentMemCache>(MEM_ORDER_CURRENT_KEY);
+  if (cachedCurrentBlocked) {
+    memSet(
+      MEM_ORDER_CURRENT_KEY,
+      { ...cachedCurrentBlocked, blockedSeparators: nextBlocked },
+      CACHE_TTL.ORDER_CONTROL_MS
+    );
+  }
+
+  try {
+    await setDoc(
+      doc(db, CURRENT_DOC_COLLECTION, SEPARATORS_DOC_ID),
+      {
+        blockedNames: nextBlocked,
+        updatedAt: new Date().toISOString(),
+        ...(auth.currentUser?.email ? { updatedBy: String(auth.currentUser.email) } : {})
+      },
+      { merge: true }
+    );
+  } catch {
+    // non-blocking Firestore mirror
+  }
+
+  notifyOrderControlBroadcast({
+    blockedSeparators: nextBlocked
+  });
+  return nextBlocked;
 }
 
 export async function requestOrderSeparation(payload: {
@@ -3981,6 +4256,7 @@ export function subscribeToOrderControlUpdates(options: {
     separators?: string[];
     separatorEntries?: Record<string, string>;
     separatorDepartures?: Record<string, string>;
+    blockedSeparators?: string[];
     requests?: OrderSeparatorRequest[];
     shortageNotes?: OrderShortageNote[];
     latestArchived?: DailyOrderHistoryRecord | null;
@@ -4027,6 +4303,9 @@ export function subscribeToOrderControlUpdates(options: {
           evt.data.separatorDepartures && typeof evt.data.separatorDepartures === 'object'
             ? sanitizeSeparatorDepartures(evt.data.separatorDepartures)
             : undefined;
+        const nextBlocked = Array.isArray(evt.data.blockedSeparators)
+          ? sanitizeBlockedSeparatorsList(evt.data.blockedSeparators)
+          : undefined;
         const nextReqs = Array.isArray(evt.data.requests)
           ? sanitizeOrderRequestsList(evt.data.requests, nextData?.dateKey || getSaoPauloDateKey())
           : undefined;
@@ -4066,6 +4345,7 @@ export function subscribeToOrderControlUpdates(options: {
             ...(nextSeps ? { separators: nextSeps } : {}),
             ...(nextEntries ? { separatorEntries: nextEntries } : {}),
             ...(nextDeps ? { separatorDepartures: nextDeps } : {}),
+            ...(nextBlocked ? { blockedSeparators: nextBlocked } : {}),
             ...(nextReqs ? { requests: nextReqs } : {}),
             ...(nextNotes ? { shortageNotes: nextNotes } : {}),
             ...(nextLatestArchived !== undefined ? { latestArchived: nextLatestArchived } : {}),
@@ -4086,6 +4366,10 @@ export function subscribeToOrderControlUpdates(options: {
           saveLocalDepartures(nextDeps);
           memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
         }
+        if (nextBlocked) {
+          saveLocalBlocked(nextBlocked);
+          memSet(MEM_ORDER_BLOCKED_KEY, nextBlocked, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
         if (nextReqs) {
           saveLocalRequests(nextReqs, nextData?.dateKey || getSaoPauloDateKey());
           memSet(MEM_ORDER_REQUESTS_KEY, nextReqs, CACHE_TTL.ORDER_CONTROL_MS);
@@ -4105,12 +4389,13 @@ export function subscribeToOrderControlUpdates(options: {
             ...(nextArchivedNotes ? { archivedShortageNotes: nextArchivedNotes } : {})
           });
         }
-        if (nextData || nextSeps || nextEntries || nextDeps || nextReqs || nextNotes || hasArchivedField) {
+        if (nextData || nextSeps || nextEntries || nextDeps || nextBlocked || nextReqs || nextNotes || hasArchivedField) {
           options.onUpdate({
             data: nextData,
             separators: nextSeps,
             separatorEntries: nextEntries,
             separatorDepartures: nextDeps,
+            blockedSeparators: nextBlocked,
             requests: nextReqs,
             shortageNotes: nextNotes,
             ...(nextLatestArchived !== undefined ? { latestArchived: nextLatestArchived } : {}),
@@ -4154,6 +4439,9 @@ export function subscribeToOrderControlUpdates(options: {
             parsed?.separatorDepartures && typeof parsed.separatorDepartures === 'object'
               ? sanitizeSeparatorDepartures(parsed.separatorDepartures)
               : undefined;
+          const nextBlocked = Array.isArray(parsed?.blockedSeparators)
+            ? sanitizeBlockedSeparatorsList(parsed.blockedSeparators)
+            : undefined;
           const nextReqs = Array.isArray(parsed?.requests)
             ? sanitizeOrderRequestsList(parsed.requests, nextData?.dateKey || getSaoPauloDateKey())
             : undefined;
@@ -4196,6 +4484,8 @@ export function subscribeToOrderControlUpdates(options: {
                   nextEntries ?? memGet<Record<string, string>>(MEM_ORDER_ENTRIES_KEY) ?? undefined,
                 separatorDepartures:
                   nextDeps ?? memGet<Record<string, string>>(MEM_ORDER_DEPARTURES_KEY) ?? undefined,
+                blockedSeparators:
+                  nextBlocked ?? memGet<string[]>(MEM_ORDER_BLOCKED_KEY) ?? undefined,
                 requests: nextReqs ?? memGet<OrderSeparatorRequest[]>(MEM_ORDER_REQUESTS_KEY) ?? undefined,
                 shortageNotes:
                   nextNotes ?? memGet<OrderShortageNote[]>(MEM_ORDER_SHORTAGE_NOTES_KEY) ?? undefined,
@@ -4219,6 +4509,10 @@ export function subscribeToOrderControlUpdates(options: {
             saveLocalDepartures(nextDeps);
             memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
           }
+          if (nextBlocked) {
+            saveLocalBlocked(nextBlocked);
+            memSet(MEM_ORDER_BLOCKED_KEY, nextBlocked, CACHE_TTL.ORDER_SEPARATORS_MS);
+          }
           if (nextReqs) {
             saveLocalRequests(nextReqs, nextData?.dateKey || getSaoPauloDateKey());
             memSet(MEM_ORDER_REQUESTS_KEY, nextReqs, CACHE_TTL.ORDER_CONTROL_MS);
@@ -4240,6 +4534,7 @@ export function subscribeToOrderControlUpdates(options: {
             nextSeps ||
             nextEntries ||
             nextDeps ||
+            nextBlocked ||
             nextReqs ||
             nextNotes ||
             nextLatestArchived !== undefined ||
@@ -4250,6 +4545,7 @@ export function subscribeToOrderControlUpdates(options: {
               separators: nextSeps,
               separatorEntries: nextEntries,
               separatorDepartures: nextDeps,
+              blockedSeparators: nextBlocked,
               requests: nextReqs,
               shortageNotes: nextNotes,
               ...(nextLatestArchived !== undefined ? { latestArchived: nextLatestArchived } : {}),
@@ -4329,10 +4625,15 @@ export function subscribeToOrderControlUpdates(options: {
           names?: unknown;
           entryTimes?: unknown;
           departureTimes?: unknown;
+          blockedNames?: unknown;
         };
-        const nextSeps = sanitizeSeparatorsList(raw?.names);
-        saveLocalSeparators(nextSeps);
-        memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+        const nextSeps = Array.isArray(raw?.names)
+          ? sanitizeSeparatorsList(raw.names)
+          : undefined;
+        if (nextSeps) {
+          saveLocalSeparators(nextSeps);
+          memSet(MEM_ORDER_SEPARATORS_KEY, nextSeps, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
         const nextEntries =
           raw?.entryTimes && typeof raw.entryTimes === 'object'
             ? sanitizeSeparatorDepartures(raw.entryTimes)
@@ -4349,12 +4650,22 @@ export function subscribeToOrderControlUpdates(options: {
           saveLocalDepartures(nextDeps);
           memSet(MEM_ORDER_DEPARTURES_KEY, nextDeps, CACHE_TTL.ORDER_SEPARATORS_MS);
         }
-        options.onUpdate({
-          separators: nextSeps,
-          separatorEntries: nextEntries,
-          separatorDepartures: nextDeps,
-          source: 'firestore'
-        });
+        const nextBlocked = Array.isArray(raw?.blockedNames)
+          ? sanitizeBlockedSeparatorsList(raw.blockedNames)
+          : undefined;
+        if (nextBlocked) {
+          saveLocalBlocked(nextBlocked);
+          memSet(MEM_ORDER_BLOCKED_KEY, nextBlocked, CACHE_TTL.ORDER_SEPARATORS_MS);
+        }
+        if (nextSeps || nextEntries || nextDeps || nextBlocked) {
+          options.onUpdate({
+            separators: nextSeps,
+            separatorEntries: nextEntries,
+            separatorDepartures: nextDeps,
+            blockedSeparators: nextBlocked,
+            source: 'firestore'
+          });
+        }
       },
       () => {
         // Silent fallback

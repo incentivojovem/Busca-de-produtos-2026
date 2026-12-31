@@ -16,6 +16,7 @@ import {
   fetchSavedSeparators,
   fetchSavedSeparatorEntries,
   fetchSavedSeparatorDepartures,
+  fetchSavedBlockedSeparators,
   registerClientInOrderControl,
   normalizeSeparatorName,
   computePreSeparatorQueue,
@@ -60,6 +61,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
   const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
   const [separatorEntries, setSeparatorEntries] = useState<Record<string, string>>({});
   const [separatorDepartures, setSeparatorDepartures] = useState<Record<string, string>>({});
+  const [blockedSeparators, setBlockedSeparators] = useState<string[]>([]);
   const [showSepDropdown, setShowSepDropdown] = useState(false);
   const [sepFilterActive, setSepFilterActive] = useState(false);
   const [separador, setSeparador] = useState('');
@@ -98,16 +100,22 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
             ? res.separatorDepartures
             : {};
         setSeparatorDepartures(loadedDeps);
+        const loadedBlocked = Array.isArray(res.blockedSeparators)
+          ? res.blockedSeparators
+          : [];
+        setBlockedSeparators(loadedBlocked);
         const nowMins = getSaoPauloCurrentMinutes();
         const applyLoadedSeparators = (
           list: string[],
           deps: Record<string, string> = loadedDeps,
-          entries: Record<string, string> = loadedEntries
+          entries: Record<string, string> = loadedEntries,
+          blocked: string[] = loadedBlocked
         ) => {
           setSavedSeparators(list);
           const qData = computePreSeparatorQueue(res.data.rows, list, reqList, {
             separatorEntries: entries,
             separatorDepartures: deps,
+            blockedSeparators: blocked,
             nowMinutes: nowMins
           });
           if (qData.queue.length > 0) {
@@ -115,17 +123,19 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
           }
         };
         if (Array.isArray(res.separators) && res.separators.length > 0) {
-          applyLoadedSeparators(res.separators, loadedDeps, loadedEntries);
+          applyLoadedSeparators(res.separators, loadedDeps, loadedEntries, loadedBlocked);
         } else {
           Promise.all([
             fetchSavedSeparators().catch(() => []),
             fetchSavedSeparatorDepartures().catch(() => loadedDeps),
-            fetchSavedSeparatorEntries().catch(() => loadedEntries)
-          ]).then(([list, deps, entries]) => {
+            fetchSavedSeparatorEntries().catch(() => loadedEntries),
+            fetchSavedBlockedSeparators().catch(() => loadedBlocked)
+          ]).then(([list, deps, entries, blocked]) => {
             if (active) {
               setSeparatorDepartures(deps);
               setSeparatorEntries(entries);
-              applyLoadedSeparators(list, deps, entries);
+              setBlockedSeparators(blocked);
+              applyLoadedSeparators(list, deps, entries, blocked);
             }
           });
         }
@@ -198,6 +208,7 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
         activeSeparators: [],
         notStartedSeparators: [],
         departedSeparators: [],
+        blockedSeparators: [],
         queue: [],
         busySeparators: []
       };
@@ -205,9 +216,10 @@ export const RegisterOrderModal: React.FC<RegisterOrderModalProps> = ({
     return computePreSeparatorQueue(currentData.rows, savedSeparators, pendingRequests, {
       separatorEntries,
       separatorDepartures,
+      blockedSeparators,
       nowMinutes: getSaoPauloCurrentMinutes()
     });
-  }, [currentData, savedSeparators, pendingRequests, separatorEntries, separatorDepartures]);
+  }, [currentData, savedSeparators, pendingRequests, separatorEntries, separatorDepartures, blockedSeparators]);
 
   if (!target) return null;
 

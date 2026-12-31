@@ -32,6 +32,8 @@ import {
   MessageSquareWarning,
   CheckCircle2,
   Keyboard,
+  Lock,
+  Unlock,
   Route as RouteIcon
 } from 'lucide-react';
 import QRCode from 'react-qr-code';
@@ -71,11 +73,14 @@ import {
   fetchSavedSeparators,
   fetchSavedSeparatorEntries,
   fetchSavedSeparatorDepartures,
+  fetchSavedBlockedSeparators,
   addSavedSeparator,
   removeSavedSeparator,
   replaceSavedSeparators,
   saveSeparatorEntries,
   saveSeparatorDepartures,
+  saveBlockedSeparators,
+  isSeparatorBlocked,
   parseSeparatorQueueEntry,
   formatSeparatorWithNumber,
   compareSeparatorsByQueueOrder,
@@ -264,6 +269,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [savedSeparators, setSavedSeparators] = useState<string[]>([]);
   const [separatorEntries, setSeparatorEntries] = useState<Record<string, string>>({});
   const [separatorDepartures, setSeparatorDepartures] = useState<Record<string, string>>({});
+  const [blockedSeparators, setBlockedSeparators] = useState<string[]>([]);
   const [nowSaoPauloMinutes, setNowSaoPauloMinutes] = useState<number>(() =>
     getSaoPauloCurrentMinutes()
   );
@@ -296,6 +302,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   const [separatorBusy, setSeparatorBusy] = useState(false);
   const [savingEntryKey, setSavingEntryKey] = useState<string | null>(null);
   const [savingDepartureKey, setSavingDepartureKey] = useState<string | null>(null);
+  const [savingBlockedKey, setSavingBlockedKey] = useState<string | null>(null);
   const [removingSeparator, setRemovingSeparator] = useState<string | null>(null);
   const [separatorModalError, setSeparatorModalError] = useState<string | null>(null);
   const [openSepPicker, setOpenSepPicker] = useState<{
@@ -403,6 +410,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         } else {
           fetchSavedSeparatorDepartures({ forceRefresh })
             .then(deps => setSeparatorDepartures(deps))
+            .catch(() => undefined);
+        }
+        if (Array.isArray(res.blockedSeparators)) {
+          setBlockedSeparators(res.blockedSeparators);
+        } else {
+          fetchSavedBlockedSeparators({ forceRefresh })
+            .then(blocked => setBlockedSeparators(blocked))
             .catch(() => undefined);
         }
         if (Array.isArray(res.requests)) {
@@ -522,6 +536,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         separators,
         separatorEntries: nextSeparatorEntries,
         separatorDepartures: nextSeparatorDepartures,
+        blockedSeparators: nextBlockedSeparators,
         requests,
         shortageNotes: nextNotes,
         latestArchived: nextLatestArchived,
@@ -542,6 +557,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
         }
         if (nextSeparatorDepartures && typeof nextSeparatorDepartures === 'object') {
           setSeparatorDepartures(nextSeparatorDepartures);
+        }
+        if (Array.isArray(nextBlockedSeparators)) {
+          setBlockedSeparators(nextBlockedSeparators);
         }
         if (Array.isArray(requests)) {
           setSeparatorRequests(requests);
@@ -1717,6 +1735,13 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     } else {
       delete nextDepartures[nextKey];
     }
+    let nextBlocked = [...blockedSeparators];
+    if (origKey !== nextKey && nextBlocked.includes(origKey) && !stillShared) {
+      nextBlocked = nextBlocked.filter(k => k !== origKey);
+      if (!nextBlocked.includes(nextKey)) {
+        nextBlocked.push(nextKey);
+      }
+    }
 
     setSeparatorBusy(true);
     setSeparatorModalError(null);
@@ -1724,10 +1749,16 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       const updatedList = savedSeparators.map(item =>
         item === editingSeparatorOrig ? nextValue : item
       );
-      const nextSaved = await replaceSavedSeparators(updatedList, nextDepartures, nextEntries);
+      const nextSaved = await replaceSavedSeparators(
+        updatedList,
+        nextDepartures,
+        nextEntries,
+        nextBlocked
+      );
       setSavedSeparators(nextSaved);
       setSeparatorEntries(nextEntries);
       setSeparatorDepartures(nextDepartures);
+      setBlockedSeparators(nextBlocked);
       setEditingSeparatorOrig(null);
       setEditingSeparatorNum('');
       setEditingSeparatorName('');
@@ -1813,6 +1844,32 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
     }
   };
 
+  const handleToggleBlockSeparator = async (rawName: string) => {
+    if (!isAdmin || savingBlockedKey !== null || separatorBusy) return;
+    const parsed = parseSeparatorQueueEntry(rawName);
+    const key = parsed.displayName || normalizeSeparatorName(rawName);
+    if (!key) return;
+    const currentlyBlocked = isSeparatorBlocked(rawName, blockedSeparators);
+    const nextBlocked = currentlyBlocked
+      ? blockedSeparators.filter(k => (parseSeparatorQueueEntry(k).displayName || normalizeSeparatorName(k)) !== key)
+      : [...blockedSeparators, key];
+
+    setSavingBlockedKey(key);
+    try {
+      const saved = await saveBlockedSeparators(nextBlocked);
+      setBlockedSeparators(saved);
+      onToast?.(
+        currentlyBlocked
+          ? `Separador "${parsed.displayName}" desbloqueado e liberado na fila.`
+          : `Separador "${parsed.displayName}" bloqueado e removido da fila.`
+      );
+    } catch (err: any) {
+      onToast?.(err?.message || 'Não foi possível alterar o bloqueio do separador.');
+    } finally {
+      setSavingBlockedKey(null);
+    }
+  };
+
   const handleQuickSaveSeparator = async (name: string, rowIdx: number) => {
     if (!isAdmin || separatorBusy) return;
     const clean = normalizeSeparatorName(name);
@@ -1856,6 +1913,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
           delete copy[deletedKey];
           return copy;
         });
+        setBlockedSeparators(prev =>
+          prev.includes(deletedKey) ? prev.filter(k => k !== deletedKey) : prev
+        );
       }
       if (editingSeparatorOrig === name) {
         handleCancelEditSeparator();
@@ -2597,6 +2657,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       computePreSeparatorQueue(displayedOrderData.rows, savedSeparators, pendingRequests, {
         separatorEntries,
         separatorDepartures,
+        blockedSeparators,
         nowMinutes: nowSaoPauloMinutes
       }),
     [
@@ -2605,6 +2666,7 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
       pendingRequests,
       separatorEntries,
       separatorDepartures,
+      blockedSeparators,
       nowSaoPauloMinutes
     ]
   );
@@ -7231,6 +7293,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                 });
                 const isSavingThisEntry = savingEntryKey === shiftKey;
                 const isSavingThisDep = savingDepartureKey === shiftKey;
+                const isBlockedThis = isSeparatorBlocked(name, blockedSeparators);
+                const isSavingThisBlock = savingBlockedKey === shiftKey;
                 const savedNumStr =
                   parsedEntry.orderNumber !== null ? String(parsedEntry.orderNumber) : '';
                 const draftOrderValue =
@@ -7349,13 +7413,26 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     >
                       <span className="inline-flex items-center gap-2 min-w-0">
                         <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${sepColor?.dot || 'bg-slate-400'}`}
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            isBlockedThis ? 'bg-rose-500' : sepColor?.dot || 'bg-slate-400'
+                          }`}
                           aria-hidden="true"
                         />
-                        <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
+                        <span
+                          className={`truncate ${
+                            isBlockedThis
+                              ? 'text-slate-400 dark:text-slate-500 line-through'
+                              : sepColor?.text || 'text-slate-800 dark:text-slate-200'
+                          }`}
+                        >
                           {isAdmin ? parsedEntry.displayName : name}
                         </span>
-                        {shiftInfo.beforeEntry && shiftInfo.entryTime ? (
+                        {isBlockedThis ? (
+                          <span className="text-[8.5px] font-bold px-1 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 shrink-0 normal-case inline-flex items-center gap-0.5">
+                            <Lock className="w-2.5 h-2.5" />
+                            Bloq.
+                          </span>
+                        ) : shiftInfo.beforeEntry && shiftInfo.entryTime ? (
                           <span className="text-[8.5px] font-bold px-1 py-0.5 rounded bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 shrink-0 normal-case">
                             Entra {shiftInfo.entryTime}
                           </span>
@@ -7386,6 +7463,44 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                         className="flex items-center gap-0.5 pr-1 shrink-0"
                         onClick={e => e.stopPropagation()}
                       >
+                        <button
+                          type="button"
+                          disabled={
+                            isSavingThisBlock ||
+                            savingBlockedKey !== null ||
+                            isRemovingThis ||
+                            separatorBusy
+                          }
+                          onMouseDown={e => e.preventDefault()}
+                          onClick={e => {
+                            e.stopPropagation();
+                            void handleToggleBlockSeparator(name);
+                          }}
+                          title={
+                            isBlockedThis
+                              ? `Desbloquear ${parsedEntry.displayName} (voltar para a fila)`
+                              : `Bloquear ${parsedEntry.displayName} (deixar fora da fila)`
+                          }
+                          aria-label={
+                            isBlockedThis
+                              ? `Desbloquear ${parsedEntry.displayName}`
+                              : `Bloquear ${parsedEntry.displayName}`
+                          }
+                          aria-pressed={isBlockedThis}
+                          className={`h-7 w-7 rounded-md inline-flex items-center justify-center border transition cursor-pointer shrink-0 disabled:opacity-50 ${
+                            isBlockedThis
+                              ? 'border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/70 text-rose-600 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/70'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-200 dark:hover:border-rose-800 hover:bg-rose-50/60 dark:hover:bg-rose-950/40'
+                          }`}
+                        >
+                          {isSavingThisBlock ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : isBlockedThis ? (
+                            <Lock className="w-3.5 h-3.5" />
+                          ) : (
+                            <Unlock className="w-3.5 h-3.5" />
+                          )}
+                        </button>
                         <label
                           className="inline-flex items-center gap-0.5"
                           title={
@@ -7652,6 +7767,9 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                     {savedSeparators.map(name => {
                       const sepColor = getSeparatorColor(name);
                       const parsed = parseSeparatorQueueEntry(name);
+                      const shiftKey = parsed.displayName || name;
+                      const isBlockedThis = isSeparatorBlocked(name, blockedSeparators);
+                      const isSavingThisBlock = savingBlockedKey === shiftKey;
                       const shiftInfo = getSeparatorShiftStatus(name, {
                         entries: separatorEntries,
                         departures: separatorDepartures,
@@ -7750,13 +7868,27 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                               }
                             >
                               <span
-                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${sepColor?.dot || 'bg-slate-400'}`}
+                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                  isBlockedThis ? 'bg-rose-500' : sepColor?.dot || 'bg-slate-400'
+                                }`}
                                 aria-hidden="true"
                               />
-                              <span className={`truncate ${sepColor?.text || 'text-slate-800 dark:text-slate-200'}`}>
+                              <span
+                                className={`truncate ${
+                                  isBlockedThis
+                                    ? 'text-slate-400 dark:text-slate-500 line-through'
+                                    : sepColor?.text || 'text-slate-800 dark:text-slate-200'
+                                }`}
+                              >
                                 {name}
                               </span>
-                              {parsed.orderNumber !== null && (
+                              {isBlockedThis && (
+                                <span className="inline-flex items-center gap-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 shrink-0 normal-case">
+                                  <Lock className="w-2.5 h-2.5" />
+                                  Bloqueado
+                                </span>
+                              )}
+                              {parsed.orderNumber !== null && !isBlockedThis && (
                                 <span className="text-[9px] font-['JetBrains_Mono',monospace] px-1 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800 shrink-0">
                                   Fila
                                 </span>
@@ -7799,6 +7931,40 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                                   Usar
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleBlockSeparator(name)}
+                                disabled={
+                                  isSavingThisBlock ||
+                                  savingBlockedKey !== null ||
+                                  separatorBusy ||
+                                  removingSeparator === name
+                                }
+                                title={
+                                  isBlockedThis
+                                    ? `Desbloquear ${parsed.displayName} (voltar para a fila)`
+                                    : `Bloquear ${parsed.displayName} (deixar fora da fila)`
+                                }
+                                aria-label={
+                                  isBlockedThis
+                                    ? `Desbloquear ${parsed.displayName}`
+                                    : `Bloquear ${parsed.displayName}`
+                                }
+                                aria-pressed={isBlockedThis}
+                                className={`h-7 w-7 rounded-lg inline-flex items-center justify-center transition cursor-pointer disabled:opacity-50 ${
+                                  isBlockedThis
+                                    ? 'text-rose-600 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/70'
+                                    : 'text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50'
+                                }`}
+                              >
+                                {isSavingThisBlock ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : isBlockedThis ? (
+                                  <Lock className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Unlock className="w-3.5 h-3.5" />
+                                )}
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => handleStartEditSeparator(name)}
