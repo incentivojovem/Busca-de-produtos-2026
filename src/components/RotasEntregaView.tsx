@@ -33,6 +33,7 @@ import {
   DeliveryDeparturePoint,
   DeliveryRoute,
   DeliveryRouteStop,
+  PendingRouteFromHistory,
   RouteCalculationResult,
   StopPriority
 } from '../types';
@@ -66,12 +67,22 @@ interface RotasEntregaViewProps {
   routes: DeliveryRoute[];
   activeRouteId: string | null;
   onSelectRoute: (routeId: string) => void;
-  onCreateRoute: (name: string, departure: DeliveryDeparturePoint) => Promise<void>;
+  onCreateRoute: (
+    name: string,
+    departure: DeliveryDeparturePoint,
+    options?: {
+      dateKey?: string;
+      stops?: DeliveryRouteStop[];
+      notes?: string;
+    }
+  ) => Promise<void>;
   onSaveRoute: (route: DeliveryRoute) => Promise<void>;
   onDeleteRoute: (routeId: string) => Promise<void>;
   onEditClientCep: (clientRow: DataRow) => void;
   onBack: () => void;
   onToast: (msg: string) => void;
+  pendingRouteFromHistory?: PendingRouteFromHistory | null;
+  onClearPendingRouteFromHistory?: () => void;
 }
 
 export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
@@ -87,7 +98,9 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
   onDeleteRoute,
   onEditClientCep,
   onBack,
-  onToast
+  onToast,
+  pendingRouteFromHistory = null,
+  onClearPendingRouteFromHistory
 }) => {
   const activeRoute = useMemo(
     () => routes.find(r => r.id === activeRouteId) || routes[0] || null,
@@ -128,6 +141,24 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
   const [keepHighPriorityFirst, setKeepHighPriorityFirst] = useState(true);
   const [previousStopsSnapshot, setPreviousStopsSnapshot] = useState<DeliveryRouteStop[] | null>(null);
   const autoGeocodeInFlightRef = useRef<Set<string>>(new Set());
+  const [selectedHistoryStopIds, setSelectedHistoryStopIds] = useState<string[]>([]);
+  const lastHistoryNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!isAdmin || !pendingRouteFromHistory) return;
+    if (pendingRouteFromHistory.nonce === lastHistoryNonceRef.current) return;
+    lastHistoryNonceRef.current = pendingRouteFromHistory.nonce;
+    setNewRouteName(pendingRouteFromHistory.suggestedName);
+    setSelectedHistoryStopIds(pendingRouteFromHistory.stops.map(s => s.id));
+    setLastDeparture(readLastDeparturePoint());
+    setShowNewRouteModal(true);
+  }, [isAdmin, pendingRouteFromHistory]);
+
+  const closeNewRouteModal = useCallback(() => {
+    setShowNewRouteModal(false);
+    setSelectedHistoryStopIds([]);
+    onClearPendingRouteFromHistory?.();
+  }, [onClearPendingRouteFromHistory]);
 
   // Allow cancelling map pick mode with Escape key
   useEffect(() => {
@@ -299,8 +330,9 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
     );
     if (!nextIdle) return;
 
-    autoGeocodeInFlightRef.current.add(nextIdle.id);
     const timer = window.setTimeout(async () => {
+      if (autoGeocodeInFlightRef.current.has(nextIdle.id)) return;
+      autoGeocodeInFlightRef.current.add(nextIdle.id);
       await geocodeSingleStop(nextIdle);
     }, 350);
 
@@ -838,9 +870,19 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
     if (!isAdmin) return;
     const cleanName = newRouteName.trim() || `Rota ${new Date().toLocaleDateString('pt-BR')}`;
     const dep = readLastDeparturePoint();
-    await onCreateRoute(cleanName, dep);
+    if (pendingRouteFromHistory) {
+      const selectedSet = new Set(selectedHistoryStopIds);
+      const stopsToAdd = pendingRouteFromHistory.stops.filter(s => selectedSet.has(s.id));
+      await onCreateRoute(cleanName, dep, {
+        dateKey: pendingRouteFromHistory.dateKey,
+        stops: stopsToAdd,
+        notes: `Importada da planilha concluída de ${pendingRouteFromHistory.dateLabel}`
+      });
+    } else {
+      await onCreateRoute(cleanName, dep);
+    }
     setNewRouteName('');
-    setShowNewRouteModal(false);
+    closeNewRouteModal();
   };
 
   const handleDeleteCurrent = async () => {
@@ -910,6 +952,8 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                onClearPendingRouteFromHistory?.();
+                setSelectedHistoryStopIds([]);
                 setNewRouteName(`Rota ${new Date().toLocaleDateString('pt-BR')}`);
                 setShowNewRouteModal(true);
               }}
@@ -979,6 +1023,8 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                onClearPendingRouteFromHistory?.();
+                setSelectedHistoryStopIds([]);
                 setNewRouteName(`Rota ${new Date().toLocaleDateString('pt-BR')}`);
                 setShowNewRouteModal(true);
               }}
@@ -1799,23 +1845,39 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
 
       {/* New Route Modal (ADM only) */}
       {showNewRouteModal && isAdmin && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 print:hidden"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget) closeNewRouteModal();
+          }}
+        >
           <form
             onSubmit={handleCreateSubmit}
-            className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden"
+            className={`w-full ${
+              pendingRouteFromHistory ? 'max-w-lg' : 'max-w-md'
+            } bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]`}
           >
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">Nova Rota de Entrega</h3>
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
+                  Nova Rota de Entrega
+                </h3>
+                {pendingRouteFromHistory && (
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold mt-0.5">
+                    Planilha concluída de {pendingRouteFromHistory.dateLabel}
+                  </p>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => setShowNewRouteModal(false)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                onClick={closeNewRouteModal}
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer shrink-0"
                 aria-label="Fechar"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-4 space-y-3">
+            <div className="p-4 space-y-3 overflow-y-auto">
               <label className="flex flex-col gap-1">
                 <span className="text-[11px] font-black text-slate-600 dark:text-slate-300">
                   Nome da Rota
@@ -1836,11 +1898,116 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
                   ? `${lastDeparture.label} (${lastDeparture.address || lastDeparture.cep}) — última usada`
                   : 'Será configurável dentro da rota.'}
               </div>
+
+              {pendingRouteFromHistory && (
+                <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/50 dark:bg-emerald-950/20 overflow-hidden">
+                  <div className="px-3 py-2 border-b border-emerald-200/80 dark:border-emerald-800/60 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[11px] font-extrabold text-emerald-900 dark:text-emerald-200">
+                      Clientes adicionados automaticamente ({selectedHistoryStopIds.length}/
+                      {pendingRouteFromHistory.stops.length})
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (
+                          selectedHistoryStopIds.length === pendingRouteFromHistory.stops.length
+                        ) {
+                          setSelectedHistoryStopIds([]);
+                        } else {
+                          setSelectedHistoryStopIds(pendingRouteFromHistory.stops.map(s => s.id));
+                        }
+                      }}
+                      className="text-[10.5px] font-bold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
+                    >
+                      {selectedHistoryStopIds.length === pendingRouteFromHistory.stops.length
+                        ? 'Desmarcar todos'
+                        : 'Marcar todos'}
+                    </button>
+                  </div>
+                  <div className="px-3 py-1.5 border-b border-emerald-200/60 dark:border-emerald-800/50 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-slate-600 dark:text-slate-300">
+                    <span>
+                      <strong>{pendingRouteFromHistory.matchedCount}</strong> encontrado(s) no cadastro
+                    </span>
+                    {pendingRouteFromHistory.unmatchedCount > 0 && (
+                      <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                        <strong>{pendingRouteFromHistory.unmatchedCount}</strong> sem cadastro (ajustar endereço na rota)
+                      </span>
+                    )}
+                    {pendingRouteFromHistory.mergedDuplicatesCount > 0 && (
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {pendingRouteFromHistory.mergedDuplicatesCount} pedido(s) agrupado(s)
+                      </span>
+                    )}
+                  </div>
+                  <div className="max-h-52 overflow-y-auto divide-y divide-emerald-200/50 dark:divide-slate-800 bg-white dark:bg-slate-900">
+                    {pendingRouteFromHistory.stops.map(stop => {
+                      const isChecked = selectedHistoryStopIds.includes(stop.id);
+                      const isUnmatched = pendingRouteFromHistory.unmatchedStopIds.includes(stop.id);
+                      return (
+                        <label
+                          key={stop.id}
+                          className="flex items-start gap-2 px-3 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={e => {
+                              const checked = e.target.checked;
+                              setSelectedHistoryStopIds(prev =>
+                                checked
+                                  ? prev.includes(stop.id)
+                                    ? prev
+                                    : [...prev, stop.id]
+                                  : prev.filter(id => id !== stop.id)
+                              );
+                            }}
+                            className="mt-0.5 rounded border-slate-300 dark:border-slate-600 accent-emerald-600 cursor-pointer"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {stop.code && (
+                                <span className="font-['JetBrains_Mono',monospace] text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                                  {stop.code}
+                                </span>
+                              )}
+                              <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                                {stop.name}
+                              </span>
+                              {stop.priority === 'alta' && (
+                                <span className="text-[9.5px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300">
+                                  Prioridade
+                                </span>
+                              )}
+                              {isUnmatched && (
+                                <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+                                  Sem cadastro
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {[
+                                stop.obs,
+                                stop.address || stop.bairro || stop.cidade
+                                  ? [stop.address, stop.bairro, stop.cidade].filter(Boolean).join(' - ')
+                                  : stop.cep
+                                  ? `CEP ${stop.cep}`
+                                  : 'Endereço não informado'
+                              ]
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
-            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setShowNewRouteModal(false)}
+                onClick={closeNewRouteModal}
                 className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
               >
                 Cancelar
@@ -1849,7 +2016,9 @@ export const RotasEntregaView: React.FC<RotasEntregaViewProps> = ({
                 type="submit"
                 className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-black cursor-pointer"
               >
-                Criar rota
+                {pendingRouteFromHistory
+                  ? `Criar rota (${selectedHistoryStopIds.length})`
+                  : 'Criar rota'}
               </button>
             </div>
           </form>

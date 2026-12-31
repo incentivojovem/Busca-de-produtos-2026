@@ -248,3 +248,15 @@ export interface RouteCalculationResult {
   legs?: Array<{ distanceMeters: number; durationSeconds: number }>;
 }
 
+export interface PendingRouteFromHistory {
+  nonce: number;
+  dateKey: string;
+  dateLabel: string;
+  suggestedName: string;
+  stops: DeliveryRouteStop[];
+  matchedCount: number;
+  unmatchedCount: number;
+  unmatchedStopIds: string[];
+  mergedDuplicatesCount: number;
+  totalOrdersCount: number;
+}

@@ -9,8 +9,11 @@ import {
   UserAccessMode,
   SupportMessageRecord,
   DeliveryRoute,
+  DeliveryRouteStop,
   DeliveryDeparturePoint,
-  DailyOrderControlData
+  PendingRouteFromHistory,
+  DailyOrderControlData,
+  DailyOrderHistoryRecord
 } from './types';
 import {
   scoreRow,
@@ -66,6 +69,7 @@ import { RegisterOrderModal, RegisterClientTarget } from './components/RegisterO
 import { fetchCurrentOrderControl } from './utils/orderControlService';
 import {
   buildStopFromClientRecord,
+  buildStopsFromOrderHistory,
   createNewRouteObject,
   deleteDeliveryRoute,
   fetchDeliveryRoutes,
@@ -184,6 +188,8 @@ export default function App() {
   const [editingClientRowForModal, setEditingClientRowForModal] = useState<DataRow | null>(null);
   const [deliveryRoutes, setDeliveryRoutes] = useState<DeliveryRoute[]>([]);
   const [activeRouteId, setActiveRouteId] = useState<string | null>(() => readActiveRouteId());
+  const [pendingRouteFromHistory, setPendingRouteFromHistory] =
+    useState<PendingRouteFromHistory | null>(null);
   const [showSupportModal, setShowSupportModal] = useState(false);
   const [supportModalTab, setSupportModalTab] = useState<SupportModalTab>('compose');
   const [mySupportMessages, setMySupportMessages] = useState<SupportMessageRecord[]>([]);
@@ -1308,23 +1314,65 @@ export default function App() {
   }, []);
 
   const handleCreateDeliveryRoute = useCallback(
-    async (name: string, departure: DeliveryDeparturePoint) => {
+    async (
+      name: string,
+      departure: DeliveryDeparturePoint,
+      options?: {
+        dateKey?: string;
+        stops?: DeliveryRouteStop[];
+        notes?: string;
+      }
+    ) => {
       if (!currentUser?.isAdmin) {
         showToast('Apenas administradores podem criar novas rotas.');
         return;
       }
-      const next = createNewRouteObject(name, currentUser.email, departure);
+      const next = createNewRouteObject(name, currentUser.email, departure, options);
       const result = await saveDeliveryRoute(next, currentUser.email);
       setDeliveryRoutes(prev => [result.route, ...prev.filter(r => r.id !== result.route.id)]);
       setActiveRouteId(result.route.id);
       saveActiveRouteId(result.route.id);
+      const stopCount = result.route.stops.length;
+      const stopSuffix = stopCount > 0 ? ` com ${stopCount} cliente(s)` : '';
       showToast(
         result.syncedRemote
-          ? `Rota "${result.route.name}" criada com sucesso!`
-          : `Rota "${result.route.name}" criada localmente.`
+          ? `Rota "${result.route.name}" criada${stopSuffix}!`
+          : `Rota "${result.route.name}" criada localmente${stopSuffix}.`
       );
     },
     [currentUser, showToast]
+  );
+
+  const handleCreateRouteFromHistory = useCallback(
+    (item: DailyOrderHistoryRecord) => {
+      if (!currentUser?.isAdmin || isOsintOnly) {
+        showToast('Apenas administradores podem criar rotas a partir do histórico.');
+        return;
+      }
+      if (item.status === 'aberto') {
+        showToast('Conclua a planilha antes de criar uma rota a partir dela.');
+        return;
+      }
+      const built = buildStopsFromOrderHistory(item.rows, clients, clientHeaders);
+      if (built.stops.length === 0) {
+        showToast('Esta planilha não possui clientes registrados para criar rota.');
+        return;
+      }
+      setPendingRouteFromHistory({
+        nonce: Date.now(),
+        dateKey: item.dateKey,
+        dateLabel: item.dateLabel,
+        suggestedName: `Rota ${item.dateLabel}`,
+        stops: built.stops,
+        matchedCount: built.matchedCount,
+        unmatchedCount: built.unmatchedCount,
+        unmatchedStopIds: built.unmatchedStopIds,
+        mergedDuplicatesCount: built.mergedDuplicatesCount,
+        totalOrdersCount: built.totalOrdersCount
+      });
+      setActiveNavTab('rotas');
+    },
+    [currentUser, isOsintOnly, clients, clientHeaders, showToast]
   );
 
   const handleSaveDeliveryRoute = useCallback(
@@ -2009,6 +2057,9 @@ export default function App() {
                     : undefined
                 }
                 externalOrderData={orderControlExternalData}
+                onCreateRouteFromHistory={
+                  !isOsintOnly ? handleCreateRouteFromHistory : undefined
+                }
               />
             </main>
           )}
@@ -2034,6 +2085,8 @@ export default function App() {
                   setTimeout(() => searchInputRef.current?.focus(), 150);
                 }}
                 onToast={showToast}
+                pendingRouteFromHistory={pendingRouteFromHistory}
+                onClearPendingRouteFromHistory={() => setPendingRouteFromHistory(null)}
               />
             </main>
           )}

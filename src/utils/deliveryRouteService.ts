@@ -10,6 +10,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import {
+  DailyOrderRow,
   DataRow,
   DeliveryDeparturePoint,
   DeliveryRoute,
@@ -180,21 +181,223 @@ export function buildStopFromClientRecord(record: DataRow, clientHeaders: string
   };
 }
 
+function normalizeHistoryLookupText(raw: string): string {
+  return String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim();
+}
+
+function normalizeClientCodeKey(raw: string): string {
+  const cleaned = String(raw || '')
+    .toUpperCase()
+    .replace(/\s+/g, '')
+    .trim();
+  if (!cleaned) return '';
+  if (/^\d+$/.test(cleaned)) {
+    return cleaned.replace(/^0+/, '') || '0';
+  }
+  return cleaned;
+}
+
+function splitOrderClientText(raw: string): { code: string; name: string; hasCode: boolean } {
+  const value = String(raw ?? '').trim();
+  const match = value.match(/^([A-Za-z0-9./]+)\s*[-–—]\s*(.+)$/);
+  if (match) {
+    return {
+      code: match[1].trim(),
+      name: match[2].trim(),
+      hasCode: true
+    };
+  }
+  return {
+    code: '',
+    name: value,
+    hasCode: false
+  };
+}
+
+export interface HistoryStopsBuildResult {
+  stops: DeliveryRouteStop[];
+  matchedCount: number;
+  unmatchedCount: number;
+  unmatchedStopIds: string[];
+  mergedDuplicatesCount: number;
+  totalOrdersCount: number;
+}
+
+export function buildStopsFromOrderHistory(
+  rows: DailyOrderRow[],
+  clients: DataRow[],
+  clientHeaders: string[] = []
+): HistoryStopsBuildResult {
+  const byCode = new Map<string, DataRow>();
+  const byName = new Map<string, DataRow[]>();
+  const byCodeAndName = new Map<string, DataRow>();
+
+  for (const record of clients) {
+    const code = String(getClientCode(record, clientHeaders) || '').trim();
+    const codeKey = normalizeClientCodeKey(code);
+    if (codeKey && !byCode.has(codeKey)) {
+      byCode.set(codeKey, record);
+    }
+
+    const name = String(getName({ category: 'clientes', record }, [], clientHeaders) || '').trim();
+    const fantasia = String(
+      valueByLabels(record, ['Nome Fantasia', 'NOME FANTASIA', 'Fantasia', 'FANTASIA']) || ''
+    ).trim();
+
+    const nameNorm = normalizeHistoryLookupText(name);
+    if (nameNorm) {
+      const list = byName.get(nameNorm) || [];
+      list.push(record);
+      byName.set(nameNorm, list);
+      if (codeKey) byCodeAndName.set(`${codeKey}|${nameNorm}`, record);
+    }
+
+    const fantasiaNorm = normalizeHistoryLookupText(fantasia);
+    if (fantasiaNorm && fantasiaNorm !== nameNorm) {
+      const list = byName.get(fantasiaNorm) || [];
+      list.push(record);
+      byName.set(fantasiaNorm, list);
+      if (codeKey) byCodeAndName.set(`${codeKey}|${fantasiaNorm}`, record);
+    }
+  }
+
+  const stops: DeliveryRouteStop[] = [];
+  const dedupeIndex = new Map<string, { stopIndex: number; pedidos: number[]; extraObs: string[] }>();
+  const unmatchedStopIds: string[] = [];
+  let matchedCount = 0;
+  let unmatchedCount = 0;
+  let mergedDuplicatesCount = 0;
+  let totalOrdersCount = 0;
+
+  for (const row of rows) {
+    const rawCliente = String(row.cliente || '').trim();
+    if (!rawCliente) continue;
+    totalOrdersCount += 1;
+
+    const { code, name } = splitOrderClientText(rawCliente);
+    const codeKey = normalizeClientCodeKey(code);
+    const nameNorm = normalizeHistoryLookupText(name);
+    const fullNorm = normalizeHistoryLookupText(rawCliente);
+
+    let matchedRecord: DataRow | undefined;
+    if (codeKey && nameNorm && byCodeAndName.has(`${codeKey}|${nameNorm}`)) {
+      matchedRecord = byCodeAndName.get(`${codeKey}|${nameNorm}`);
+    } else if (codeKey && byCode.has(codeKey)) {
+      matchedRecord = byCode.get(codeKey);
+    } else if (nameNorm && (byName.get(nameNorm)?.length || 0) === 1) {
+      matchedRecord = byName.get(nameNorm)![0];
+    } else if (fullNorm && (byName.get(fullNorm)?.length || 0) === 1) {
+      matchedRecord = byName.get(fullNorm)![0];
+    }
+
+    const rowObsClean = String(row.obs || '').trim();
+    const dedupeKey = matchedRecord
+      ? matchedRecord._docId
+        ? `doc:${matchedRecord._docId}`
+        : `code:${normalizeClientCodeKey(getClientCode(matchedRecord, clientHeaders))}|${normalizeHistoryLookupText(
+            getName({ category: 'clientes', record: matchedRecord }, [], clientHeaders)
+          )}`
+      : `raw:${codeKey || ''}|${nameNorm || fullNorm}`;
+
+    const existing = dedupeIndex.get(dedupeKey);
+    if (existing) {
+      mergedDuplicatesCount += 1;
+      if (!existing.pedidos.includes(row.pedido)) {
+        existing.pedidos.push(row.pedido);
+      }
+      if (rowObsClean && !existing.extraObs.includes(rowObsClean)) {
+        existing.extraObs.push(rowObsClean);
+      }
+      const existingStop = stops[existing.stopIndex];
+      if (row.prioridade) {
+        existingStop.priority = 'alta';
+      }
+      const pedLabel =
+        existing.pedidos.length > 1
+          ? `Pedidos Nº ${existing.pedidos.join(', ')}`
+          : `Pedido Nº ${existing.pedidos[0]}`;
+      existingStop.obs = [pedLabel, ...existing.extraObs].join(' · ').slice(0, 300);
+      continue;
+    }
+
+    let stop: DeliveryRouteStop;
+    if (matchedRecord) {
+      stop = buildStopFromClientRecord(matchedRecord, clientHeaders);
+      matchedCount += 1;
+    } else {
+      stop = {
+        id: `stop_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        clientDocId: '',
+        code: code || '',
+        name: name || rawCliente,
+        fantasia: '',
+        cnpj: '',
+        phone: '',
+        address: '',
+        cep: '',
+        bairro: '',
+        cidade: '',
+        uf: '',
+        obs: '',
+        priority: 'normal',
+        scheduledTime: '',
+        lat: null,
+        lng: null,
+        geocodeStatus: 'idle'
+      };
+      unmatchedCount += 1;
+      unmatchedStopIds.push(stop.id);
+    }
+
+    if (row.prioridade) {
+      stop.priority = 'alta';
+    }
+    const extraObs = rowObsClean ? [rowObsClean] : [];
+    stop.obs = [`Pedido Nº ${row.pedido}`, ...extraObs].join(' · ').slice(0, 300);
+
+    dedupeIndex.set(dedupeKey, {
+      stopIndex: stops.length,
+      pedidos: [row.pedido],
+      extraObs
+    });
+    stops.push(stop);
+  }
+
+  return {
+    stops,
+    matchedCount,
+    unmatchedCount,
+    unmatchedStopIds,
+    mergedDuplicatesCount,
+    totalOrdersCount
+  };
+}
+
 export function createNewRouteObject(
   name: string,
   userEmail: string,
-  departure?: DeliveryDeparturePoint
+  departure?: DeliveryDeparturePoint,
+  options?: {
+    dateKey?: string;
+    stops?: DeliveryRouteStop[];
+    notes?: string;
+  }
 ): DeliveryRoute {
   const nowIso = new Date().toISOString();
   const baseDeparture = departure || readLastDeparturePoint();
   return {
     id: `rota_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     name: String(name || `Rota ${new Date().toLocaleDateString('pt-BR')}`).trim().slice(0, 140),
-    dateKey: buildTodayDateKey(),
+    dateKey: String(options?.dateKey || buildTodayDateKey()).slice(0, 20),
     driverName: '',
     vehiclePlate: '',
     vehicleHelper: '',
-    notes: '',
+    notes: String(options?.notes || '').slice(0, 1000),
     departure: {
       label: baseDeparture.label || 'Depósito / Distribuidora',
       address: baseDeparture.address || '',
@@ -203,7 +406,7 @@ export function createNewRouteObject(
       lng: baseDeparture.lng ?? null,
       resolvedAddress: baseDeparture.resolvedAddress || ''
     },
-    stops: [],
+    stops: Array.isArray(options?.stops) ? options!.stops : [],
     totalDistanceMeters: null,
     totalDurationSeconds: null,
     createdAt: nowIso,
@@ -250,7 +453,13 @@ function sanitizeRouteForSave(route: DeliveryRoute, updatedBy: string): Delivery
         : '',
       lat: typeof s.lat === 'number' && Number.isFinite(s.lat) ? s.lat : null,
       lng: typeof s.lng === 'number' && Number.isFinite(s.lng) ? s.lng : null,
-      geocodeStatus: s.lat && s.lng ? 'found' : s.geocodeStatus || 'idle',
+      geocodeStatus:
+        typeof s.lat === 'number' &&
+        Number.isFinite(s.lat) &&
+        typeof s.lng === 'number' &&
+        Number.isFinite(s.lng)
+          ? 'found'
+          : s.geocodeStatus || 'idle',
       geocodeSource: String(s.geocodeSource || '').slice(0, 60),
       resolvedAddress: String(s.resolvedAddress || '').slice(0, 260)
     })),

@@ -141,6 +141,7 @@ interface ControlePedidosViewProps {
   clientSuggestions?: string[];
   smartClientSearch?: SmartClientSearchConfig;
   externalOrderData?: { data: DailyOrderControlData; seq: number } | null;
+  onCreateRouteFromHistory?: (item: DailyOrderHistoryRecord) => void;
 }
 
 type ViewTab = 'lista' | 'historico';
@@ -187,7 +188,8 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
   onToast,
   clientSuggestions = [],
   smartClientSearch,
-  externalOrderData = null
+  externalOrderData = null,
+  onCreateRouteFromHistory
 }) => {
   const [orderData, setOrderData] = useState<DailyOrderControlData>(() => createBlankDailyOrderData());
   const [loading, setLoading] = useState<boolean>(true);
@@ -6394,6 +6396,29 @@ export const ControlePedidosView: React.FC<ControlePedidosViewProps> = ({
                             >
                               <Pencil className="w-3.5 h-3.5" />
                               <span>Editar</span>
+                            </button>
+                          )}
+
+                          {!isEditingThis && isAdmin && onCreateRouteFromHistory && (
+                            <button
+                              type="button"
+                              disabled={isItemOpen || draftFilledCount === 0}
+                              onClick={() => onCreateRouteFromHistory(item)}
+                              title={
+                                isItemOpen
+                                  ? 'Disponível apenas para planilhas concluídas.'
+                                  : draftFilledCount === 0
+                                  ? 'Esta planilha não possui pedidos registrados.'
+                                  : `Criar rota com os clientes da planilha concluída de ${item.dateLabel}`
+                              }
+                              aria-label={`Criar rota da planilha de ${item.dateLabel}`}
+                              className={`h-8 w-8 inline-flex items-center justify-center rounded-lg border transition ${
+                                isItemOpen || draftFilledCount === 0
+                                  ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 text-slate-300 dark:text-slate-600 cursor-not-allowed'
+                                  : 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/35 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 cursor-pointer'
+                              }`}
+                            >
+                              <RouteIcon className="w-3.5 h-3.5" />
                             </button>
                           )}
 
